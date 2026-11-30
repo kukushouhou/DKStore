@@ -6,6 +6,26 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v0.9.0] - 2026-11-30
+
+### 新功能
+- **编辑信息支持设置更新提醒**：桌面端「编辑信息」弹窗改为左右分栏布局，无论在「更新」页还是「容器」页（包括当前暂无更新的容器），均可随时修改「正常提醒所有新版本」「锁定前面的版本号」或「不再提醒更新」；多容器项目支持按整个项目统一设置或切换单个子容器独立配置 ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+- **忽略特定版本与一键忽略此版**：待更新卡片与项目更新弹窗新增一键「忽略此版」按钮，选择版本弹窗在鼠标悬停版本行时于版本号后方显示「忽略 / 取消忽略」按钮（顶部支持一键清空已忽略，底部在选择较低版本时支持勾选顺手忽略更高版本）；「无需更新」卡片中间行右侧以固定长度显示「已忽略 N 个版本」，点击即可查看或恢复 ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+
+### 问题修复
+- **锁定版本前缀与跳过版本互相覆盖修复**：修复在已锁定前面版本号（如锁住 `2.8`）的情况下忽略某个新版本时，会覆盖清空原有版本号锁定设置的问题；现已忽略版本列表与长期更新提醒设置独立生效、互不影响 ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+- **应用卡片编辑信息按钮挤压遮挡修复**：移除应用卡片标题行右侧的状态与忽略标签，避免容器名称较长或忽略多个版本时把标题旁的「编辑信息」铅笔按钮挤藏 ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+
+---
+
+### Features
+- **Update Reminder Settings in Edit Info**: Expanded the desktop `Edit Info` modal to a two-column layout so users can configure `Notify for all new versions`, `Lock leading version numbers`, or `Mute update reminders` anytime from either the `Updates` or `Containers` page (even when no update is available), with project-wide or per-container scope switching for multi-container projects ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+- **Ignore Specific Versions & Quick Skip**: Added a one-click `Skip Version` button on updatable cards and project update rows, and a hover-only `Ignore / Unignore` button right after each version tag in the version picker modal (with `Clear ignored` in the list header and an optional `Also ignore newer version` checkbox when picking an older release); `No Update Needed` cards display a fixed-length `{count} version(s) ignored` link in the middle version row to inspect or restore ignored versions ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+
+### Fixes
+- **Version Prefix Lock Overwritten When Skipping Release**: Fixed skipping a specific release overwriting an existing leading version lock (such as locking `2.8`); ignored versions and long-term reminder settings are now saved independently without overwriting each other ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+- **Edit Info Button Squeezed on App Cards**: Removed status and skip badges to the right of the `Edit Info` pencil button on app card title rows so long container names or multiple ignored versions never push or hide the edit button ([`9223535`](https://github.com/kukushouhou/DKStore/commit/9223535))
+
 ## [v0.8.5] - 2026-11-28
 
 ### 新功能
