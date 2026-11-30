@@ -521,3 +521,152 @@ func TestOverview_GHCRUpstream404AndForeverIgnoreSuppressesFailedBanner(t *testi
 		t.Fatalf("expected NoUpdate card marked Ignored=true, got %+v", ovMuted.NoUpdate)
 	}
 }
+
+func TestReevaluateLocalServices_DecoupledPrefixAndIgnoredTags(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/tags/list") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"org/app","tags":["2.8.0","2.8.1","2.8.2","2.9.0"]}`))
+			return
+		}
+		for _, tag := range []string{"2.8.0", "2.8.1", "2.8.2", "2.9.0"} {
+			if strings.HasSuffix(r.URL.Path, "/manifests/"+tag) {
+				w.Header().Set("Docker-Content-Digest", "sha256:dig-"+tag)
+				w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"config":{"digest":"sha256:cfg-%s"}}`, tag)))
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	chk, st := newTestChecker(t, map[string]string{
+		"ghcr.io": srv.URL,
+	})
+	ctx := context.Background()
+	now := time.Now().Unix()
+	svcKey := "h1/standalone/app/main"
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', 'NAS', 'docker', 'ssh', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, updated_at) VALUES ('h1/standalone/app', 'h1', 'app', 'standalone', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, updated_at)
+		VALUES (?, 'h1/standalone/app', 'main', 'running', 'ghcr.io/org/app:2.8.0', 'sha256:cfg-2.8.0', 'sha256:dig-2.8.0', 'linux/amd64', ?)`, svcKey, now)
+
+	chk.runCheck(ctx, "manual", "h1", true)
+
+	// 1. 默认全量提醒 -> 推荐 2.9.0
+	ov, err := chk.Overview(ctx, "h1", i18n.ZhCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Normal) != 1 || ov.Normal[0].SummaryTarget != "2.9.0" {
+		t.Fatalf("expected initial target 2.9.0, got %+v", ov.Normal)
+	}
+
+	// 2. 锁定前缀 2.8 并本地重算 -> 推荐 2.8.2
+	if err := chk.ign.SetPolicy(ctx, []string{svcKey}, "prefix", "2.8", ""); err != nil {
+		t.Fatal(err)
+	}
+	chk.ReevaluateLocalServices(ctx, []string{svcKey})
+	ov, err = chk.Overview(ctx, "h1", i18n.ZhCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Normal) != 1 || ov.Normal[0].SummaryTarget != "2.8.2" || ov.Normal[0].PolicyMode != "prefix" || ov.Normal[0].IgnorePrefix != "2.8" {
+		t.Fatalf("expected locked prefix 2.8 to recommend 2.8.2, got %+v", ov.Normal)
+	}
+
+	// 3. 在锁定 2.8 的基础上忽略 2.8.2 -> 前缀 2.8 保持不变，降级推荐 2.8.1 且 IgnoredCount=1
+	if err := chk.ign.AddIgnoredVersion(ctx, []string{svcKey}, "2.8.2", "sha256:dig-2.8.2", ""); err != nil {
+		t.Fatal(err)
+	}
+	chk.ReevaluateLocalServices(ctx, []string{svcKey})
+	ov, err = chk.Overview(ctx, "h1", i18n.ZhCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Normal) != 1 || ov.Normal[0].SummaryTarget != "2.8.1" || ov.Normal[0].IgnorePrefix != "2.8" || ov.Normal[0].IgnoredCount != 1 {
+		t.Fatalf("expected target 2.8.1 with IgnorePrefix=2.8 and IgnoredCount=1, got %+v", ov.Normal)
+	}
+
+	// 4. 再忽略 2.8.1 -> 移入 NoUpdate，保持前缀 2.8 且 IgnoredCount=2
+	if err := chk.ign.AddIgnoredVersion(ctx, []string{svcKey}, "2.8.1", "sha256:dig-2.8.1", ""); err != nil {
+		t.Fatal(err)
+	}
+	chk.ReevaluateLocalServices(ctx, []string{svcKey})
+	ov, err = chk.Overview(ctx, "h1", i18n.ZhCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Normal) != 0 || len(ov.NoUpdate) != 1 || ov.NoUpdate[0].IgnorePrefix != "2.8" || ov.NoUpdate[0].IgnoredCount != 2 {
+		t.Fatalf("expected NoUpdate with IgnorePrefix=2.8 and IgnoredCount=2, got normal=%+v noUpdate=%+v", ov.Normal, ov.NoUpdate)
+	}
+
+	// 5. 取消忽略 2.8.2 -> 恢复更新推荐 2.8.2 且 IgnoredCount=1
+	if err := chk.ign.RemoveIgnoredVersion(ctx, svcKey, "2.8.2"); err != nil {
+		t.Fatal(err)
+	}
+	chk.ReevaluateLocalServices(ctx, []string{svcKey})
+	ov, err = chk.Overview(ctx, "h1", i18n.ZhCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Normal) != 1 || ov.Normal[0].SummaryTarget != "2.8.2" || ov.Normal[0].IgnoredCount != 1 {
+		t.Fatalf("expected restored target 2.8.2 with IgnoredCount=1, got %+v", ov.Normal)
+	}
+}
+
+func TestReevaluateLocalServices_DSMAPIWithoutRepoDigestNeverDegradesToUncomparable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/tags/list") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"org/router","tags":["0.5.120","0.5.123"]}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/manifests/0.5.123") {
+			w.Header().Set("Docker-Content-Digest", "sha256:dig-05123")
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfg-05123"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	chk, st := newTestChecker(t, map[string]string{
+		"ghcr.io": srv.URL,
+	})
+	ctx := context.Background()
+	now := time.Now().Unix()
+	svcKey := "h1/dsm_project/9router/9router"
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', 'NAS', 'synology_dsm', 'dsm_api', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, updated_at) VALUES ('h1/dsm_project/9router', 'h1', '9router', 'dsm_project', ?)`, now)
+	// dsm_api 模式：repo_digest 为空，仅有 image_id
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, updated_at)
+		VALUES (?, 'h1/dsm_project/9router', '9router', 'running', 'ghcr.io/org/router:0.5.123', 'sha256:cfg-05123', '', 'linux/amd64', ?)`, svcKey, now)
+
+	chk.runCheck(ctx, "manual", "h1", true)
+
+	// 模拟 manifest 缓存已过期清除，仅保留 tags 缓存（且 tags 缓存不含 RepoDigest）
+	_, _ = st.DB.ExecContext(ctx, `DELETE FROM registry_cache WHERE k LIKE 'manifest:%'`)
+
+	if err := chk.ign.SetPolicy(ctx, []string{svcKey}, "prefix", "0.5", ""); err != nil {
+		t.Fatal(err)
+	}
+	chk.ReevaluateLocalServices(ctx, []string{svcKey})
+
+	ov, err := chk.Overview(ctx, "h1", i18n.ZhCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.NoUpdate) != 1 || ov.NoUpdate[0].Services[0].Kind != string(classify.KindNone) {
+		t.Fatalf("expected service kind to remain 'none' (not uncomparable), got %+v", ov.NoUpdate)
+	}
+	if ov.NoUpdate[0].PolicyMode != "prefix" || ov.NoUpdate[0].IgnorePrefix != "0.5" {
+		t.Fatalf("expected PolicyMode=prefix and IgnorePrefix=0.5, got %+v", ov.NoUpdate[0])
+	}
+}

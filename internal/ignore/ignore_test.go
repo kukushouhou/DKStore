@@ -74,4 +74,43 @@ func TestSetWithOptionsAndListAll(t *testing.T) {
 	if got.Mode != ModePrefix || got.Prefix != "131.0" {
 		t.Fatalf("unexpected stored prefix rule: %+v", got)
 	}
+
+	// 在已锁住 2.8 的基础上连续忽略 2.8.1 与 2.8.2：验证 2.8 前缀锁绝不丢失，且 2.8.3 照常提醒、2.9.0 继续抑制
+	sk := "h1/container/caddy/main"
+	if err := svc.SetPolicy(ctx, []string{sk}, ModePrefix, "2.8", ""); err != nil {
+		t.Fatalf("SetPolicy 2.8: %v", err)
+	}
+	if err := svc.AddIgnoredVersion(ctx, []string{sk}, "v2.8.1", "", ""); err != nil {
+		t.Fatalf("AddIgnoredVersion v2.8.1: %v", err)
+	}
+	if err := svc.AddIgnoredVersion(ctx, []string{sk}, "v2.8.2", "", ""); err != nil {
+		t.Fatalf("AddIgnoredVersion v2.8.2: %v", err)
+	}
+	all, err = svc.ListAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := all[sk]
+	if r.PolicyMode() != ModePrefix || r.Prefix != "2.8" || len(r.IgnoredTags) != 2 {
+		t.Fatalf("expected prefix=2.8 and 2 ignored tags, got %+v", r)
+	}
+	if !Matches(r, "version_update", "", "v2.8.1") || !Matches(r, "version_update", "", "2.8.2") {
+		t.Fatalf("ignored versions 2.8.1 and 2.8.2 must be filtered")
+	}
+	if Matches(r, "version_update", "", "v2.8.3") {
+		t.Fatalf("v2.8.3 inside 2.8 and not ignored must NOT be filtered")
+	}
+	if !Matches(r, "version_update", "", "v2.9.0") {
+		t.Fatalf("v2.9.0 outside 2.8 must still be filtered")
+	}
+
+	// 移除单个已忽略版本 v2.8.2 后，v2.8.1 与 2.8 前缀锁依然保留
+	if err := svc.RemoveIgnoredVersion(ctx, sk, "2.8.2"); err != nil {
+		t.Fatalf("RemoveIgnoredVersion: %v", err)
+	}
+	all, _ = svc.ListAll(ctx)
+	r = all[sk]
+	if r.Prefix != "2.8" || len(r.IgnoredTags) != 1 || Matches(r, "version_update", "", "v2.8.2") {
+		t.Fatalf("after removing 2.8.2, expected prefix=2.8 and 2.8.2 allowed, got %+v", r)
+	}
 }

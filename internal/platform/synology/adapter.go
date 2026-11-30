@@ -2702,10 +2702,14 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 				if len(cPorts) == 0 && hasList {
 					cPorts = a.lookupContainerPorts(listItem)
 				}
+				svcLabel := strings.TrimSpace(c.Config.Labels["com.docker.compose.service"])
+				if svcLabel == "" && hasList {
+					svcLabel = strings.TrimSpace(listItem.Labels["com.docker.compose.service"])
+				}
 				cStat := platform.ContainerRuntimeStat{
 					ID:         shortID(c.ID),
 					Name:       cName,
-					Service:    strings.TrimSpace(c.Config.Labels["com.docker.compose.service"]),
+					Service:    svcLabel,
 					Image:      imgRef,
 					CustomIcon: customIcon,
 					State:      state,

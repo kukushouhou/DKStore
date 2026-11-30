@@ -219,6 +219,8 @@ type svcRow struct {
 	RepoDigest    string
 	Platform      string
 	LabelsJSON    string
+	LockedPrefix  string
+	IgnoredTags   []string
 }
 
 type checkTask struct {
@@ -392,6 +394,14 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 	})
 
 	ignoreRules, _ := s.ign.ListAll(ctx)
+	for i := range services {
+		if r, ok := ignoreRules[services[i].Key]; ok {
+			if r.Mode != ignore.ModeForever {
+				services[i].LockedPrefix = r.Prefix
+			}
+			services[i].IgnoredTags = r.IgnoredTags
+		}
+	}
 	runCtx := registry.WithCheckSession(ctx)
 	results := make([]svcCheckResult, total)
 
@@ -720,6 +730,195 @@ func (s *Service) checkSingleService(ctx context.Context, svc svcRow, bypassCach
 		CandidateTags:       recentTags,
 		HostPlatform:        svc.Platform,
 		AllowImageIDCompare: isDSMAPI,
+		LockedPrefix:        svc.LockedPrefix,
+		IgnoredTags:         svc.IgnoredTags,
 	})
 	return out, "", "", curMatched
+}
+
+// ReevaluateLocalServices 基于本地 SQLite 已缓存的标签列表与最新忽略/前缀锁定规则，毫秒级重算指定服务的待更新结论（零远程请求）。
+func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []string) {
+	if s == nil || s.st == nil || s.st.DB == nil || len(serviceKeys) == 0 {
+		return
+	}
+	ignoreRules, _ := s.ign.ListAll(ctx)
+	now := time.Now().Unix()
+
+	seen := make(map[string]bool, len(serviceKeys))
+	for _, rawKey := range serviceKeys {
+		sk := strings.TrimSpace(rawKey)
+		if sk == "" || seen[sk] {
+			continue
+		}
+		seen[sk] = true
+
+		var (
+			svcName, imageRef, imageID, repoDigest, svcPlat, labelsJSON, curTagsJ string
+			appSource, hostTransport                                              string
+			fKind                                                                 string
+		)
+		err := s.st.DB.QueryRowContext(ctx, `
+			SELECT s.name, COALESCE(s.image_ref,''), COALESCE(s.image_id,''), COALESCE(s.repo_digest,''),
+			       COALESCE(s.platform,''), COALESCE(s.labels_json,''), COALESCE(s.current_tags_json,''),
+			       COALESCE(a.source,'standalone'), COALESCE(h.transport,'local'),
+			       COALESCE(f.kind,'')
+			FROM service s
+			JOIN app a ON a.key = s.app_key
+			JOIN host h ON h.id = a.host_id
+			LEFT JOIN finding f ON f.service_key = s.key
+			WHERE s.key=? AND s.gone_at IS NULL AND a.gone_at IS NULL`, sk).Scan(
+			&svcName, &imageRef, &imageID, &repoDigest,
+			&svcPlat, &labelsJSON, &curTagsJ,
+			&appSource, &hostTransport,
+			&fKind,
+		)
+		if err != nil || appSource == "vendor_managed" || fKind == string(classify.KindCheckFailed) || fKind == string(classify.KindUncomparable) {
+			continue
+		}
+		ref, err := version.ParseImageRef(imageRef)
+		if err != nil || ref.IsPinnedDigest() {
+			continue
+		}
+
+		cacheKey := "tags:" + ref.Registry + "/" + ref.Repository
+		var cachedBlob []byte
+		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=?`, cacheKey).Scan(&cachedBlob); err != nil || len(cachedBlob) == 0 {
+			continue
+		}
+		var cachedEntries []registry.TagDigestEntry
+		if json.Unmarshal(cachedBlob, &cachedEntries) != nil || len(cachedEntries) == 0 {
+			continue
+		}
+
+		curParsed := version.ParseTag(ref.Tag)
+		var mf *registry.ManifestResult
+		var remMatched []string
+
+		mfCacheKey := "manifest:" + ref.Registry + "/" + ref.Repository + ":" + ref.Tag + "@" + svcPlat
+		var mfBlob []byte
+		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=?`, mfCacheKey).Scan(&mfBlob); err == nil && len(mfBlob) > 0 {
+			var cachedMf registry.ManifestResult
+			if json.Unmarshal(mfBlob, &cachedMf) == nil && (cachedMf.RepoDigest != "" || cachedMf.ConfigDigest != "") {
+				mf = &cachedMf
+			}
+		}
+
+		if curParsed.Scheme == version.SchemeUnknown {
+			if mf == nil {
+				// 滚动标签回退：仅在缓存条目含该标签自身 Digest/ConfigDigest 时才在本地重算
+				for i := range cachedEntries {
+					if cachedEntries[i].Name == ref.Tag && (cachedEntries[i].RepoDigest != "" || cachedEntries[i].ConfigDigest != "") {
+						mf = &registry.ManifestResult{
+							RepoDigest:   cachedEntries[i].RepoDigest,
+							ConfigDigest: cachedEntries[i].ConfigDigest,
+						}
+						break
+					}
+				}
+			}
+			if mf == nil {
+				continue
+			}
+			for _, ce := range cachedEntries {
+				if ce.Name == "" {
+					continue
+				}
+				if (mf.RepoDigest != "" && ce.RepoDigest == mf.RepoDigest) ||
+					(mf.ConfigDigest != "" && ce.ConfigDigest == mf.ConfigDigest) {
+					remMatched = append(remMatched, ce.Name)
+				}
+			}
+		} else {
+			if mf == nil {
+				mf = &registry.ManifestResult{RepoDigest: repoDigest}
+				for _, ce := range cachedEntries {
+					if ce.Name == ref.Tag {
+						if ce.RepoDigest != "" {
+							mf.RepoDigest = ce.RepoDigest
+						}
+						if ce.ConfigDigest != "" {
+							mf.ConfigDigest = ce.ConfigDigest
+						}
+						break
+					}
+				}
+			}
+			// dsm_api 模式无本地 RepoDigest（仅靠 ImageID 与 ConfigDigest 比对）：
+			// 若 Manifest 缓存已过期但该容器此前并非 digest_update，复用本地 ImageID 让纯版本号候选重算正常进行
+			if hostTransport == "dsm_api" && repoDigest == "" && imageID != "" && mf.ConfigDigest == "" && fKind != string(classify.KindDigestUpdate) {
+				mf.ConfigDigest = imageID
+			}
+		}
+
+		var labels map[string]string
+		if labelsJSON != "" {
+			_ = json.Unmarshal([]byte(labelsJSON), &labels)
+		}
+		var curMatched []string
+		if curTagsJ != "" {
+			_ = json.Unmarshal([]byte(curTagsJ), &curMatched)
+		}
+
+		rule := ignoreRules[sk]
+		lockedPref := ""
+		if rule.Mode != ignore.ModeForever {
+			lockedPref = rule.Prefix
+		}
+
+		out := classify.Evaluate(classify.Input{
+			Ref:                 ref,
+			ServiceName:         svcName,
+			LocalRepoDigest:     repoDigest,
+			LocalImageID:        imageID,
+			Labels:              labels,
+			LocalVersionLabel:   classify.ExtractVersionLabel(labels),
+			RemoteManifest:      mf,
+			CurrentMatchedTags:  curMatched,
+			RemoteMatchedTags:   remMatched,
+			CandidateTags:       cachedEntries,
+			HostPlatform:        svcPlat,
+			AllowImageIDCompare: hostTransport == "dsm_api",
+			LockedPrefix:        lockedPref,
+			IgnoredTags:         rule.IgnoredTags,
+		})
+		if out.Kind == classify.KindUncomparable {
+			continue
+		}
+
+		reasonStored := out.Reason
+		if out.DatabaseName != "" {
+			reasonStored = out.Reason + "|" + out.DatabaseName
+			if out.RoleKind != "" {
+				reasonStored += "|" + out.RoleKind
+			}
+		}
+		targetTagsJSON, _ := json.Marshal(out.TargetTags)
+		linksJSON, _ := json.Marshal(out.Links)
+
+		_, _ = s.st.DB.ExecContext(ctx, `
+			UPDATE finding SET
+				kind=?,
+				category=?,
+				reason=?,
+				current_version=CASE WHEN ? != '' THEN ? ELSE current_version END,
+				current_resolved_tag=CASE WHEN ? != '' THEN ? ELSE current_resolved_tag END,
+				target_version=?,
+				target_resolved_tag=?,
+				target_ref=?,
+				target_digest=?,
+				target_tags_json=?,
+				hint=?,
+				links_json=CASE WHEN ? != '{}' THEN ? ELSE links_json END,
+				checked_at=CASE WHEN checked_at > 0 THEN checked_at ELSE ? END
+			WHERE service_key=?`,
+			string(out.Kind), string(out.Category), reasonStored,
+			out.CurrentVersion, out.CurrentVersion,
+			out.CurrentResolvedTag, out.CurrentResolvedTag,
+			out.TargetVersion, out.TargetResolvedTag,
+			out.TargetRef, out.TargetDigest,
+			string(targetTagsJSON), out.Hint,
+			string(linksJSON), string(linksJSON),
+			now, sk,
+		)
+	}
 }

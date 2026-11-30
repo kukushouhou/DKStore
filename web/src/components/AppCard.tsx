@@ -39,7 +39,6 @@ import AppIconAvatar from './AppIconAvatar'
 import ContainerMetaModal from './ContainerMetaModal'
 import DeleteAppModal from './DeleteAppModal'
 import DetailDrawer from './DetailDrawer'
-import IgnorePolicyModal from './IgnorePolicyModal'
 import {
   buildMetaContextFromCard,
   getHomeCardDisplayInfo,
@@ -147,7 +146,7 @@ export default function AppCard({
   const [metaOpen, setMetaOpen] = useState(false)
   const [pickerSvc, setPickerSvc] = useState<ServiceItem | null>(null)
   const [pickerInitialTab, setPickerInitialTab] = useState<'version' | 'config'>('version')
-  const [ignoreOpen, setIgnoreOpen] = useState(false)
+  const [skippingVer, setSkippingVer] = useState(false)
   const [projectModalOpen, setProjectModalOpen] = useState(false)
   const [projectInitialTab, setProjectInitialTab] = useState<'direct' | 'yaml'>('direct')
   const [detailOpen, setDetailOpen] = useState(false)
@@ -204,12 +203,14 @@ export default function AppCard({
   const effIgnoreMode = app.ignoreMode ?? primaryService?.ignoreMode
   const isIgnored = Boolean(app.ignored || app.group === 'ignored' || effIgnoreMode || primaryService?.ignored)
   const effIgnorePrefix = app.ignorePrefix ?? primaryService?.ignorePrefix ?? ''
-  const effIgnoreTargetTag =
-    app.ignoreTargetTag ??
-    primaryService?.ignoreTargetTag ??
-    app.summaryTarget ??
-    primaryService?.targetVersion ??
-    ''
+  const effPolicyMode =
+    app.policyMode ??
+    primaryService?.policyMode ??
+    (effIgnoreMode === 'forever' ? 'forever' : effIgnorePrefix ? 'prefix' : 'all')
+  const effIgnoredCount =
+    app.ignoredCount ??
+    primaryService?.ignoredCount ??
+    (effIgnoreMode === 'this_version' && isIgnored ? 1 : 0)
 
   const activeJobsForApp: UpdateJobItem[] = useMemo(() => {
     const seen = new Set<string>()
@@ -485,20 +486,75 @@ export default function AppCard({
   const handleRestoreReminder = async () => {
     setRestoring(true)
     try {
-      const igSvcs = app.services.filter((s) => s.ignored || Boolean(s.ignoreMode))
-      if (igSvcs.length > 0 && isMultiContainer) {
-        await Promise.all(igSvcs.map((s) => api.removeIgnoreByService(s.key)))
-      } else if (app.services.length === 1 && isMultiContainer) {
-        await api.removeIgnoreByService(app.services[0].key)
+      const targetKeys = app.services.length > 0 ? app.services.map((s) => s.key) : []
+      if (targetKeys.length > 0) {
+        await api.setIgnore({ serviceKeys: targetKeys, mode: 'all' })
       } else {
         await api.removeIgnoreByApp(app.key)
       }
       message.success(t.ignoreModal.restored)
+      void qc.invalidateQueries({ queryKey: ['containers-cached'], refetchType: 'all' })
+      void qc.invalidateQueries({ queryKey: ['containers-fast'], refetchType: 'all' })
+      void qc.invalidateQueries({ queryKey: ['containers'], refetchType: 'all' })
       onChanged()
     } catch (e) {
       showApiError(e)
     } finally {
       setRestoring(false)
+    }
+  }
+
+  const handleSkipCurrentVersion = async () => {
+    const updatableSvcs = app.services.filter(
+      (s) => (s.kind === 'digest_update' || s.kind === 'version_update') && !s.ignored,
+    )
+    if ((updatableSvcs.length === 0 && ignoreKeys.length === 0) || skippingVer) return
+    setSkippingVer(true)
+    try {
+      let singleSkippedTag = ''
+      if (updatableSvcs.length > 0) {
+        for (const svc of updatableSvcs) {
+          const rawVer = svc.rawTargetVersion || svc.targetVersion || ''
+          const cleanTag = unwrapConcreteVersion(rawVer)
+          const targetTag =
+            cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
+              ? cleanTag
+              : undefined
+          if (updatableSvcs.length === 1 && targetTag) {
+            singleSkippedTag = targetTag
+          }
+          await api.setIgnore({
+            serviceKeys: [svc.key],
+            mode: 'this_version',
+            targetTag,
+            targetDigest: svc.targetDigest,
+          })
+        }
+      } else {
+        const rawVer = primaryService?.rawTargetVersion || tgtVer
+        const cleanTag = unwrapConcreteVersion(rawVer)
+        const targetTag =
+          cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
+            ? cleanTag
+            : undefined
+        if (targetTag) singleSkippedTag = targetTag
+        await api.setIgnore({
+          serviceKeys: ignoreKeys,
+          mode: 'this_version',
+          targetTag,
+          targetDigest: primaryService?.targetDigest,
+        })
+      }
+      message.success(
+        singleSkippedTag
+          ? t.home.skippedThisVerMsg.replace('{ver}', singleSkippedTag)
+          : t.home.skippedGenericMsg,
+      )
+      onChanged()
+    } catch (e) {
+      showApiError(e)
+    } finally {
+      setSkippingVer(false)
     }
   }
 
@@ -512,6 +568,9 @@ export default function AppCard({
     try {
       await api.setIgnore({ serviceKeys: targetKeys, mode: 'forever' })
       message.success(t.home.failedIgnoreSaved)
+      void qc.invalidateQueries({ queryKey: ['containers-cached'], refetchType: 'all' })
+      void qc.invalidateQueries({ queryKey: ['containers-fast'], refetchType: 'all' })
+      void qc.invalidateQueries({ queryKey: ['containers'], refetchType: 'all' })
       onChanged()
     } catch (e) {
       showApiError(e)
@@ -536,35 +595,6 @@ export default function AppCard({
     return (
       <Tag variant="filled" color="warning" style={{ margin: 0, flexShrink: 0 }}>
         {text}
-      </Tag>
-    )
-  }
-
-  // 无需更新卡片上的忽略/锁定标签
-  const renderIgnoredBadge = () => {
-    if (!isNoUpdate || !isIgnored) return null
-    if (effIgnoreMode === 'prefix' && effIgnorePrefix) {
-      return (
-        <Tag variant="filled" color="processing" style={{ margin: 0, flexShrink: 0 }}>
-          {t.home.badgeLockedPrefix.replace('{prefix}', effIgnorePrefix)}
-        </Tag>
-      )
-    }
-    if (effIgnoreMode === 'this_version') {
-      const cleanIgnoredTag = unwrapConcreteVersion(effIgnoreTargetTag)
-      const label =
-        cleanIgnoredTag && !cleanIgnoredTag.includes(' ')
-          ? t.home.badgeSkippedTag.replace('{tag}', cleanIgnoredTag)
-          : t.home.badgeSkippedGeneric
-      return (
-        <Tag variant="filled" color="warning" style={{ margin: 0, flexShrink: 0 }}>
-          {label}
-        </Tag>
-      )
-    }
-    return (
-      <Tag variant="filled" style={{ margin: 0, flexShrink: 0 }}>
-        {t.home.badgeMuted}
       </Tag>
     )
   }
@@ -713,14 +743,6 @@ export default function AppCard({
                       }}
                     />
                   </Tooltip>
-                  {!isChecking && renderNotRunningBadge()}
-                  {!isChecking && renderRoleBadge()}
-                  {!isChecking && renderIgnoredBadge()}
-                  {app.hostStatus === 'offline' && (
-                    <Tag variant="filled" color="error" style={{ margin: 0, flexShrink: 0 }}>
-                      {t.home.tagOffline}
-                    </Tag>
-                  )}
                 </Flex>
 
                 <Typography.Text
@@ -754,8 +776,17 @@ export default function AppCard({
             )}
           </Flex>
 
-          {userTags.length > 0 && (
+          {((!isChecking && (Boolean(renderNotRunningBadge()) || Boolean(renderRoleBadge()))) ||
+            app.hostStatus === 'offline' ||
+            userTags.length > 0) && (
             <Flex wrap="wrap" gap={6} style={{ marginTop: 10 }}>
+              {!isChecking && renderNotRunningBadge()}
+              {!isChecking && renderRoleBadge()}
+              {app.hostStatus === 'offline' && (
+                <Tag variant="filled" color="error" style={{ margin: 0, flexShrink: 0 }}>
+                  {t.home.tagOffline}
+                </Tag>
+              )}
               {userTags.map((tg) => {
                 const active = activeTag === tg
                 return (
@@ -832,41 +863,56 @@ export default function AppCard({
                   {curVer}
                 </Tag>
 
-                {!isIgnored ? (
-                  app.source === 'vendor_managed' ? (
-                    <Typography.Text
-                      type="secondary"
-                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                    >
-                      {t.home.tagVendor}
-                    </Typography.Text>
-                  ) : primaryService?.kind === 'check_failed' ? (
-                    <Typography.Text
-                      type="warning"
-                      strong
-                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                    >
-                      {primaryService.errorKind === 'not_found'
-                        ? t.home.repoNotFoundStatus
-                        : t.home.checkFailedStatus}
-                    </Typography.Text>
-                  ) : primaryService?.kind === 'uncomparable' ? (
-                    <Typography.Text
-                      type="secondary"
-                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                    >
-                      {t.home.localImageStatus}
-                    </Typography.Text>
-                  ) : (
-                    <Typography.Text
-                      type="success"
-                      strong
-                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                    >
-                      {t.home.upToDateStatus}
-                    </Typography.Text>
-                  )
-                ) : effIgnoreMode === 'prefix' && effIgnorePrefix ? (
+                {app.source === 'vendor_managed' ? (
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                  >
+                    {t.home.tagVendor}
+                  </Typography.Text>
+                ) : effPolicyMode === 'forever' ? (
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                  >
+                    {t.home.pausedReminderStatus}
+                  </Typography.Text>
+                ) : primaryService?.kind === 'check_failed' ? (
+                  <Typography.Text
+                    type="warning"
+                    strong
+                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                  >
+                    {primaryService.errorKind === 'not_found'
+                      ? t.home.repoNotFoundStatus
+                      : t.home.checkFailedStatus}
+                  </Typography.Text>
+                ) : primaryService?.kind === 'uncomparable' ? (
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                  >
+                    {t.home.localImageStatus}
+                  </Typography.Text>
+                ) : effIgnoredCount > 0 ? (
+                  <Typography.Link
+                    type="secondary"
+                    onClick={() => {
+                      if (primaryService) {
+                        setPickerInitialTab('version')
+                        setPickerSvc(primaryService)
+                      }
+                    }}
+                    style={{
+                      fontSize: token.fontSizeSM,
+                      flexShrink: 0,
+                      textDecoration: 'underline dashed',
+                      textUnderlineOffset: 3,
+                    }}
+                  >
+                    {t.home.ignoredCountStatus.replace('{count}', String(effIgnoredCount))}
+                  </Typography.Link>
+                ) : effPolicyMode === 'prefix' && effIgnorePrefix ? (
                   <Typography.Text
                     type="secondary"
                     style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
@@ -875,10 +921,11 @@ export default function AppCard({
                   </Typography.Text>
                 ) : (
                   <Typography.Text
-                    type="secondary"
+                    type="success"
+                    strong
                     style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
                   >
-                    {t.home.pausedReminderStatus}
+                    {t.home.upToDateStatus}
                   </Typography.Text>
                 )}
               </Flex>
@@ -1170,7 +1217,7 @@ export default function AppCard({
                       {t.home.ignoreReminderBtn}
                     </Button>
                   )}
-                {isIgnored && (
+                {effPolicyMode === 'forever' && (
                   <Button
                     size="small"
                     type="primary"
@@ -1241,8 +1288,8 @@ export default function AppCard({
               </Space>
             ) : (
               <Space size={8} style={{ flexShrink: 0 }}>
-                <Button size="small" onClick={() => setIgnoreOpen(true)}>
-                  {t.home.ignore}
+                <Button size="small" loading={skippingVer} onClick={handleSkipCurrentVersion}>
+                  {t.home.skipThisVerBtn}
                 </Button>
 
                 {app.source === 'vendor_managed' ? (
@@ -1364,19 +1411,6 @@ export default function AppCard({
         initialTab={pickerInitialTab}
         onClose={() => setPickerSvc(null)}
         onUpdated={onChanged}
-      />
-
-      {/* 忽略策略设置弹窗 */}
-      <IgnorePolicyModal
-        open={ignoreOpen}
-        name={app.name}
-        subtitle={subtitle}
-        serviceKeys={ignoreKeys}
-        currentVersion={curVer !== t.home.unknownCurrent ? curVer : undefined}
-        targetVersion={tgtVer !== t.home.newImageDetected ? tgtVer : undefined}
-        targetDigest={primaryService?.targetDigest}
-        onClose={() => setIgnoreOpen(false)}
-        onSuccess={onChanged}
       />
 
       {/* 多容器项目协同更新 / 按官方新版配置更新弹窗 */}

@@ -46,6 +46,8 @@ type Input struct {
 	// AllowImageIDCompare 仅在主机传输方式为群晖 dsm_api（拿不到 RepoDigest）时为 true，
 	// 允许在无 RepoDigest 时用本地 ImageID 与远端对应平台的 ConfigDigest 比对。
 	AllowImageIDCompare bool
+	LockedPrefix        string   // 用户显式锁定的版本号前缀（如 "2.8"）
+	IgnoredTags         []string // 用户已忽略的特定版本标签集合
 	Lang                i18n.Lang
 }
 
@@ -354,18 +356,47 @@ func Evaluate(in Input) Output {
 			out.Candidates = &cands
 		}
 	}
+	isCandIgnored := func(tagName string) bool {
+		if len(in.IgnoredTags) == 0 {
+			return false
+		}
+		norm := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tagName), "v"), "V")
+		for _, ig := range in.IgnoredTags {
+			igClean := strings.TrimSpace(ig)
+			if igClean == "" {
+				continue
+			}
+			if strings.EqualFold(igClean, tagName) {
+				return true
+			}
+			igNorm := strings.TrimPrefix(strings.TrimPrefix(igClean, "v"), "V")
+			if norm != "" && strings.EqualFold(norm, igNorm) {
+				return true
+			}
+		}
+		return false
+	}
+
 	if curTag.Scheme != version.SchemeUnknown {
 		// 附录 D.1：单段（如 :2 / :16）严格限定在该主版本前缀内；两段（如 :8.3 / :16.4）严格限定在该 major.minor 前缀内，绝不越界推荐 3.x / 9.x / 8.4
 		scopePrefix := ""
 		if curTag.Precision == 1 || curTag.Precision == 2 {
 			scopePrefix = curTag.CoreVersion()
 		}
+		lockedPref := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(in.LockedPrefix), "v"), "V")
 		for i := range in.CandidateTags {
-			cand := version.ParseTag(in.CandidateTags[i].Name)
+			rawName := in.CandidateTags[i].Name
+			if isCandIgnored(rawName) {
+				continue
+			}
+			cand := version.ParseTag(rawName)
 			if !version.CompatibleCandidate(curTag, cand) {
 				continue
 			}
 			if scopePrefix != "" && !version.MatchesPrefix(cand, scopePrefix) {
+				continue
+			}
+			if lockedPref != "" && !version.MatchesPrefix(cand, lockedPref) {
 				continue
 			}
 			if version.Compare(cand, curTag) <= 0 {
@@ -510,9 +541,66 @@ func Evaluate(in Input) Output {
 
 	// 7. 滚动标签（latest 等）、浮动版本（:2 / :8.3）或同版本重推的 Digest 变化
 	if digestChanged {
+		remoteBest, remoteResolvedTag := resolveRemoteBest()
+		lockedPref := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(in.LockedPrefix), "v"), "V")
+		remoteSuppressed := false
+		if remoteBest != "" {
+			if isCandIgnored(remoteBest) {
+				remoteSuppressed = true
+			} else if lockedPref != "" {
+				if pRem := version.ParseTag(remoteBest); pRem.Scheme != version.SchemeUnknown && !version.MatchesPrefix(pRem, lockedPref) {
+					remoteSuppressed = true
+				}
+			}
+		}
+		if remoteSuppressed {
+			if out.CurrentResolvedTag != "" {
+				pBase := version.ParseTag(out.CurrentResolvedTag)
+				if pBase.Scheme != version.SchemeUnknown {
+					var bestCand *version.ParsedTag
+					var bestEntry *registry.TagDigestEntry
+					for i := range in.CandidateTags {
+						rn := in.CandidateTags[i].Name
+						if isCandIgnored(rn) {
+							continue
+						}
+						cand := version.ParseTag(rn)
+						if !version.CompatibleCandidate(pBase, cand) {
+							continue
+						}
+						if lockedPref != "" && !version.MatchesPrefix(cand, lockedPref) {
+							continue
+						}
+						if version.Compare(cand, pBase) <= 0 {
+							continue
+						}
+						if bestCand == nil || version.Compare(cand, *bestCand) > 0 {
+							cCopy := cand
+							bestCand = &cCopy
+							bestEntry = &in.CandidateTags[i]
+						}
+					}
+					if bestCand != nil {
+						out.Kind = KindVersionUpdate
+						out.Category = CategoryNormal
+						out.TargetVersion = bestCand.Raw
+						out.TargetResolvedTag = bestCand.Raw
+						out.TargetRef = in.Ref.WithTag(bestCand.Raw)
+						if bestEntry != nil {
+							out.TargetDigest = bestEntry.RepoDigest
+						}
+						out.TargetTags = []string{bestCand.Raw}
+						out.Links = resolveLinks(ruleSet, in.Ref, nil, in.Labels, out.TargetVersion)
+						return out
+					}
+				}
+			}
+			out.Links = resolveLinks(ruleSet, in.Ref, nil, in.Labels, "")
+			return out
+		}
+
 		out.Kind = KindDigestUpdate
 		out.Category = CategoryNormal
-		remoteBest, remoteResolvedTag := resolveRemoteBest()
 		applyDigestVersions(remoteBest, remoteResolvedTag)
 		if remoteBest == "" && curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3 {
 			out.Reason = "republished"

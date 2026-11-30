@@ -3,6 +3,7 @@ import type {
   AppRuntimeTree,
   ContainerRuntimeStat,
   LocalMeta,
+  ReminderPolicyMode,
   ServiceItem,
   ServicePortItem,
 } from '../api/client'
@@ -264,6 +265,11 @@ export interface MetaScopeOption {
   isProject: boolean
   ports: PortCandidate[]
   initialMeta?: LocalMeta
+  serviceKey?: string
+  currentVersion?: string
+  canEditPolicy?: boolean
+  initialPolicyMode?: ReminderPolicyMode
+  initialPolicyPrefix?: string
 }
 
 export interface MetaModalContext {
@@ -274,11 +280,22 @@ export interface MetaModalContext {
   scopes: MetaScopeOption[]
 }
 
+function resolveServicePolicyMode(
+  policyMode?: ReminderPolicyMode,
+  ignoreMode?: string,
+  ignorePrefix?: string,
+): ReminderPolicyMode {
+  if (policyMode === 'forever' || ignoreMode === 'forever') return 'forever'
+  if (policyMode === 'prefix' || ignoreMode === 'prefix' || Boolean(ignorePrefix)) return 'prefix'
+  return 'all'
+}
+
 export function buildMetaContextFromTree(
   tree: AppRuntimeTree,
   targetContainer?: ContainerRuntimeStat,
   wholeProjectLabel = '整个项目',
 ): MetaModalContext {
+  const isVendor = tree.source === 'vendor_managed'
   const isMulti = tree.containers.length > 1
   if (!isMulti) {
     const c = tree.containers[0]
@@ -286,6 +303,8 @@ export function buildMetaContextFromTree(
       port: p,
       ownerName: c.name,
     }))
+    const svcKey = c?.serviceKey || ''
+    const canEdit = Boolean(svcKey && !isVendor && !c?.uncomparable)
     return {
       hostId: tree.hostId,
       hostName: tree.hostName,
@@ -301,12 +320,38 @@ export function buildMetaContextFromTree(
           isProject: false,
           ports,
           initialMeta: tree.meta ?? c?.meta,
+          serviceKey: svcKey,
+          currentVersion: c?.currentVersion,
+          canEditPolicy: canEdit,
+          initialPolicyMode: c?.policyMode ?? 'all',
+          initialPolicyPrefix: c?.policyPrefix ?? '',
         },
       ],
     }
   }
 
   const projPorts = collectPortCandidates(tree.containers, false)
+  const childScopes: MetaScopeOption[] = tree.containers.map((c) => {
+    const mKey = c.metaKey || `${tree.key}/ctr/${c.name}`
+    const svcKey = c.serviceKey || ''
+    const canEdit = Boolean(svcKey && !isVendor && !c.uncomparable)
+    return {
+      scopeId: mKey,
+      targetKey: mKey,
+      label: c.service || c.name,
+      rawName: c.name,
+      iconUrl: c.iconUrl,
+      isProject: false,
+      ports: (c.ports ?? []).map((p) => ({ port: p, ownerName: c.name })),
+      initialMeta: c.meta,
+      serviceKey: svcKey,
+      currentVersion: c.currentVersion,
+      canEditPolicy: canEdit,
+      initialPolicyMode: c.policyMode ?? 'all',
+      initialPolicyPrefix: c.policyPrefix ?? '',
+    }
+  })
+
   const scopes: MetaScopeOption[] = [
     {
       scopeId: 'project',
@@ -317,21 +362,9 @@ export function buildMetaContextFromTree(
       isProject: true,
       ports: projPorts,
       initialMeta: tree.meta,
+      canEditPolicy: childScopes.some((sc) => Boolean(sc.canEditPolicy)),
     },
-    ...tree.containers.map((c) => {
-      const mKey = c.metaKey || `${tree.key}/ctr/${c.name}`
-      const scopeId = mKey
-      return {
-        scopeId,
-        targetKey: mKey,
-        label: c.service || c.name,
-        rawName: c.name,
-        iconUrl: c.iconUrl,
-        isProject: false,
-        ports: (c.ports ?? []).map((p) => ({ port: p, ownerName: c.name })),
-        initialMeta: c.meta,
-      }
-    }),
+    ...childScopes,
   ]
 
   let defaultScopeId = 'project'
@@ -355,6 +388,7 @@ export function buildMetaContextFromCard(
   app: AppCardItem,
   wholeProjectLabel = '整个项目',
 ): MetaModalContext {
+  const isVendor = app.source === 'vendor_managed'
   const pool: ServiceItem[] = app.allServices?.length ? app.allServices : app.services
   const totalCount = app.totalServiceCount ?? pool.length
   const isMulti = totalCount >= 2 && pool.length >= 2
@@ -362,6 +396,12 @@ export function buildMetaContextFromCard(
 
   if (!isMulti) {
     const s = pool[0]
+    const canEdit = Boolean(s?.key && !isVendor && s.kind !== 'uncomparable')
+    const pMode = resolveServicePolicyMode(
+      s?.policyMode ?? app.policyMode,
+      s?.ignoreMode ?? app.ignoreMode,
+      s?.ignorePrefix ?? app.ignorePrefix,
+    )
     return {
       hostId: app.hostId,
       hostName: app.hostName,
@@ -377,12 +417,38 @@ export function buildMetaContextFromCard(
           isProject: false,
           ports: (s?.ports ?? []).map((p) => ({ port: p, ownerName: s.name })),
           initialMeta: app.meta ?? s?.meta,
+          serviceKey: s?.key,
+          currentVersion: s?.currentVersion || app.summaryCurrent,
+          canEditPolicy: canEdit,
+          initialPolicyMode: pMode,
+          initialPolicyPrefix: s?.ignorePrefix ?? app.ignorePrefix ?? '',
         },
       ],
     }
   }
 
   const projPorts = collectPortCandidates(pool, false)
+  const childScopes: MetaScopeOption[] = pool.map((s) => {
+    const mKey = s.metaKey || `${app.key}/svc/${s.name}`
+    const canEdit = Boolean(s.key && !isVendor && s.kind !== 'uncomparable')
+    const pMode = resolveServicePolicyMode(s.policyMode, s.ignoreMode, s.ignorePrefix)
+    return {
+      scopeId: mKey,
+      targetKey: mKey,
+      label: s.name,
+      rawName: s.name,
+      iconUrl: s.iconUrl,
+      isProject: false,
+      ports: (s.ports ?? []).map((p) => ({ port: p, ownerName: s.name })),
+      initialMeta: s.meta,
+      serviceKey: s.key,
+      currentVersion: s.currentVersion,
+      canEditPolicy: canEdit,
+      initialPolicyMode: pMode,
+      initialPolicyPrefix: s.ignorePrefix ?? '',
+    }
+  })
+
   const scopes: MetaScopeOption[] = [
     {
       scopeId: 'project',
@@ -393,20 +459,9 @@ export function buildMetaContextFromCard(
       isProject: true,
       ports: projPorts,
       initialMeta: app.meta,
+      canEditPolicy: childScopes.some((sc) => Boolean(sc.canEditPolicy)),
     },
-    ...pool.map((s) => {
-      const mKey = s.metaKey || `${app.key}/svc/${s.name}`
-      return {
-        scopeId: mKey,
-        targetKey: mKey,
-        label: s.name,
-        rawName: s.name,
-        iconUrl: s.iconUrl,
-        isProject: false,
-        ports: (s.ports ?? []).map((p) => ({ port: p, ownerName: s.name })),
-        initialMeta: s.meta,
-      }
-    }),
+    ...childScopes,
   ]
 
   let defaultScopeId = 'project'

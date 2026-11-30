@@ -346,36 +346,35 @@ func (s *Service) StartUpdatesWithItems(ctx context.Context, items []UpdateItemR
 }
 
 func (s *Service) applyPostUpdatePolicy(ctx context.Context, item UpdateItemRequest, prevFindingVer string) error {
-	if s.ign == nil || item.PolicyMode == "" {
+	if s.ign == nil || (item.PolicyMode == "" && item.SkipTargetTag == "") {
 		return nil
 	}
 	switch item.PolicyMode {
 	case "all":
-		return s.ign.Remove(ctx, item.ServiceKey)
+		if err := s.ign.SetPolicy(ctx, []string{item.ServiceKey}, ignore.ModeAll, "", ""); err != nil {
+			return err
+		}
 	case "skip_latest":
 		skipTag := item.SkipTargetTag
 		if skipTag == "" {
 			skipTag = prevFindingVer
 		}
-		return s.ign.SetWithOptions(ctx, ignore.SetOptions{
-			ServiceKeys: []string{item.ServiceKey},
-			Mode:        ignore.ModeThisVersion,
-			TargetTag:   skipTag,
-		})
+		return s.ign.AddIgnoredVersion(ctx, []string{item.ServiceKey}, skipTag, "", "")
 	case "prefix":
-		return s.ign.SetWithOptions(ctx, ignore.SetOptions{
-			ServiceKeys: []string{item.ServiceKey},
-			Mode:        ignore.ModePrefix,
-			Prefix:      item.PolicyPrefix,
-		})
+		if err := s.ign.SetPolicy(ctx, []string{item.ServiceKey}, ignore.ModePrefix, item.PolicyPrefix, ""); err != nil {
+			return err
+		}
 	case "forever":
-		return s.ign.SetWithOptions(ctx, ignore.SetOptions{
-			ServiceKeys: []string{item.ServiceKey},
-			Mode:        ignore.ModeForever,
-		})
-	default:
-		return nil
+		if err := s.ign.SetPolicy(ctx, []string{item.ServiceKey}, ignore.ModeForever, "", ""); err != nil {
+			return err
+		}
 	}
+	if item.SkipTargetTag != "" && item.PolicyMode != "skip_latest" && item.PolicyMode != "forever" {
+		if err := s.ign.AddIgnoredVersion(ctx, []string{item.ServiceKey}, item.SkipTargetTag, "", ""); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest, lang i18n.Lang) (Job, bool, string, error) {

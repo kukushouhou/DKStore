@@ -35,6 +35,7 @@ import { parseComposeServices, patchComposeServiceInYaml } from './configSync'
 import DeleteAppModal from './DeleteAppModal'
 import StoppedUpdateModal from './StoppedUpdateModal'
 import VersionPickerModal, { type VersionPickSelection } from './VersionPickerModal'
+import { unwrapConcreteVersion } from './versionUtils'
 
 interface ProjectUpdateModalProps {
   open: boolean
@@ -113,6 +114,7 @@ function ProjectUpdateModalBody({
   const [overrides, setOverrides] = useState<Record<string, VersionPickSelection>>({})
   const [pickerSvc, setPickerSvc] = useState<ServiceItem | null>(null)
   const [submittingDirect, setSubmittingDirect] = useState(false)
+  const [skippingSvcKey, setSkippingSvcKey] = useState('')
 
   // YAML 编辑状态
   const [yamlLoaded, setYamlLoaded] = useState(false)
@@ -205,6 +207,40 @@ function ProjectUpdateModalBody({
 
   const selectAllUpdatable = () => {
     setCheckedKeys(new Set(updatableServices.map((s) => s.key)))
+  }
+
+  const handleSkipServiceVersion = async (svc: ServiceItem) => {
+    if (skippingSvcKey) return
+    const rawVer = svc.rawTargetVersion || svc.targetVersion || ''
+    const cleanTag = unwrapConcreteVersion(rawVer)
+    const targetTag =
+      cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
+        ? cleanTag
+        : undefined
+    setSkippingSvcKey(svc.key)
+    try {
+      await api.setIgnore({
+        serviceKeys: [svc.key],
+        mode: 'this_version',
+        targetTag,
+        targetDigest: svc.targetDigest,
+      })
+      setCheckedKeys((prev) => {
+        const next = new Set(prev)
+        next.delete(svc.key)
+        return next
+      })
+      message.success(
+        targetTag
+          ? t.home.skippedThisVerMsg.replace('{ver}', targetTag)
+          : t.home.skippedGenericMsg,
+      )
+      onUpdated()
+    } catch (e) {
+      showApiError(e)
+    } finally {
+      setSkippingSvcKey('')
+    }
   }
 
   const isSvcStopped = (svc: ServiceItem): boolean =>
@@ -479,6 +515,17 @@ function ProjectUpdateModalBody({
                 const extLink = svc.links.releases || svc.links.repo
 
                 if (!updatable) {
+                  const svcPolicyMode =
+                    svc.policyMode ??
+                    (svc.ignoreMode === 'forever'
+                      ? 'forever'
+                      : svc.ignorePrefix
+                        ? 'prefix'
+                        : 'all')
+                  const svcIgnoredCount =
+                    svc.ignoredCount ??
+                    (svc.ignoreMode === 'this_version' && svc.ignored ? 1 : 0)
+
                   return (
                     <Flex
                       key={svc.key}
@@ -490,7 +537,7 @@ function ProjectUpdateModalBody({
                         borderRadius: token.borderRadiusLG,
                         border: `1px solid ${token.colorBorderSecondary}`,
                         background: token.colorFillAlter,
-                        opacity: 0.65,
+                        opacity: 0.72,
                       }}
                     >
                       <Space size={10} align="center">
@@ -516,13 +563,26 @@ function ProjectUpdateModalBody({
                           </Tag>
                         )}
                       </Space>
-                      <Tag
-                        color={svc.ignored ? 'default' : 'success'}
-                        variant="filled"
-                        style={{ margin: 0 }}
-                      >
-                        {svc.ignored ? t.home.pausedReminderStatus : t.projectUpdate.upToDate}
-                      </Tag>
+                      {svcPolicyMode === 'forever' ? (
+                        <Tag color="default" variant="filled" style={{ margin: 0 }}>
+                          {t.home.pausedReminderStatus}
+                        </Tag>
+                      ) : svcIgnoredCount > 0 ? (
+                        <Typography.Link
+                          onClick={() => setPickerSvc(svc)}
+                          style={{ fontSize: token.fontSizeSM }}
+                        >
+                          {t.home.ignoredCountStatus.replace('{count}', String(svcIgnoredCount))}
+                        </Typography.Link>
+                      ) : svcPolicyMode === 'prefix' && svc.ignorePrefix ? (
+                        <Tag color="success" variant="filled" style={{ margin: 0 }}>
+                          {t.home.latestInPrefix.replace('{prefix}', svc.ignorePrefix)}
+                        </Tag>
+                      ) : (
+                        <Tag color="success" variant="filled" style={{ margin: 0 }}>
+                          {t.projectUpdate.upToDate}
+                        </Tag>
+                      )}
                     </Flex>
                   )
                 }
@@ -613,18 +673,30 @@ function ProjectUpdateModalBody({
                       </div>
                     </Flex>
 
-                    {extLink && (
-                      <Typography.Link
-                        href={extLink}
-                        target="_blank"
-                        onClick={(e) => e.stopPropagation()}
-                        style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                    <Space size={8} align="center" style={{ flexShrink: 0 }}>
+                      {extLink && (
+                        <Typography.Link
+                          href={extLink}
+                          target="_blank"
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ fontSize: token.fontSizeSM }}
+                        >
+                          {svc.links.releases
+                            ? t.projectUpdate.releaseNotesExt
+                            : t.projectUpdate.repoExt}
+                        </Typography.Link>
+                      )}
+                      <Button
+                        size="small"
+                        loading={skippingSvcKey === svc.key}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleSkipServiceVersion(svc)
+                        }}
                       >
-                        {svc.links.releases
-                          ? t.projectUpdate.releaseNotesExt
-                          : t.projectUpdate.repoExt}
-                      </Typography.Link>
-                    )}
+                        {t.home.skipThisVerBtn}
+                      </Button>
+                    </Space>
                   </Flex>
                 )
               })}
@@ -830,11 +902,15 @@ function ProjectUpdateModalBody({
         subtitle={`${app.hostName}${projectTitle ? ` · ${t.home.projectSubPrefix}${projectTitle}` : ''}`}
         service={pickerSvc}
         initialSelectedTag={pickerSvc ? overrides[pickerSvc.key]?.targetTag : undefined}
-        onPickOnly={(sel) => {
-          if (!pickerSvc) return
-          setOverrides((prev) => ({ ...prev, [pickerSvc.key]: sel }))
-          setCheckedKeys((prev) => new Set(prev).add(pickerSvc.key))
-        }}
+        onPickOnly={
+          pickerSvc && isServiceUpdatable(pickerSvc)
+            ? (sel) => {
+                setOverrides((prev) => ({ ...prev, [pickerSvc.key]: sel }))
+                setCheckedKeys((prev) => new Set(prev).add(pickerSvc.key))
+              }
+            : undefined
+        }
+        onUpdated={onUpdated}
         onClose={() => setPickerSvc(null)}
       />
 

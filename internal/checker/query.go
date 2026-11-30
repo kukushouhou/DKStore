@@ -179,6 +179,9 @@ type ServiceItem struct {
 	IgnoreMode       string                 `json:"ignoreMode,omitempty"`
 	IgnorePrefix     string                 `json:"ignorePrefix,omitempty"`
 	IgnoreTargetTag  string                 `json:"ignoreTargetTag,omitempty"`
+	PolicyMode       string                 `json:"policyMode,omitempty"`
+	IgnoredTags      []string               `json:"ignoredTags,omitempty"`
+	IgnoredCount     int                    `json:"ignoredCount,omitempty"`
 	CheckedAt        int64                  `json:"checkedAt,omitempty"`
 }
 
@@ -209,6 +212,9 @@ type AppCard struct {
 	IgnoreMode        string              `json:"ignoreMode,omitempty"`
 	IgnorePrefix      string              `json:"ignorePrefix,omitempty"`
 	IgnoreTargetTag   string              `json:"ignoreTargetTag,omitempty"`
+	PolicyMode        string              `json:"policyMode,omitempty"`
+	IgnoredTags       []string            `json:"ignoredTags,omitempty"`
+	IgnoredCount      int                 `json:"ignoredCount,omitempty"`
 	ComposeEditable   bool                `json:"composeEditable"`
 	Services          []ServiceItem       `json:"services"`
 	AllServices       []ServiceItem       `json:"allServices,omitempty"`
@@ -396,10 +402,44 @@ func isComposeEditable(appSource, hostTransport, projJSON string) bool {
 	return false
 }
 
-func evaluateServiceIgnoreState(rule ignore.Rule, hasRule bool, fKind, curVer, tgtDigest, tgtVer string) (ignored bool, mode, prefix, targetTag string) {
-	if !hasRule {
-		return false, "", "", ""
+func countActiveIgnoredVersions(rule ignore.Rule, curVer, fKind, tgtDigest string) int {
+	if rule.ServiceKey == "" || rule.PolicyMode() == ignore.ModeForever {
+		return 0
 	}
+	curConcrete := version.UnwrapDisplayVersion(strings.TrimSpace(curVer))
+	if curConcrete == "" {
+		curConcrete = strings.TrimSpace(curVer)
+	}
+	pCur := version.ParseTag(curConcrete)
+
+	count := 0
+	for _, ig := range rule.IgnoredTags {
+		ig = strings.TrimSpace(ig)
+		if ig == "" || ignore.SameVersionTag(ig, curConcrete) {
+			continue
+		}
+		pIg := version.ParseTag(ig)
+		if pIg.Scheme != version.SchemeUnknown {
+			if pCur.Scheme != version.SchemeUnknown && version.Compare(pIg, pCur) <= 0 {
+				continue
+			}
+			if rule.Prefix != "" && !version.MatchesPrefix(pIg, rule.Prefix) {
+				continue
+			}
+		}
+		count++
+	}
+	if count == 0 && rule.TargetDigest != "" && fKind == string(classify.KindDigestUpdate) && rule.TargetDigest == tgtDigest {
+		count = 1
+	}
+	return count
+}
+
+func evaluateServiceIgnoreState(rule ignore.Rule, hasRule bool, fKind, curVer, tgtDigest, tgtVer string) (ignored bool, mode, prefix, targetTag string, ignoredCount int) {
+	if !hasRule {
+		return false, "", "", "", 0
+	}
+	ignoredCount = countActiveIgnoredVersions(rule, curVer, fKind, tgtDigest)
 	isUpd := fKind == string(classify.KindDigestUpdate) || fKind == string(classify.KindVersionUpdate)
 	if isUpd {
 		if ignore.Matches(rule, fKind, tgtDigest, tgtVer) {
@@ -407,27 +447,33 @@ func evaluateServiceIgnoreState(rule ignore.Rule, hasRule bool, fKind, curVer, t
 			if tTag == "" {
 				tTag = tgtVer
 			}
-			return true, rule.Mode, rule.Prefix, tTag
+			m := rule.Mode
+			if rule.HasIgnoredVersion(tgtVer) && m == ignore.ModePrefix {
+				m = ignore.ModeThisVersion
+			}
+			return true, m, rule.Prefix, tTag, ignoredCount
 		}
-		return false, "", rule.Prefix, ""
+		return false, "", rule.Prefix, "", ignoredCount
 	}
-	// 当前无未抑制的新版本时（卡片位于 no_update）：保留用户已配置的永久忽略、前缀锁定或未过期的跳过版本标记
-	switch rule.Mode {
+	// 当前无未抑制的新版本时（卡片位于 no_update）：保留用户已配置的永久忽略、前缀锁定或未过期的已忽略版本计数
+	switch rule.PolicyMode() {
 	case ignore.ModeForever:
-		return true, rule.Mode, "", ""
+		return true, ignore.ModeForever, "", "", 0
 	case ignore.ModePrefix:
-		if rule.Prefix != "" {
-			return true, rule.Mode, rule.Prefix, ""
-		}
-	case ignore.ModeThisVersion:
-		if rule.TargetTag != "" && rule.TargetTag != curVer {
-			return true, rule.Mode, "", rule.TargetTag
+		return true, ignore.ModePrefix, rule.Prefix, "", ignoredCount
+	default:
+		if ignoredCount > 0 {
+			tTag := ""
+			if len(rule.IgnoredTags) > 0 {
+				tTag = rule.IgnoredTags[0]
+			}
+			return true, ignore.ModeThisVersion, "", tTag, ignoredCount
 		}
 		if rule.TargetTag == "" && rule.TargetDigest != "" {
-			return true, rule.Mode, "", ""
+			return true, ignore.ModeThisVersion, "", "", 1
 		}
 	}
-	return false, "", "", ""
+	return false, "", "", "", 0
 }
 
 func iconURLForService(svcKey string) string {
@@ -619,7 +665,8 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 		localErrMsg := i18n.FormatRegistryError(lang, errKind, errMsg)
 
 		rule, hasRule := ignoreRules[svcKey]
-		isIgnored, ignMode, ignPrefix, ignTargetTag := evaluateServiceIgnoreState(rule, hasRule, fKind, curVer, tgtDigest, tgtVer)
+		isIgnored, ignMode, ignPrefix, ignTargetTag, ignCount := evaluateServiceIgnoreState(rule, hasRule, fKind, curVer, tgtDigest, tgtVer)
+		policyMode := rule.PolicyMode()
 
 		svcMetaKey := platform.ContainerMetaKey(appKey, svcName, svcName)
 		var svcMeta *platform.LocalMeta
@@ -661,6 +708,9 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 			IgnoreMode:      ignMode,
 			IgnorePrefix:    ignPrefix,
 			IgnoreTargetTag: ignTargetTag,
+			PolicyMode:      policyMode,
+			IgnoredTags:     rule.IgnoredTags,
+			IgnoredCount:    ignCount,
 			CheckedAt:       checkedAt,
 		}
 		card.Services = append(card.Services, item)
@@ -817,7 +867,8 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 		localErrMsg := i18n.FormatRegistryError(lang, errKind, errMsg)
 
 		rule, hasRule := ignoreRules[svcKey]
-		isIgnored, ignMode, ignPrefix, ignTargetTag := evaluateServiceIgnoreState(rule, hasRule, fKind, curVer, tgtDigest, tgtVer)
+		isIgnored, ignMode, ignPrefix, ignTargetTag, ignCount := evaluateServiceIgnoreState(rule, hasRule, fKind, curVer, tgtDigest, tgtVer)
+		policyMode := rule.PolicyMode()
 
 		svcMetaKey := platform.ContainerMetaKey(aKey, svcName, svcName)
 		var svcMeta *platform.LocalMeta
@@ -859,6 +910,9 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 			IgnoreMode:      ignMode,
 			IgnorePrefix:    ignPrefix,
 			IgnoreTargetTag: ignTargetTag,
+			PolicyMode:      policyMode,
+			IgnoredTags:     rule.IgnoredTags,
+			IgnoredCount:    ignCount,
 			CheckedAt:       checkedAt,
 		}
 		card.Services = append(card.Services, item)
@@ -909,6 +963,9 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 		card.IgnoreMode = nc.IgnoreMode
 		card.IgnorePrefix = nc.IgnorePrefix
 		card.IgnoreTargetTag = nc.IgnoreTargetTag
+		card.PolicyMode = nc.PolicyMode
+		card.IgnoredTags = nc.IgnoredTags
+		card.IgnoredCount = nc.IgnoredCount
 		card.SummaryCurrent = nc.SummaryCurrent
 		card.SummaryTarget = nc.SummaryTarget
 		card.ReasonText = nc.ReasonText
@@ -1002,6 +1059,10 @@ func splitAppCards(base *AppCard) (normalCards, cautionCards, noUpdateCards []Ap
 		c.RoleKind = primary.RoleKind
 		c.IsDatabase = primary.DatabaseName != ""
 		c.Links = primary.Links
+		c.PolicyMode = primary.PolicyMode
+		c.IgnorePrefix = primary.IgnorePrefix
+		c.IgnoredTags = primary.IgnoredTags
+		c.IgnoredCount = primary.IgnoredCount
 		c.UpdateSvcKeys = nil
 		return c
 	}

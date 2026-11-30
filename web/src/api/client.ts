@@ -156,12 +156,25 @@ export interface SaveMetaItem {
   meta: LocalMeta
 }
 
+export type ReminderPolicyMode = 'all' | 'prefix' | 'forever'
+
+export interface SavePolicyItem {
+  serviceKey: string
+  mode: ReminderPolicyMode
+  prefix?: string
+}
+
 export interface ContainerRuntimeStat {
   id: string
   metaKey?: string
+  serviceKey?: string
   name: string
   service?: string
   image: string
+  currentVersion?: string
+  uncomparable?: boolean
+  policyMode?: ReminderPolicyMode
+  policyPrefix?: string
   iconUrl?: string
   state: string
   health?: string
@@ -335,7 +348,7 @@ export interface RepoLink {
   registryUrl?: string
 }
 
-export type IgnoreMode = 'this_version' | 'prefix' | 'forever'
+export type IgnoreMode = 'all' | 'this_version' | 'prefix' | 'forever'
 export type UpdatePolicyMode = 'all' | 'skip_latest' | 'prefix' | 'forever'
 
 export interface ServiceItem {
@@ -372,6 +385,9 @@ export interface ServiceItem {
   ignoreMode?: IgnoreMode
   ignorePrefix?: string
   ignoreTargetTag?: string
+  policyMode?: ReminderPolicyMode
+  ignoredTags?: string[]
+  ignoredCount?: number
   checkedAt?: number
 }
 
@@ -399,6 +415,9 @@ export interface AppCardItem {
   ignoreMode?: IgnoreMode
   ignorePrefix?: string
   ignoreTargetTag?: string
+  policyMode?: ReminderPolicyMode
+  ignoredTags?: string[]
+  ignoredCount?: number
   composeEditable?: boolean
   links: RepoLink
   updateServiceKeys?: string[]
@@ -473,6 +492,9 @@ export interface ServiceTagsResponse {
   currentPrerelease?: boolean
   hasTimestamps?: boolean
   candidates?: UpdateCandidates
+  policyMode?: ReminderPolicyMode
+  policyPrefix?: string
+  ignoredTags?: string[]
 }
 
 export interface SearchServiceTagsOpts {
@@ -857,6 +879,16 @@ export const api = {
     }),
   removeIgnoreByService: (serviceKey: string) =>
     request<{ ok: boolean }>(`/ignore?serviceKey=${encodeURIComponent(serviceKey)}`, { method: 'DELETE' }),
+  removeIgnoredTag: (serviceKey: string, tag: string) =>
+    request<{ ok: boolean }>(
+      `/ignore?serviceKey=${encodeURIComponent(serviceKey)}&tag=${encodeURIComponent(tag)}`,
+      { method: 'DELETE' },
+    ),
+  clearIgnoredTags: (serviceKey: string) =>
+    request<{ ok: boolean }>(
+      `/ignore?serviceKey=${encodeURIComponent(serviceKey)}&clearTags=1`,
+      { method: 'DELETE' },
+    ),
   removeIgnoreByApp: (appKey: string) =>
     request<{ ok: boolean }>(`/ignore?appKey=${encodeURIComponent(appKey)}`, { method: 'DELETE' }),
 
@@ -993,10 +1025,10 @@ export const api = {
     }>(qs ? `/containers?${qs}` : '/containers')
   },
 
-  saveMeta: (items: SaveMetaItem[]) =>
+  saveMeta: (items: SaveMetaItem[], policies?: SavePolicyItem[]) =>
     request<{ ok: boolean }>('/meta', {
       method: 'PUT',
-      body: JSON.stringify({ items }),
+      body: JSON.stringify({ items, ...(policies && policies.length > 0 ? { policies } : {}) }),
     }),
 
   getSettings: () => request<AppSettings>('/settings'),

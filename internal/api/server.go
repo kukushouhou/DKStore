@@ -383,10 +383,11 @@ func (s *Server) handleListContainers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveMeta(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Items     []meta.Entry       `json:"items"`
-		TargetKey string             `json:"targetKey"`
-		HostID    string             `json:"hostId"`
-		Meta      platform.LocalMeta `json:"meta"`
+		Items     []meta.Entry         `json:"items"`
+		Policies  []ignore.PolicyEntry `json:"policies"`
+		TargetKey string               `json:"targetKey"`
+		HostID    string               `json:"hostId"`
+		Meta      platform.LocalMeta   `json:"meta"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", err.Error())
@@ -400,13 +401,35 @@ func (s *Server) handleSaveMeta(w http.ResponseWriter, r *http.Request) {
 			Meta:      body.Meta,
 		}}
 	}
-	if err := meta.SaveBatch(r.Context(), s.d.Store, items); err != nil {
-		if errors.Is(err, meta.ErrInvalidTarget) {
-			writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", err.Error())
+	if len(items) == 0 && len(body.Policies) == 0 {
+		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", meta.ErrInvalidTarget.Error())
+		return
+	}
+	if len(items) > 0 {
+		if err := meta.SaveBatch(r.Context(), s.d.Store, items); err != nil {
+			if errors.Is(err, meta.ErrInvalidTarget) {
+				writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", err.Error())
+				return
+			}
+			writeError(w, s.langOf(r), http.StatusInternalServerError, "db_error", err.Error())
 			return
 		}
-		writeError(w, s.langOf(r), http.StatusInternalServerError, "db_error", err.Error())
-		return
+	}
+	if len(body.Policies) > 0 && s.d.Ignore != nil {
+		if err := s.d.Ignore.SetPoliciesBatch(r.Context(), body.Policies); err != nil {
+			lang := s.langOf(r)
+			writeError(w, lang, http.StatusBadRequest, "bad_request", i18n.LocalizeError(lang, err))
+			return
+		}
+		if s.d.Checker != nil {
+			svcKeys := make([]string, 0, len(body.Policies))
+			for _, p := range body.Policies {
+				if strings.TrimSpace(p.ServiceKey) != "" {
+					svcKeys = append(svcKeys, p.ServiceKey)
+				}
+			}
+			s.d.Checker.ReevaluateLocalServices(r.Context(), svcKeys)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -494,16 +517,43 @@ func (s *Server) handleSetIgnore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, lang, http.StatusBadRequest, "bad_request", i18n.LocalizeError(lang, err))
 		return
 	}
+	if s.d.Checker != nil {
+		s.d.Checker.ReevaluateLocalServices(r.Context(), body.ServiceKeys)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleDeleteIgnore(w http.ResponseWriter, r *http.Request) {
 	svcKey := strings.TrimSpace(r.URL.Query().Get("serviceKey"))
 	appKey := strings.TrimSpace(r.URL.Query().Get("appKey"))
+	tag := strings.TrimSpace(r.URL.Query().Get("tag"))
+	clearTags := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("clearTags")))
+
 	var err error
+	var affectedKeys []string
 	if svcKey != "" {
-		err = s.d.Ignore.Remove(r.Context(), svcKey)
+		affectedKeys = []string{svcKey}
+		switch {
+		case tag != "":
+			err = s.d.Ignore.RemoveIgnoredVersion(r.Context(), svcKey, tag)
+		case clearTags == "1" || clearTags == "true":
+			err = s.d.Ignore.ClearIgnoredVersions(r.Context(), svcKey)
+		default:
+			err = s.d.Ignore.Remove(r.Context(), svcKey)
+		}
 	} else if appKey != "" {
+		if s.d.Store != nil && s.d.Store.DB != nil {
+			rows, qErr := s.d.Store.DB.QueryContext(r.Context(), `SELECT key FROM service WHERE app_key=? AND gone_at IS NULL`, appKey)
+			if qErr == nil {
+				for rows.Next() {
+					var k string
+					if rows.Scan(&k) == nil && k != "" {
+						affectedKeys = append(affectedKeys, k)
+					}
+				}
+				rows.Close()
+			}
+		}
 		err = s.d.Ignore.RemoveByApp(r.Context(), appKey)
 	} else {
 		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", "missing serviceKey or appKey")
@@ -512,6 +562,9 @@ func (s *Server) handleDeleteIgnore(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, s.langOf(r), http.StatusInternalServerError, "db_error", err.Error())
 		return
+	}
+	if s.d.Checker != nil && len(affectedKeys) > 0 {
+		s.d.Checker.ReevaluateLocalServices(r.Context(), affectedKeys)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -944,6 +997,17 @@ func (s *Server) handleSearchServiceTags(w http.ResponseWriter, r *http.Request)
 	}
 	if res.Candidates != nil && res.Candidates.Count() > 0 {
 		resp["candidates"] = res.Candidates
+	}
+	if s.d.Ignore != nil {
+		if rulesMap, rErr := s.d.Ignore.ListAll(r.Context()); rErr == nil {
+			if rule, has := rulesMap[svcKey]; has {
+				resp["policyMode"] = rule.PolicyMode()
+				resp["policyPrefix"] = rule.Prefix
+				resp["ignoredTags"] = rule.IgnoredTags
+			} else {
+				resp["policyMode"] = ignore.ModeAll
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

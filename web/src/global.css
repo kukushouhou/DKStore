@@ -159,3 +159,13 @@ html[data-theme='dark'] .dk-setup-right {
   );
   animation: dk-progress-shimmer 1.6s ease-in-out infinite;
 }
+
+/* 版本列表行：仅在鼠标悬停或键盘聚焦该行时，紧跟版本标签后面显现「忽略 / 取消忽略」按钮 */
+.dk-ver-tag-row .dk-ver-ignore-btn {
+  display: none;
+}
+
+.dk-ver-tag-row:hover .dk-ver-ignore-btn,
+.dk-ver-tag-row:focus-within .dk-ver-ignore-btn {
+  display: inline-flex;
+}

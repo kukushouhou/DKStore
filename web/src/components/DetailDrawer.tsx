@@ -99,30 +99,36 @@ export default function DetailDrawer({
   const renderRuleContent = (targetSvc: ServiceItem) => {
     const igMode = targetSvc.ignoreMode || app.ignoreMode
     const isIg = targetSvc.ignored || app.ignored || Boolean(igMode)
+    const pfx = targetSvc.ignorePrefix || app.ignorePrefix || ''
+    const policyMode =
+      targetSvc.policyMode ??
+      app.policyMode ??
+      (igMode === 'forever' ? 'forever' : pfx ? 'prefix' : 'all')
+    const ignoredCount =
+      targetSvc.ignoredCount ??
+      app.ignoredCount ??
+      (igMode === 'this_version' && isIg ? 1 : 0)
 
-    if (isIg) {
-      if (igMode === 'prefix') {
-        const pfx = targetSvc.ignorePrefix || app.ignorePrefix || ''
-        return (
-          <Typography.Text>
-            {t.detail.ruleLockedPrefixBefore}
-            <Typography.Text code>{pfx}</Typography.Text>
-            {t.detail.ruleLockedPrefixAfter}
-          </Typography.Text>
-        )
-      }
-      if (igMode === 'this_version') {
-        const skipped =
-          targetSvc.ignoreTargetTag ||
-          app.ignoreTargetTag ||
-          targetSvc.targetVersion ||
-          app.summaryTarget ||
-          ''
-        return <Typography.Text>{t.detail.ruleSkippedTag.replace('{tag}', skipped)}</Typography.Text>
-      }
-      if (igMode === 'forever') {
-        return <Typography.Text>{t.detail.ruleMuted}</Typography.Text>
-      }
+    if (policyMode === 'forever') {
+      return <Typography.Text>{t.detail.ruleMuted}</Typography.Text>
+    }
+
+    const ignoredCountNode =
+      ignoredCount > 0 ? (
+        <Typography.Text type="secondary" style={{ marginLeft: 6 }}>
+          ({t.home.ignoredCountStatus.replace('{count}', String(ignoredCount))})
+        </Typography.Text>
+      ) : null
+
+    if (policyMode === 'prefix' && pfx) {
+      return (
+        <Typography.Text>
+          {t.detail.ruleLockedPrefixBefore}
+          <Typography.Text code>{pfx}</Typography.Text>
+          {t.detail.ruleLockedPrefixAfter}
+          {ignoredCountNode}
+        </Typography.Text>
+      )
     }
 
     const autoScope = detectAutoScopeTag(
@@ -137,11 +143,17 @@ export default function DetailDrawer({
           {t.detail.ruleAutoFromTagMiddle}
           <Typography.Text code>{autoScope.rawTag}</Typography.Text>
           {t.detail.ruleAutoFromTagAfter}
+          {ignoredCountNode}
         </Typography.Text>
       )
     }
 
-    return <Typography.Text>{t.detail.ruleNormal}</Typography.Text>
+    return (
+      <Typography.Text>
+        {t.detail.ruleNormal}
+        {ignoredCountNode}
+      </Typography.Text>
+    )
   }
 
   const hasUpdate = svc

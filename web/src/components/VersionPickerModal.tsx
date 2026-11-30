@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
+  Checkbox,
   Col,
   Empty,
   Flex,
@@ -24,11 +25,13 @@ import {
   CheckOutlined,
   PlusOutlined,
 } from '@ant-design/icons'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   ApiError,
   api,
   showApiError,
   type AppCardItem,
+  type ReminderPolicyMode,
   type ServiceDeviceItem,
   type ServiceEnvItem,
   type ServiceItem,
@@ -60,7 +63,40 @@ import {
 import DeleteAppModal from './DeleteAppModal'
 import LockableVersionBar from './LockableVersionBar'
 import StoppedUpdateModal from './StoppedUpdateModal'
-import { compareNumericSegs, isPrereleaseTagStr, parseNumericSegs } from './versionUtils'
+import {
+  compareNumericSegs,
+  isPrereleaseTagStr,
+  parseNumericSegs,
+  unwrapConcreteVersion,
+} from './versionUtils'
+
+function sameTagToken(a?: string, b?: string): boolean {
+  const ca = (a || '').trim()
+  const cb = (b || '').trim()
+  if (!ca || !cb) return false
+  if (ca.toLowerCase() === cb.toLowerCase()) return true
+  const na = ca.replace(/^v/i, '')
+  const nb = cb.replace(/^v/i, '')
+  return Boolean(na && na.toLowerCase() === nb.toLowerCase())
+}
+
+function initialPolicyFromService(svc: ServiceItem): {
+  mode: ReminderPolicyMode
+  depth: number
+} {
+  const rawMode =
+    svc.policyMode === 'forever' || svc.ignoreMode === 'forever'
+      ? 'forever'
+      : svc.policyMode === 'prefix' || svc.ignoreMode === 'prefix' || Boolean(svc.ignorePrefix)
+        ? 'prefix'
+        : 'all'
+  const cleanPref = (svc.ignorePrefix || '').trim().replace(/^v/i, '')
+  const prefParts = cleanPref ? cleanPref.split('.').filter(Boolean) : []
+  return {
+    mode: rawMode,
+    depth: prefParts.length >= 1 ? prefParts.length : 1,
+  }
+}
 
 export interface VersionPickSelection {
   targetTag: string
@@ -224,10 +260,22 @@ function isValidPortStr(val: string): boolean {
 
 export default function VersionPickerModal(props: VersionPickerModalProps) {
   const screens = Grid.useBreakpoint()
+  const qc = useQueryClient()
+  const ignoreDirtyRef = useRef(false)
+
+  const handleClose = () => {
+    if (ignoreDirtyRef.current) {
+      ignoreDirtyRef.current = false
+      void qc.invalidateQueries({ queryKey: ['overview'], refetchType: 'all' })
+      props.onUpdated?.()
+    }
+    props.onClose()
+  }
+
   return (
     <Modal
       open={props.open}
-      onCancel={props.onClose}
+      onCancel={handleClose}
       footer={null}
       width={screens.md ? 880 : '95vw'}
       style={{ maxWidth: '94vw' }}
@@ -240,6 +288,10 @@ export default function VersionPickerModal(props: VersionPickerModalProps) {
         <VersionPickerModalBody
           key={`${props.service.key}::${props.initialSelectedTag ?? ''}::${props.initialTab ?? 'version'}`}
           {...props}
+          onClose={handleClose}
+          onMarkIgnoreDirty={() => {
+            ignoreDirtyRef.current = true
+          }}
           service={props.service}
         />
       )}
@@ -257,12 +309,17 @@ function VersionPickerModalBody({
   onPickOnly,
   onClose,
   onUpdated,
-}: VersionPickerModalProps & { service: ServiceItem }) {
+  onMarkIgnoreDirty,
+}: VersionPickerModalProps & {
+  service: ServiceItem
+  onMarkIgnoreDirty: () => void
+}) {
   const { token } = theme.useToken()
   const { t } = useI18n()
   const screens = Grid.useBreakpoint()
   const upsertUpdateJob = useUIStore((s) => s.upsertUpdateJob)
   const userPickedVersionRef = useRef<boolean>(false)
+  const userChangedPolicyRef = useRef<boolean>(false)
 
   const canShowConfigTab = Boolean(!onPickOnly && app && app.source !== 'vendor_managed')
   const [tab, setTab] = useState<'version' | 'config'>(
@@ -290,8 +347,12 @@ function VersionPickerModalBody({
   const [selectedTag, setSelectedTag] = useState(() =>
     cleanInitialTag(service, initialSelectedTag),
   )
-  const [policy, setPolicy] = useState<UpdatePolicyMode>('all')
-  const [lockDepth, setLockDepth] = useState(1)
+  const initPol = useMemo(() => initialPolicyFromService(service), [service])
+  const [policy, setPolicy] = useState<ReminderPolicyMode>(initPol.mode)
+  const [lockDepth, setLockDepth] = useState(initPol.depth)
+  const [ignoredTags, setIgnoredTags] = useState<string[]>(() => service.ignoredTags ?? [])
+  const [togglingTag, setTogglingTag] = useState<string>('')
+  const [skipHigherOnSubmit, setSkipHigherOnSubmit] = useState<boolean>(true)
   const [submitting, setSubmitting] = useState(false)
 
   const showPrereleaseRef = useRef(showPrerelease)
@@ -418,10 +479,6 @@ function VersionPickerModalBody({
   const applyTagSelection = (tag: string) => {
     userPickedVersionRef.current = true
     setSelectedTag(tag)
-    setLockDepth(1)
-    const knownHighest = resolveHighestForTag(tag, allTags, highestStableTag, highestPrereleaseTag)
-    const atLatest = checkIsAtOrAboveLatest(tag, knownHighest, allTags)
-    setPolicy(atLatest ? 'all' : 'skip_latest')
 
     if (yamlLoaded && yamlEditable) {
       setYamlText((prev) => replaceComposeImageTag(prev, service.imageRef, tag))
@@ -489,12 +546,21 @@ function VersionPickerModalBody({
         setCandidates(res.candidates)
         setHighestStableTag(stHi)
         setHighestPrereleaseTag(preHi)
+        if (res.ignoredTags !== undefined) {
+          setIgnoredTags(res.ignoredTags ?? [])
+        }
+        if (!userChangedPolicyRef.current && res.policyMode) {
+          setPolicy(res.policyMode)
+          if (res.policyPrefix) {
+            const pParts = res.policyPrefix.replace(/^v/i, '').split('.').filter(Boolean)
+            if (pParts.length >= 1) {
+              setLockDepth(pParts.length)
+            }
+          }
+        }
 
         if (!userPickedVersionRef.current) {
-          const effHi = resolveHighestForTag(initTag, items, stHi, preHi)
-          const atLatest = checkIsAtOrAboveLatest(initTag, effHi, items)
           setSelectedTag(initTag)
-          setPolicy(atLatest ? 'all' : 'skip_latest')
         }
       } catch (e) {
         if (!cancelled) {
@@ -757,16 +823,69 @@ function VersionPickerModalBody({
   const numericSegs = useMemo(() => parseNumericSegs(selectedTag), [selectedTag])
   const safeLockDepth = Math.min(Math.max(1, lockDepth), Math.max(1, numericSegs.length - 1))
   const lockedPrefix = numericSegs.length >= 2 ? numericSegs.slice(0, safeLockDepth).join('.') : ''
+  const effectivePolicy: ReminderPolicyMode =
+    policy === 'prefix' && !lockedPrefix ? 'all' : policy
 
-  // 实时复弹预警检测
-  const conflictVer = useMemo(() => {
-    if (!selectedTag) return ''
-    if (policy === 'all' && !isLatest && highestTag) {
-      return highestTag
+  const curConcreteTag = useMemo(
+    () =>
+      unwrapConcreteVersion(service.currentVersion) ||
+      extractTagFromRef(service.imageRef) ||
+      stripDisplayHash(service.currentVersion),
+    [service.currentVersion, service.imageRef],
+  )
+
+  const isTagIgnored = (tag: string): boolean => ignoredTags.some((ig) => sameTagToken(ig, tag))
+
+  const handleToggleIgnoreTag = async (tag: string, currentlyIgnored: boolean) => {
+    if (!tag || togglingTag) return
+    setTogglingTag(tag)
+    try {
+      if (currentlyIgnored) {
+        await api.removeIgnoredTag(service.key, tag)
+        setIgnoredTags((prev) => prev.filter((ig) => !sameTagToken(ig, tag)))
+      } else {
+        await api.setIgnore({
+          serviceKeys: [service.key],
+          mode: 'this_version',
+          targetTag: tag,
+        })
+        setIgnoredTags((prev) => (prev.some((ig) => sameTagToken(ig, tag)) ? prev : [...prev, tag]))
+      }
+      onMarkIgnoreDirty()
+    } catch (e) {
+      showApiError(e)
+    } finally {
+      setTogglingTag('')
     }
-    if (policy === 'prefix' && lockedPrefix) {
+  }
+
+  const handleClearIgnoredTags = async () => {
+    if (ignoredTags.length === 0 || togglingTag) return
+    setTogglingTag('__clear__')
+    try {
+      await api.clearIgnoredTags(service.key)
+      setIgnoredTags([])
+      message.success(t.versionPicker.clearIgnoredDone)
+      onMarkIgnoreDirty()
+    } catch (e) {
+      showApiError(e)
+    } finally {
+      setTogglingTag('')
+    }
+  }
+
+  // 当所选目标版本低于当前提醒设置允许范围内的最高未忽略版本时，底栏左侧提供顺手忽略勾选
+  const higherUnignoredTag = useMemo(() => {
+    if (!selectedTag || effectivePolicy === 'forever') return ''
+    if (effectivePolicy === 'all') {
+      if (!isLatest && highestTag && !isTagIgnored(highestTag)) {
+        return highestTag
+      }
+      return ''
+    }
+    if (effectivePolicy === 'prefix' && lockedPrefix) {
       const hit = allTags.find((r) => {
-        if (r.tag === selectedTag) return false
+        if (r.tag === selectedTag || isTagIgnored(r.tag)) return false
         if (!isSelectedPrerelease && (r.prerelease || isPrereleaseTagStr(r.tag))) return false
         const clean = r.tag.replace(/^v/i, '')
         const matchesPrefix = clean === lockedPrefix || clean.startsWith(`${lockedPrefix}.`)
@@ -776,7 +895,20 @@ function VersionPickerModalBody({
       if (hit) return hit.tag
     }
     return ''
-  }, [allTags, highestTag, isLatest, isSelectedPrerelease, lockedPrefix, policy, selectedTag])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    allTags,
+    effectivePolicy,
+    highestTag,
+    ignoredTags,
+    isLatest,
+    isSelectedPrerelease,
+    lockedPrefix,
+    selectedTag,
+  ])
+
+  const effectiveSkipTargetTag =
+    higherUnignoredTag && skipHigherOnSubmit ? higherUnignoredTag : undefined
 
   const origYamlConfigs = useMemo(() => parseComposeServices(origYaml), [origYaml])
   const curYamlConfigs = useMemo(() => parseComposeServices(yamlText), [yamlText])
@@ -794,9 +926,9 @@ function VersionPickerModalBody({
     if (!service || !selectedTag) return
     const selection: VersionPickSelection = {
       targetTag: selectedTag,
-      policyMode: policy,
-      policyPrefix: policy === 'prefix' ? lockedPrefix : undefined,
-      skipTargetTag: policy === 'skip_latest' ? highestTag : undefined,
+      policyMode: effectivePolicy,
+      policyPrefix: effectivePolicy === 'prefix' ? lockedPrefix : undefined,
+      skipTargetTag: effectiveSkipTargetTag,
     }
     setSubmitting(true)
     if (startAfter !== undefined) {
@@ -837,9 +969,9 @@ function VersionPickerModalBody({
     if (onPickOnly) {
       onPickOnly({
         targetTag: selectedTag,
-        policyMode: policy,
-        policyPrefix: policy === 'prefix' ? lockedPrefix : undefined,
-        skipTargetTag: policy === 'skip_latest' ? highestTag : undefined,
+        policyMode: effectivePolicy,
+        policyPrefix: effectivePolicy === 'prefix' ? lockedPrefix : undefined,
+        skipTargetTag: effectiveSkipTargetTag,
       })
       onClose()
       return
@@ -867,14 +999,14 @@ function VersionPickerModalBody({
     startAfter?: boolean
   }) => {
     if (!app) return
-    const policyPrefixVal = policy === 'prefix' ? lockedPrefix : undefined
-    const skipTargetVal = policy === 'skip_latest' ? highestTag : undefined
+    const policyPrefixVal = effectivePolicy === 'prefix' ? lockedPrefix : undefined
+    const skipTargetVal = effectiveSkipTargetTag
     const res = await api.updateAppCompose({
       appKey: app.key,
       content: yamlText,
       targetComposePath: needYamlSaveChoice ? effectiveYamlTargetFile || undefined : undefined,
       serviceKey: service.key,
-      policyMode: policy,
+      policyMode: effectivePolicy,
       policyPrefix: policyPrefixVal,
       skipTargetTag: skipTargetVal,
       confirmRemoveServices: opts?.confirmRemoveServices,
@@ -1031,14 +1163,14 @@ function VersionPickerModalBody({
 
     const targetImg = cmdCfg.image.trim() || origCmdCfg?.image || service.imageRef
     const targetTagVal = extractTagFromRef(targetImg) || selectedTag
-    const policyPrefixVal = policy === 'prefix' ? lockedPrefix : undefined
-    const skipTargetVal = policy === 'skip_latest' ? highestTag : undefined
+    const policyPrefixVal = effectivePolicy === 'prefix' ? lockedPrefix : undefined
+    const skipTargetVal = effectiveSkipTargetTag
 
     const basePayload: Omit<UpdateServiceConfigPayload, 'startAfter'> = {
       serviceKey: service.key,
       targetTag: targetTagVal,
       targetImageRef: targetImg,
-      policyMode: policy,
+      policyMode: effectivePolicy,
       policyPrefix: policyPrefixVal,
       skipTargetTag: skipTargetVal,
       env: cleanedEnv,
@@ -1065,17 +1197,22 @@ function VersionPickerModalBody({
   const curVer = service.currentVersion || t.home.unknownCurrent
   const exactTagExists = allTags.some((r) => r.tag === trimmedQuery)
 
+  const selectPolicy = (next: ReminderPolicyMode) => {
+    userChangedPolicyRef.current = true
+    setPolicy(next)
+  }
+
   const renderRadioCard = (
-    key: UpdatePolicyMode,
+    key: ReminderPolicyMode,
     titleText: string,
     descNode: React.ReactNode,
     extraNode?: React.ReactNode,
   ) => {
-    const checked = policy === key
+    const checked = effectivePolicy === key
     return (
       <div
         key={key}
-        onClick={() => setPolicy(key)}
+        onClick={() => selectPolicy(key)}
         style={{
           padding: '10px 12px',
           borderRadius: token.borderRadiusLG,
@@ -1088,7 +1225,7 @@ function VersionPickerModalBody({
         <Flex align="flex-start" gap={10}>
           <Radio
             checked={checked}
-            onChange={() => setPolicy(key)}
+            onChange={() => selectPolicy(key)}
             style={{ marginTop: 2, marginInlineEnd: 0 }}
           />
           <div style={{ flex: 1, minWidth: 0 }}>
@@ -1243,28 +1380,41 @@ function VersionPickerModalBody({
                     },
                   ]}
                 />
-                <Tooltip title={t.versionPicker.prereleaseSwitchTip}>
-                  <Space
-                    size={6}
-                    style={{ cursor: 'pointer', paddingInline: 2 }}
-                    onClick={() => handleTogglePrerelease(!showPrerelease)}
-                  >
-                    <Typography.Text
-                      type="secondary"
-                      style={{ fontSize: token.fontSizeSM, userSelect: 'none' }}
+                <Space size={12} align="center">
+                  {ignoredTags.length > 0 && (
+                    <Typography.Link
+                      onClick={() => void handleClearIgnoredTags()}
+                      style={{ fontSize: token.fontSizeSM }}
                     >
-                      {t.versionPicker.prereleaseSwitch}
-                    </Typography.Text>
-                    <Switch
-                      size="small"
-                      checked={showPrerelease}
-                      onChange={(checked, e) => {
-                        e.stopPropagation()
-                        handleTogglePrerelease(checked)
-                      }}
-                    />
-                  </Space>
-                </Tooltip>
+                      {t.versionPicker.clearIgnoredBtn.replace(
+                        '{count}',
+                        String(ignoredTags.length),
+                      )}
+                    </Typography.Link>
+                  )}
+                  <Tooltip title={t.versionPicker.prereleaseSwitchTip}>
+                    <Space
+                      size={6}
+                      style={{ cursor: 'pointer', paddingInline: 2 }}
+                      onClick={() => handleTogglePrerelease(!showPrerelease)}
+                    >
+                      <Typography.Text
+                        type="secondary"
+                        style={{ fontSize: token.fontSizeSM, userSelect: 'none' }}
+                      >
+                        {t.versionPicker.prereleaseSwitch}
+                      </Typography.Text>
+                      <Switch
+                        size="small"
+                        checked={showPrerelease}
+                        onChange={(checked, e) => {
+                          e.stopPropagation()
+                          handleTogglePrerelease(checked)
+                        }}
+                      />
+                    </Space>
+                  </Tooltip>
+                </Space>
               </Flex>
 
               {trimmedQuery && (
@@ -1313,9 +1463,13 @@ function VersionPickerModalBody({
                       const timeStr = formatTagTime(item.updatedAt)
                       const isPre = Boolean(item.prerelease || isPrereleaseTagStr(item.tag))
                       const candBadge = candidateByTag.get(item.tag)
+                      const tagIgnored = isTagIgnored(item.tag)
+                      const canToggleIgnore =
+                        item.tag !== 'latest' && !sameTagToken(item.tag, curConcreteTag)
                       return (
                         <Flex
                           key={item.tag}
+                          className="dk-ver-tag-row"
                           data-tag-option={item.tag}
                           role="option"
                           aria-selected={active}
@@ -1369,7 +1523,11 @@ function VersionPickerModalBody({
                                   fontSize: token.fontSizeSM,
                                   lineHeight: '20px',
                                   fontWeight: active ? 600 : 400,
-                                  color: active ? token.colorPrimary : token.colorText,
+                                  color: active
+                                    ? token.colorPrimary
+                                    : tagIgnored
+                                      ? token.colorTextTertiary
+                                      : token.colorText,
                                 }}
                               >
                                 {item.tag}
@@ -1413,6 +1571,46 @@ function VersionPickerModalBody({
                                 >
                                   {t.versionPicker.prereleaseBadge}
                                 </Tag>
+                              )}
+                              {tagIgnored && (
+                                <Tag
+                                  variant="filled"
+                                  style={{
+                                    margin: 0,
+                                    fontSize: 11,
+                                    lineHeight: '16px',
+                                    paddingInline: 5,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {t.versionPicker.tagIgnoredBadge}
+                                </Tag>
+                              )}
+                              {canToggleIgnore && (
+                                <Button
+                                  size="small"
+                                  type="default"
+                                  ghost={tagIgnored}
+                                  className="dk-ver-ignore-btn"
+                                  loading={togglingTag === item.tag}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void handleToggleIgnoreTag(item.tag, tagIgnored)
+                                  }}
+                                  style={{
+                                    height: 18,
+                                    paddingInline: 6,
+                                    fontSize: 11,
+                                    lineHeight: '16px',
+                                    borderColor: tagIgnored ? token.colorPrimary : undefined,
+                                    color: tagIgnored ? token.colorPrimary : token.colorTextSecondary,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {tagIgnored
+                                    ? t.versionPicker.hoverUnignoreBtn
+                                    : t.versionPicker.hoverIgnoreBtn}
+                                </Button>
                               )}
                             </div>
                           </Flex>
@@ -1581,16 +1779,7 @@ function VersionPickerModalBody({
                     : t.versionPicker.policyAllDesc,
                 )}
 
-                {/* 2. 仅跳过当前最新版（选非最高版本时默认选中） */}
-                {!isLatest &&
-                  highestTag &&
-                  renderRadioCard(
-                    'skip_latest',
-                    t.versionPicker.policySkipLatestTitle.replace('{ver}', highestTag),
-                    t.versionPicker.policySkipLatestDesc.replace('{ver}', highestTag),
-                  )}
-
-                {/* 3. 锁定前面的版本号（至少 2 段数字版本号时展示） */}
+                {/* 2. 锁定前面的版本号（至少 2 段数字版本号时展示） */}
                 {numericSegs.length >= 2 &&
                   renderRadioCard(
                     'prefix',
@@ -1599,34 +1788,19 @@ function VersionPickerModalBody({
                     <LockableVersionBar
                       segments={numericSegs}
                       depth={safeLockDepth}
-                      active={policy === 'prefix'}
+                      active={effectivePolicy === 'prefix'}
                       onDepthChange={(d) => {
-                        setPolicy('prefix')
+                        selectPolicy('prefix')
                         setLockDepth(d)
                       }}
                     />,
                   )}
 
-                {/* 4. 不再提醒更新 */}
+                {/* 3. 不再提醒更新 */}
                 {renderRadioCard(
                   'forever',
                   t.versionPicker.policyForeverTitle,
                   t.versionPicker.policyForeverDesc,
-                )}
-
-                {/* 复弹实时橙色预警 */}
-                {conflictVer && (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    title={
-                      <Typography.Text style={{ fontSize: token.fontSizeSM }}>
-                        {t.versionPicker.immediateWarnBefore}
-                        <Typography.Text code>{conflictVer}</Typography.Text>
-                        {t.versionPicker.immediateWarnAfter}
-                      </Typography.Text>
-                    }
-                  />
                 )}
               </Flex>
             </Col>
@@ -1634,22 +1808,39 @@ function VersionPickerModalBody({
 
           {/* 底栏 */}
           <Flex
-            justify="flex-end"
+            wrap="wrap"
+            align="center"
+            justify="space-between"
             gap={8}
             style={{
               paddingTop: 14,
               borderTop: `1px solid ${token.colorSplit}`,
             }}
           >
-            <Button onClick={onClose}>{t.versionPicker.cancel}</Button>
-            <Button
-              type="primary"
-              loading={submitting}
-              disabled={!selectedTag}
-              onClick={handleSubmitVersion}
-            >
-              {onPickOnly ? t.versionPicker.confirmPickOnly : t.versionPicker.confirmUpdate}
-            </Button>
+            <div>
+              {higherUnignoredTag && (
+                <Checkbox
+                  checked={skipHigherOnSubmit}
+                  onChange={(e) => setSkipHigherOnSubmit(e.target.checked)}
+                >
+                  <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+                    {t.versionPicker.skipHigherCheckboxBefore}
+                    <Typography.Text code>{higherUnignoredTag}</Typography.Text>
+                  </Typography.Text>
+                </Checkbox>
+              )}
+            </div>
+            <Space size={8}>
+              <Button onClick={onClose}>{t.versionPicker.cancel}</Button>
+              <Button
+                type="primary"
+                loading={submitting}
+                disabled={!selectedTag}
+                onClick={handleSubmitVersion}
+              >
+                {onPickOnly ? t.versionPicker.confirmPickOnly : t.versionPicker.confirmUpdate}
+              </Button>
+            </Space>
           </Flex>
         </>
       ) : (

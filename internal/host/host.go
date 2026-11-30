@@ -20,6 +20,7 @@ import (
 	"github.com/kukushouhou/DKStore/internal/classify"
 	"github.com/kukushouhou/DKStore/internal/hostauth"
 	"github.com/kukushouhou/DKStore/internal/i18n"
+	"github.com/kukushouhou/DKStore/internal/ignore"
 	"github.com/kukushouhou/DKStore/internal/meta"
 	"github.com/kukushouhou/DKStore/internal/platform"
 	"github.com/kukushouhou/DKStore/internal/platform/docker"
@@ -917,19 +918,50 @@ func (r *Registry) enrichRuntimeTrees(ctx context.Context, targets []Host, trees
 		hostByID[h.ID] = h
 	}
 
+	type svcRuntimeExtra struct {
+		key          string
+		name         string
+		imageRef     string
+		ports        []platform.PortBinding
+		currentVer   string
+		uncomparable bool
+	}
+
 	var metaMap map[string]*platform.LocalMeta
-	svcPortsMap := make(map[string][]platform.PortBinding)
+	var ignoreMap map[string]ignore.Rule
+	svcExtraMap := make(map[string]svcRuntimeExtra)
+	appSvcsMap := make(map[string][]svcRuntimeExtra)
 	if r.st != nil && r.st.DB != nil {
 		metaMap, _, _ = meta.ListAll(ctx, r.st)
-		pRows, err := r.st.DB.QueryContext(ctx, `SELECT key, COALESCE(ports_json,'') FROM service WHERE gone_at IS NULL AND ports_json IS NOT NULL AND ports_json != ''`)
+		ignoreMap, _ = ignore.New(r.st).ListAll(ctx)
+		pRows, err := r.st.DB.QueryContext(ctx, `
+			SELECT s.key, s.app_key, s.name, COALESCE(s.ports_json,''), COALESCE(s.image_ref,''), COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''),
+			       COALESCE(f.kind,''), COALESCE(f.current_version,'')
+			FROM service s
+			LEFT JOIN finding f ON f.service_key = s.key
+			WHERE s.gone_at IS NULL`)
 		if err == nil {
 			for pRows.Next() {
-				var sk, pj string
-				if pRows.Scan(&sk, &pj) == nil && pj != "" {
-					var pts []platform.PortBinding
-					if json.Unmarshal([]byte(pj), &pts) == nil && len(pts) > 0 {
-						svcPortsMap[sk] = pts
+				var sk, appK, sName, pj, imgRef, curTagsJ, labelsJ, fKind, fCurVer string
+				if pRows.Scan(&sk, &appK, &sName, &pj, &imgRef, &curTagsJ, &labelsJ, &fKind, &fCurVer) == nil {
+					ex := svcRuntimeExtra{
+						key:      sk,
+						name:     strings.TrimSpace(sName),
+						imageRef: strings.TrimSpace(imgRef),
 					}
+					if pj != "" {
+						var pts []platform.PortBinding
+						if json.Unmarshal([]byte(pj), &pts) == nil && len(pts) > 0 {
+							ex.ports = pts
+						}
+					}
+					ex.uncomparable = fKind == string(classify.KindUncomparable)
+					ex.currentVer = strings.TrimSpace(fCurVer)
+					if ex.currentVer == "" {
+						ex.currentVer = resolveRuntimeCurrentVersion(imgRef, curTagsJ, labelsJ)
+					}
+					svcExtraMap[sk] = ex
+					appSvcsMap[appK] = append(appSvcsMap[appK], ex)
 				}
 			}
 			pRows.Close()
@@ -944,8 +976,50 @@ func (r *Registry) enrichRuntimeTrees(ctx context.Context, targets []Host, trees
 		if metaMap != nil {
 			t.Meta = metaMap[t.Key]
 		}
+		isVendor := t.Source == platform.SourceVendorManaged
+		appSvcs := appSvcsMap[t.Key]
 		for j := range t.Containers {
 			c := &t.Containers[j]
+			sk := runtimeContainerServiceKey(t.Key, *c)
+			if _, directOK := svcExtraMap[sk]; !directOK && len(appSvcs) > 0 {
+				var matched *svcRuntimeExtra
+				if len(t.Containers) == 1 && len(appSvcs) == 1 {
+					matched = &appSvcs[0]
+				} else {
+					cNameLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"))
+					projLow := strings.ToLower(strings.TrimSpace(t.Name))
+					for k := range appSvcs {
+						cand := &appSvcs[k]
+						sLow := strings.ToLower(cand.name)
+						if sLow == "" {
+							continue
+						}
+						if cNameLow == sLow ||
+							strings.HasPrefix(cNameLow, projLow+"-"+sLow+"-") ||
+							strings.HasPrefix(cNameLow, projLow+"_"+sLow+"_") {
+							matched = cand
+							break
+						}
+					}
+					if matched == nil && strings.TrimSpace(c.Image) != "" {
+						var imgHits []*svcRuntimeExtra
+						for k := range appSvcs {
+							if appSvcs[k].imageRef == strings.TrimSpace(c.Image) {
+								imgHits = append(imgHits, &appSvcs[k])
+							}
+						}
+						if len(imgHits) == 1 {
+							matched = imgHits[0]
+						}
+					}
+				}
+				if matched != nil {
+					sk = matched.key
+					if strings.TrimSpace(c.Service) == "" && matched.name != "" && matched.name != "main" {
+						c.Service = matched.name
+					}
+				}
+			}
 			c.MetaKey = platform.ContainerMetaKey(t.Key, c.Service, c.Name)
 			if metaMap != nil {
 				if c.MetaKey == t.Key {
@@ -954,10 +1028,20 @@ func (r *Registry) enrichRuntimeTrees(ctx context.Context, targets []Host, trees
 					c.Meta = metaMap[c.MetaKey]
 				}
 			}
-			sk := runtimeContainerServiceKey(t.Key, *c)
-			if len(c.Ports) == 0 && sk != "" {
-				if pts := svcPortsMap[sk]; len(pts) > 0 {
-					c.Ports = pts
+			c.ServiceKey = sk
+			ex := svcExtraMap[sk]
+			if len(c.Ports) == 0 && len(ex.ports) > 0 {
+				c.Ports = ex.ports
+			}
+			c.CurrentVersion = ex.currentVer
+			if c.CurrentVersion == "" {
+				c.CurrentVersion = resolveRuntimeCurrentVersion(c.Image, "", "")
+			}
+			c.Uncomparable = isVendor || ex.uncomparable || strings.HasPrefix(strings.TrimSpace(c.Image), "sha256:")
+			if ignoreMap != nil && sk != "" {
+				if rule, hasRule := ignoreMap[sk]; hasRule {
+					c.PolicyMode = rule.PolicyMode()
+					c.PolicyPrefix = rule.Prefix
 				}
 			}
 			if sk != "" || c.Image != "" {
@@ -967,6 +1051,35 @@ func (r *Registry) enrichRuntimeTrees(ctx context.Context, targets []Host, trees
 		t.IconURL = pickPrimaryTreeIcon(*t)
 	}
 	return trees
+}
+
+func resolveRuntimeCurrentVersion(imageRef, curTagsJSON, labelsJSON string) string {
+	var curTags []string
+	if curTagsJSON != "" {
+		_ = json.Unmarshal([]byte(curTagsJSON), &curTags)
+	}
+	var labels map[string]string
+	if labelsJSON != "" {
+		_ = json.Unmarshal([]byte(labelsJSON), &labels)
+	}
+	labelVer := classify.ExtractVersionLabel(labels)
+	pr, err := version.ParseImageRef(imageRef)
+	if err != nil {
+		if labelVer != "" {
+			return labelVer
+		}
+		return strings.TrimSpace(imageRef)
+	}
+	if best := version.SelectBestDisplayTag(pr.Tag, curTags); best != "" {
+		return version.FormatTagVersionDisplay(pr.Tag, best, "")
+	}
+	if labelVer != "" {
+		return version.FormatTagVersionDisplay(pr.Tag, labelVer, "")
+	}
+	if pr.Tag != "" {
+		return pr.Tag
+	}
+	return ""
 }
 
 func needsImmediateInfoRefresh(info *platform.HostInfo) bool {
