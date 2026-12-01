@@ -1309,8 +1309,6 @@ export default function ConfigVisualEditor({
                     {renderHelpIcon(
                       t.configEditor.helpRestartTitle,
                       t.configEditor.helpRestartItems,
-                      undefined,
-                      true,
                     )}
                   </span>
                   <Select
@@ -1443,8 +1441,6 @@ export default function ConfigVisualEditor({
                     {renderHelpIcon(
                       t.configEditor.helpPrivTitle,
                       t.configEditor.helpPrivItems,
-                      undefined,
-                      true,
                     )}
                   </span>
                   <Select
