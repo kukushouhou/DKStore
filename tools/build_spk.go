@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -75,6 +76,43 @@ func normalizeVer(raw string) string {
 		v = "0.2.0"
 	}
 	return v
+}
+
+// formatSynologyInfoVersion 将 SemVer（含 -alpha/-beta/-rc 预发布后缀）转换为群晖 DSM INFO 合法的单连字符纯数字版本号，
+// 并确保同主版本下 alpha (01xx) < beta (02xx) < rc (03xx) < 正式版 (1000) 严格单调递增，支持套件中心平滑覆盖升级。
+func formatSynologyInfoVersion(ver string) (infoVer string, isPre bool) {
+	core, suffix, hasHyphen := strings.Cut(ver, "-")
+	if !hasHyphen || strings.TrimSpace(suffix) == "" {
+		return fmt.Sprintf("%s-1000", core), false
+	}
+	low := strings.ToLower(suffix)
+	base := 50
+	switch {
+	case strings.HasPrefix(low, "rc"):
+		base = 300
+	case strings.HasPrefix(low, "beta"):
+		base = 200
+	case strings.HasPrefix(low, "alpha"), strings.HasPrefix(low, "preview"):
+		base = 100
+	}
+	var digits strings.Builder
+	for i := 0; i < len(low); i++ {
+		if low[i] >= '0' && low[i] <= '9' {
+			digits.WriteByte(low[i])
+		} else if digits.Len() > 0 {
+			break
+		}
+	}
+	seq := 1
+	if digits.Len() > 0 {
+		if n, err := strconv.Atoi(digits.String()); err == nil && n > 0 {
+			if n > 99 {
+				n = 99
+			}
+			seq = n
+		}
+	}
+	return fmt.Sprintf("%s-%04d", core, base+seq), true
 }
 
 func gitShortCommit(rootDir string) string {
@@ -150,9 +188,10 @@ func buildSPK(rootDir, outPath, ver, commit, goarch, synoArch, binDir string) er
 	icon72 := renderIconPNG(72)
 	icon256 := renderIconPNG(256)
 
+	synoInfoVer, isPre := formatSynologyInfoVersion(ver)
 	infoLines := []string{
 		`package="dkstore"`,
-		fmt.Sprintf(`version="%s-0001"`, ver),
+		fmt.Sprintf(`version="%s"`, synoInfoVer),
 		`os_min_ver="7.0-40000"`,
 		`description="DKStore: Cross-Platform Docker App Update Center with One-Click Upgrade & Rollback."`,
 		`description_chs="DKStore：跨平台 Docker 应用更新中心（支持群晖 Container Manager 项目识别、单服务安全升级与历史回退）。"`,
@@ -173,12 +212,20 @@ func buildSPK(rootDir, outPath, ver, commit, goarch, synoArch, binDir string) er
 		`silent_install="yes"`,
 		`silent_upgrade="yes"`,
 		`silent_uninstall="yes"`,
+	}
+	if isPre {
+		infoLines = append(infoLines,
+			`beta="yes"`,
+			`report_url="https://github.com/kukushouhou/DKStore/issues"`,
+		)
+	}
+	infoLines = append(infoLines,
 		fmt.Sprintf(`extractsize="%d"`, (len(binBytes)/1024)+1024),
 		fmt.Sprintf(`checksum="%s"`, checksum),
 		fmt.Sprintf(`package_icon="%s"`, base64.StdEncoding.EncodeToString(icon72)),
 		fmt.Sprintf(`package_icon_256="%s"`, base64.StdEncoding.EncodeToString(icon256)),
 		"",
-	}
+	)
 	infoBytes := []byte(strings.Join(infoLines, "\n"))
 
 	privBytes, err := os.ReadFile(filepath.Join(rootDir, "packaging", "synology", "conf", "privilege"))

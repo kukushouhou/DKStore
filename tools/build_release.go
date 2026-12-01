@@ -286,7 +286,7 @@ func writeLatestManifest(rootDir, distDir, ver string) error {
 
 func extractManifestNotes(content, cleanVer string) (string, string) {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	reExact := regexp.MustCompile(fmt.Sprintf(`^##\s+\[?v?%s\]?(?:\s|$|-)`, regexp.QuoteMeta(cleanVer)))
+	reExact := regexp.MustCompile(fmt.Sprintf(`^##\s+(?:\[v?%s\]|v?%s)(?:\s|$)`, regexp.QuoteMeta(cleanVer)))
 	sec := sliceSection(lines, reExact)
 	if sec == "" {
 		reUnrel := regexp.MustCompile(`(?i)^##\s+\[?(?:开发中\s*/\s*)?unreleased\]?(?:\s|$|-)|^##\s+\[?开发中\]?(?:\s|$|-)`)

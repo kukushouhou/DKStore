@@ -14,12 +14,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kukushouhou/DKStore/internal/i18n"
 	"github.com/kukushouhou/DKStore/internal/notify"
 	"github.com/kukushouhou/DKStore/internal/store"
 	"github.com/kukushouhou/DKStore/internal/version"
@@ -517,5 +519,89 @@ func TestFlushPendingUpgradedNotice_RetainsOnTransientFailureAndClearsWhenNoChan
 	svc.flushPendingUpgradedNotice(ctx)
 	if hasPending() || atomic.LoadInt32(&hits) != 1 {
 		t.Fatalf("expected pending upgraded notice to deliver once and clear after recovery, hasPending=%v hits=%d", hasPending(), hits)
+	}
+}
+
+func TestPrereleaseIsolationAndBetaGraduation(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	oldVer := version.Version
+	defer func() { version.Version = oldVer }()
+
+	platKey := platformAssetKey(runtime.GOOS, runtime.GOARCH)
+	pfx, ext := expectedArchivePrefixAndExt(runtime.GOOS, runtime.GOARCH)
+
+	var stableVer atomic.Value
+	var preVer atomic.Value
+	stableVer.Store("v0.9.0")
+	preVer.Store("v1.0.0-beta.2")
+
+	var preHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/kukushouhou/DKStore/releases/latest/download/latest.json":
+			sv := stableVer.Load().(string)
+			clean := strings.TrimPrefix(sv, "v")
+			fmt.Fprintf(w, `{"version":%q,"notesZh":"正式版说明","assets":{%q:{"name":%q,"size":1024,"sha256":%q}}}`,
+				sv, platKey, pfx+clean+ext, strings.Repeat("b2", 32))
+		case "/kukushouhou/DKStore/releases/download/prerelease/latest.json":
+			atomic.AddInt32(&preHits, 1)
+			pv := preVer.Load().(string)
+			clean := strings.TrimPrefix(pv, "v")
+			fmt.Fprintf(w, `{"version":%q,"notesZh":"测试版说明","assets":{%q:{"name":%q,"size":2048,"sha256":%q}}}`,
+				pv, platKey, pfx+clean+ext, strings.Repeat("c3", 32))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := New(nil, st, dataDir, nil)
+	_, err = svc.SaveConfig(ctx, Config{
+		Policy:     PolicyAuto,
+		Repo:       "kukushouhou/DKStore",
+		Channel:    ChannelCustom,
+		CustomHost: srv.URL,
+		CustomMode: CustomModeHost,
+	})
+	if err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	// 1. 稳定版用户 (v0.9.0)：绝不请求预发布清单，不会误检测到 v1.0.0-beta.2
+	version.Version = "v0.9.0"
+	st1 := svc.CheckStatus(ctx, i18n.ZhCN, true)
+	if st1.HasUpdate || st1.LatestVersion != "v0.9.0" || atomic.LoadInt32(&preHits) != 0 {
+		t.Fatalf("stable v0.9.0 must ignore beta: hasUpdate=%v latest=%q preHits=%d", st1.HasUpdate, st1.LatestVersion, atomic.LoadInt32(&preHits))
+	}
+
+	// 2. 已安装 Beta 的内测用户 (v1.0.0-beta.1)：自动检测到更新的 v1.0.0-beta.2
+	version.Version = "v1.0.0-beta.1"
+	st2 := svc.CheckStatus(ctx, i18n.ZhCN, true)
+	if !st2.HasUpdate || st2.LatestVersion != "v1.0.0-beta.2" || st2.AssetName != pfx+"1.0.0-beta.2"+ext {
+		t.Fatalf("beta.1 must see beta.2 update: %+v", st2)
+	}
+
+	// 3. 当正式版 v1.0.0 发布后（即便预发布指针仍停在 v1.0.0-beta.2），Beta 用户自动升级至正式版 v1.0.0
+	stableVer.Store("v1.0.0")
+	version.Version = "v1.0.0-beta.2"
+	st3 := svc.CheckStatus(ctx, i18n.ZhCN, true)
+	if !st3.HasUpdate || st3.LatestVersion != "v1.0.0" || st3.AssetName != pfx+"1.0.0"+ext {
+		t.Fatalf("beta.2 must graduate to formal v1.0.0: %+v", st3)
+	}
+
+	// 4. 转正至正式版 v1.0.0 后，后续出现新的 v1.1.0-beta.1 时恢复稳定版隔离，不再自动跟进 Beta
+	preVer.Store("v1.1.0-beta.1")
+	atomic.StoreInt32(&preHits, 0)
+	version.Version = "v1.0.0"
+	st4 := svc.CheckStatus(ctx, i18n.ZhCN, true)
+	if st4.HasUpdate || st4.LatestVersion != "v1.0.0" || atomic.LoadInt32(&preHits) != 0 {
+		t.Fatalf("graduated v1.0.0 must ignore next cycle v1.1.0-beta.1: %+v preHits=%d", st4, atomic.LoadInt32(&preHits))
 	}
 }

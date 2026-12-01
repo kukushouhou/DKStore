@@ -452,7 +452,7 @@ func (s *Service) StartDefaultGitHubProbe() ProbeResult {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			start := time.Now()
-			rel, err := s.fetchReleaseInfo(ctx, baseURL, defCfg.Repo, defCfg.Channel, 8*time.Second)
+			rel, err := s.fetchReleaseInfo(ctx, baseURL, defCfg.Repo, defCfg.Channel, isCurrentPrerelease(version.Version), 8*time.Second)
 			dur := time.Since(start).Milliseconds()
 			cancel()
 			if err == nil && rel != nil && rel.TagName != "" {
@@ -515,7 +515,7 @@ func (s *Service) TestSource(ctx context.Context, in Config, lang i18n.Lang) (Pr
 	defer cancel()
 
 	start := time.Now()
-	rel, err := s.fetchReleaseInfo(tCtx, baseURL, norm.Repo, norm.Channel, 10*time.Second)
+	rel, err := s.fetchReleaseInfo(tCtx, baseURL, norm.Repo, norm.Channel, isCurrentPrerelease(version.Version), 10*time.Second)
 	dur := time.Since(start).Milliseconds()
 	if err != nil {
 		msg := localizeProbeError(lang, err)
@@ -549,7 +549,8 @@ func (s *Service) CheckStatus(ctx context.Context, lang i18n.Lang, bypassCache b
 	var rel *resolvedRelease
 	var checkErr error
 
-	cacheKey := baseURL + "|" + runtime.GOOS + "/" + runtime.GOARCH
+	includePre := isCurrentPrerelease(cur)
+	cacheKey := fmt.Sprintf("%s|%s/%s|pre=%t", baseURL, runtime.GOOS, runtime.GOARCH, includePre)
 	s.cacheMu.Lock()
 	if !bypassCache && s.cachedRel != nil && s.cachedKey == cacheKey && time.Now().Before(s.cachedUntil) {
 		cp := *s.cachedRel
@@ -559,7 +560,7 @@ func (s *Service) CheckStatus(ctx context.Context, lang i18n.Lang, bypassCache b
 
 	if rel == nil {
 		cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		fetched, err := s.fetchReleaseInfo(cCtx, baseURL, cfg.Repo, cfg.Channel, 10*time.Second)
+		fetched, err := s.fetchReleaseInfo(cCtx, baseURL, cfg.Repo, cfg.Channel, includePre, 10*time.Second)
 		cancel()
 		if err == nil && fetched != nil {
 			rel = fetched
@@ -668,36 +669,154 @@ func expectedArchivePrefixAndExt(goos, goarch string) (prefix, ext string) {
 	return "dkstore-linux-" + archKey + "-", ".tar.gz"
 }
 
-func (s *Service) fetchReleaseInfo(ctx context.Context, baseURL, repo, channel string, timeout time.Duration) (*resolvedRelease, error) {
+func isCurrentPrerelease(cur string) bool {
+	pt := version.ParseTag(strings.TrimSpace(cur))
+	return pt.Scheme != version.SchemeUnknown && pt.Prerelease
+}
+
+func isHigherRelease(cand, base *resolvedRelease) bool {
+	if cand == nil || cand.TagName == "" {
+		return false
+	}
+	if base == nil || base.TagName == "" {
+		return true
+	}
+	pc := version.ParseTag(cand.TagName)
+	pb := version.ParseTag(base.TagName)
+	if pc.Scheme == version.SchemeUnknown {
+		return false
+	}
+	if pb.Scheme == version.SchemeUnknown {
+		return true
+	}
+	return version.Compare(pc, pb) > 0
+}
+
+// fetchReleaseInfo 获取最新可用发行版信息：
+// - 当前运行正式版（如 v0.9.0 / v1.0.0）时，includePrerelease=false，严格只查询正式版通道，彻底隔离 Beta 版；
+// - 仅当当前运行版本自身就是预发布版（如 v1.0.0-beta.1）时，同时检查预发布滚动清单与正式版清单并取版本号更高者，
+//   既支持 beta.1 -> beta.2 在线升级（含官方/自定义镜像源），又能在 v1.0.0 正式发布后自动转正回正式版通道。
+func (s *Service) fetchReleaseInfo(ctx context.Context, baseURL, repo, channel string, includePrerelease bool, timeout time.Duration) (*resolvedRelease, error) {
+	stableRel, stableErr := s.fetchStableReleaseInfo(ctx, baseURL, repo, channel, timeout)
+	if !includePrerelease {
+		return stableRel, stableErr
+	}
+
+	preRel := s.fetchPrereleaseInfo(ctx, baseURL, repo, channel, timeout)
+	if isHigherRelease(preRel, stableRel) {
+		return preRel, nil
+	}
+	if stableRel != nil {
+		return stableRel, nil
+	}
+	if preRel != nil {
+		return preRel, nil
+	}
+	return nil, firstErr(stableErr, errors.New("unable to fetch valid release metadata from source"))
+}
+
+func fetchManifestFromURL(ctx context.Context, hc *http.Client, manifestURL, repo, platKey string) *resolvedRelease {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "DKStore-SelfUpdate")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil
+	}
+	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	resp.Body.Close()
+	if rErr != nil || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var mf ReleaseManifest
+	if json.Unmarshal(body, &mf) != nil || strings.TrimSpace(mf.Version) == "" {
+		return nil
+	}
+	ver := ensureVPrefix(mf.Version)
+	out := &resolvedRelease{
+		TagName: ver,
+		HTMLURL: "https://github.com/" + repo + "/releases/tag/" + ver,
+		NotesZh: mf.NotesZh,
+		NotesEn: mf.NotesEn,
+	}
+	if a, ok := mf.Assets[platKey]; ok {
+		out.AssetName = a.Name
+		out.AssetSize = a.Size
+		out.AssetSHA256 = a.SHA256
+	}
+	return out
+}
+
+func (s *Service) fetchPrereleaseInfo(ctx context.Context, baseURL, repo, channel string, timeout time.Duration) *resolvedRelease {
+	hc := &http.Client{Timeout: timeout}
+	platKey := platformAssetKey(runtime.GOOS, runtime.GOARCH)
+
+	// 1. 优先读取随预发布自动同步的静态清单 /releases/download/prerelease/latest.json（天然兼容 gh.h5.gg 等所有镜像源）
+	if out := fetchManifestFromURL(ctx, hc, baseURL+"/releases/download/prerelease/latest.json", repo, platKey); out != nil {
+		return out
+	}
+
+	// 2. 直连 GitHub 时兜底查询最近 Releases 列表（兼容未配置 prerelease 指针标签的自定义 Fork）
+	if channel == ChannelGitHub {
+		apiURL := "https://api.github.com/repos/" + repo + "/releases?per_page=10"
+		if apiReq, aErr := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil); aErr == nil {
+			apiReq.Header.Set("Accept", "application/vnd.github+json")
+			apiReq.Header.Set("User-Agent", "DKStore-SelfUpdate")
+			if apiResp, dErr := hc.Do(apiReq); dErr == nil {
+				defer apiResp.Body.Close()
+				if apiResp.StatusCode == http.StatusOK {
+					var items []struct {
+						TagName    string `json:"tag_name"`
+						HTMLURL    string `json:"html_url"`
+						Body       string `json:"body"`
+						Draft      bool   `json:"draft"`
+						Prerelease bool   `json:"prerelease"`
+						Assets     []struct {
+							Name string `json:"name"`
+							Size int64  `json:"size"`
+						} `json:"assets"`
+					}
+					if json.NewDecoder(apiResp.Body).Decode(&items) == nil {
+						pfx, ext := expectedArchivePrefixAndExt(runtime.GOOS, runtime.GOARCH)
+						var best *resolvedRelease
+						for _, it := range items {
+							if it.Draft || it.TagName == "" || strings.EqualFold(it.TagName, "prerelease") {
+								continue
+							}
+							cand := &resolvedRelease{
+								TagName:       ensureVPrefix(it.TagName),
+								HTMLURL:       it.HTMLURL,
+								NotesFallback: strings.TrimSpace(it.Body),
+							}
+							for _, a := range it.Assets {
+								if strings.HasPrefix(a.Name, pfx) && strings.HasSuffix(a.Name, ext) {
+									cand.AssetName = a.Name
+									cand.AssetSize = a.Size
+									break
+								}
+							}
+							if cand.AssetName != "" && isHigherRelease(cand, best) {
+								best = cand
+							}
+						}
+						return best
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) fetchStableReleaseInfo(ctx context.Context, baseURL, repo, channel string, timeout time.Duration) (*resolvedRelease, error) {
 	hc := &http.Client{Timeout: timeout}
 	platKey := platformAssetKey(runtime.GOOS, runtime.GOARCH)
 
 	// 1. 优先尝试静态 latest.json（无 API 限流，天然兼容所有前缀/换域名镜像）
-	manifestURL := baseURL + "/releases/latest/download/latest.json"
-	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil); err == nil {
-		req.Header.Set("User-Agent", "DKStore-SelfUpdate")
-		if resp, err := hc.Do(req); err == nil {
-			body, rErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-			resp.Body.Close()
-			if rErr == nil && resp.StatusCode == http.StatusOK {
-				var mf ReleaseManifest
-				if json.Unmarshal(body, &mf) == nil && strings.TrimSpace(mf.Version) != "" {
-					ver := ensureVPrefix(mf.Version)
-					out := &resolvedRelease{
-						TagName: ver,
-						HTMLURL: "https://github.com/" + repo + "/releases/tag/" + ver,
-						NotesZh: mf.NotesZh,
-						NotesEn: mf.NotesEn,
-					}
-					if a, ok := mf.Assets[platKey]; ok {
-						out.AssetName = a.Name
-						out.AssetSize = a.Size
-						out.AssetSHA256 = a.SHA256
-					}
-					return out, nil
-				}
-			}
-		}
+	if out := fetchManifestFromURL(ctx, hc, baseURL+"/releases/latest/download/latest.json", repo, platKey); out != nil {
+		return out, nil
 	}
 
 	// 2. 兼容未包含 latest.json 的已有发行版（如 v0.3.0）或分叉仓库：直接读取 SHA256SUMS.txt
@@ -878,7 +997,7 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 			s.schedMu.Unlock()
 		}
 
-		rel, err := s.fetchReleaseInfo(bgCtx, baseURL, cfg.Repo, cfg.Channel, 15*time.Second)
+		rel, err := s.fetchReleaseInfo(bgCtx, baseURL, cfg.Repo, cfg.Channel, isCurrentPrerelease(version.Version), 15*time.Second)
 		if err != nil || rel == nil || rel.AssetName == "" {
 			if rel != nil {
 				markAutoFail(rel.TagName)

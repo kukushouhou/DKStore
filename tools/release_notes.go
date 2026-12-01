@@ -93,6 +93,10 @@ func linkifyCommitHashes(text, repo string) string {
 func attachDownloadGuide(body, repo, ver string) string {
 	dlBase := fmt.Sprintf("https://github.com/%s/releases/download/v%s", repo, ver)
 	repoLower := strings.ToLower(repo)
+	dockerTag := "latest"
+	if strings.Contains(ver, "-") {
+		dockerTag = "v" + ver
+	}
 
 	zhGuide := strings.Join([]string{
 		"<sub><strong>安装包选型与直连下载</strong>（不确定芯片可按左侧路径在设备后台查看；若选错包系统会提示不匹配拒绝安装，换另一行即可）：</sub>",
@@ -113,7 +117,7 @@ func attachDownloadGuide(body, repo, ver string) string {
 		fmt.Sprintf("    <tr><td rowspan=\"3\"><sub><strong>iStoreOS / OpenWrt</strong><br>状态 → 概览</sub></td><td><sub><strong>ARM 64位 (aarch64)</strong>（R2S / R4S / R5S / N1 等 64位路由盒子）</sub></td><td><sub>iStoreOS: <a href=\"%s/dkstore-openwrt-aarch64-%s.run\"><code>aarch64.run</code></a> · OpenWrt: <a href=\"%s/luci-app-dkstore_%s-1_aarch64.ipk\"><code>ipk</code></a> / <a href=\"%s/luci-app-dkstore-%s-r1-aarch64.apk\"><code>apk</code></a></sub></td></tr>", dlBase, ver, dlBase, ver, dlBase, ver),
 		fmt.Sprintf("    <tr><td><sub><strong>x86 64位 (x86_64)</strong>（N100 / J4125 软路由、虚拟机）</sub></td><td><sub>iStoreOS: <a href=\"%s/dkstore-openwrt-x86_64-%s.run\"><code>x86_64.run</code></a> · OpenWrt: <a href=\"%s/luci-app-dkstore_%s-1_x86_64.ipk\"><code>ipk</code></a> / <a href=\"%s/luci-app-dkstore-%s-r1-x86_64.apk\"><code>apk</code></a></sub></td></tr>", dlBase, ver, dlBase, ver, dlBase, ver),
 		fmt.Sprintf("    <tr><td><sub><strong>ARM 32位 (arm)</strong>（老款 32 位 ARM 路由器）</sub></td><td><sub>OpenWrt: <a href=\"%s/luci-app-dkstore_%s-1_arm.ipk\"><code>luci-app-dkstore_%s-1_arm.ipk</code></a></sub></td></tr>", dlBase, ver, ver),
-		fmt.Sprintf("    <tr><td rowspan=\"3\"><sub><strong>其他 NAS / 电脑</strong><br>Docker / 独立运行</sub></td><td><sub><strong>自动匹配芯片（Docker）</strong>（绿联 / 极空间 / 威联通 / Unraid / Linux）</sub></td><td><sub><code>ghcr.io/%s:latest</code></sub></td></tr>", repoLower),
+		fmt.Sprintf("    <tr><td rowspan=\"3\"><sub><strong>其他 NAS / 电脑</strong><br>Docker / 独立运行</sub></td><td><sub><strong>自动匹配芯片（Docker）</strong>（绿联 / 极空间 / 威联通 / Unraid / Linux）</sub></td><td><sub><code>ghcr.io/%s:%s</code></sub></td></tr>", repoLower, dockerTag),
 		fmt.Sprintf("    <tr><td><sub><strong>Linux 命令行二进制</strong>（<code>uname -m</code> 查看架构）</sub></td><td><sub><a href=\"%s/dkstore-linux-arm64-%s.tar.gz\"><code>arm64.tar.gz</code></a> · <a href=\"%s/dkstore-linux-amd64-%s.tar.gz\"><code>amd64.tar.gz</code></a> · <a href=\"%s/dkstore-linux-armv7-%s.tar.gz\"><code>armv7.tar.gz</code></a></sub></td></tr>", dlBase, ver, dlBase, ver, dlBase, ver),
 		fmt.Sprintf("    <tr><td><sub><strong>Windows 64位电脑</strong>（Win 10 / 11 解压双击运行）</sub></td><td><sub><a href=\"%s/dkstore-windows-amd64-%s.zip\"><code>dkstore-windows-amd64-%s.zip</code></a></sub></td></tr>", dlBase, ver, ver),
 		"  </tbody>",
@@ -139,7 +143,7 @@ func attachDownloadGuide(body, repo, ver string) string {
 		fmt.Sprintf("    <tr><td rowspan=\"3\"><sub><strong>iStoreOS / OpenWrt</strong><br>Status → Overview</sub></td><td><sub><strong>ARM 64-bit (aarch64)</strong> (R2S / R4S / R5S / N1 / 64-bit ARM routers)</sub></td><td><sub>iStoreOS: <a href=\"%s/dkstore-openwrt-aarch64-%s.run\"><code>aarch64.run</code></a> · OpenWrt: <a href=\"%s/luci-app-dkstore_%s-1_aarch64.ipk\"><code>ipk</code></a> / <a href=\"%s/luci-app-dkstore-%s-r1-aarch64.apk\"><code>apk</code></a></sub></td></tr>", dlBase, ver, dlBase, ver, dlBase, ver),
 		fmt.Sprintf("    <tr><td><sub><strong>x86 64-bit (x86_64)</strong> (N100 / J4125 routers, VMs)</sub></td><td><sub>iStoreOS: <a href=\"%s/dkstore-openwrt-x86_64-%s.run\"><code>x86_64.run</code></a> · OpenWrt: <a href=\"%s/luci-app-dkstore_%s-1_x86_64.ipk\"><code>ipk</code></a> / <a href=\"%s/luci-app-dkstore-%s-r1-x86_64.apk\"><code>apk</code></a></sub></td></tr>", dlBase, ver, dlBase, ver, dlBase, ver),
 		fmt.Sprintf("    <tr><td><sub><strong>ARM 32-bit (arm)</strong> (legacy 32-bit ARM routers)</sub></td><td><sub>OpenWrt: <a href=\"%s/luci-app-dkstore_%s-1_arm.ipk\"><code>luci-app-dkstore_%s-1_arm.ipk</code></a></sub></td></tr>", dlBase, ver, ver),
-		fmt.Sprintf("    <tr><td rowspan=\"3\"><sub><strong>Other NAS / PC</strong><br>Docker / Standalone</sub></td><td><sub><strong>Auto-Match CPU (Docker)</strong> (UGREEN / ZSpace / QNAP / Unraid / Linux)</sub></td><td><sub><code>ghcr.io/%s:latest</code></sub></td></tr>", repoLower),
+		fmt.Sprintf("    <tr><td rowspan=\"3\"><sub><strong>Other NAS / PC</strong><br>Docker / Standalone</sub></td><td><sub><strong>Auto-Match CPU (Docker)</strong> (UGREEN / ZSpace / QNAP / Unraid / Linux)</sub></td><td><sub><code>ghcr.io/%s:%s</code></sub></td></tr>", repoLower, dockerTag),
 		fmt.Sprintf("    <tr><td><sub><strong>Linux Standalone Binary</strong> (check via <code>uname -m</code>)</sub></td><td><sub><a href=\"%s/dkstore-linux-arm64-%s.tar.gz\"><code>arm64.tar.gz</code></a> · <a href=\"%s/dkstore-linux-amd64-%s.tar.gz\"><code>amd64.tar.gz</code></a> · <a href=\"%s/dkstore-linux-armv7-%s.tar.gz\"><code>armv7.tar.gz</code></a></sub></td></tr>", dlBase, ver, dlBase, ver, dlBase, ver),
 		fmt.Sprintf("    <tr><td><sub><strong>Windows 64-bit PC</strong> (Win 10 / 11 extract & run)</sub></td><td><sub><a href=\"%s/dkstore-windows-amd64-%s.zip\"><code>dkstore-windows-amd64-%s.zip</code></a></sub></td></tr>", dlBase, ver, ver),
 		"  </tbody>",
@@ -156,8 +160,8 @@ func attachDownloadGuide(body, repo, ver string) string {
 func extractChangelogSection(content, cleanVer string) string {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 
-	// 1. 优先匹配精确版本标题：## [v0.2.0] / ## [0.2.0] / ## v0.2.0 / ## 0.2.0
-	reExact := regexp.MustCompile(fmt.Sprintf(`^##\s+\[?v?%s\]?(?:\s|$|-)`, regexp.QuoteMeta(cleanVer)))
+	// 1. 优先匹配精确版本标题：## [v0.2.0] / ## [0.2.0] / ## v0.2.0 / ## 0.2.0（严格边界避免 v1.0.0 误中 v1.0.0-beta.1）
+	reExact := regexp.MustCompile(fmt.Sprintf(`^##\s+(?:\[v?%s\]|v?%s)(?:\s|$)`, regexp.QuoteMeta(cleanVer)))
 	if sec := sliceH2Section(lines, reExact); sec != "" {
 		return sec
 	}
