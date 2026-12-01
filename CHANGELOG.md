@@ -6,6 +6,28 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v1.0.0-beta.1] - 2026-12-02
+
+### 新功能
+- **新增容器向导**：在「更新」「容器」及「设备」卡片新增「新增容器」入口，支持选择任意在线设备（含本地直连、SSH 及群晖管理后台连接），直接输入关键词在线搜索公开镜像、粘贴完整镜像名、`docker run` 命令或 `compose.yaml` 配置创建 Compose 项目或独立单容器；未填写标签时自动探测 `:latest` 或匹配最新正式版，进入配置页自动读取镜像默认端口、挂载目录与环境变量，并在安装过程中实时展示目标机器目录准备、镜像拉取与容器创建进度 ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc), [`d966680`](https://github.com/kukushouhou/DKStore/commit/d966680))
+- **目标机器端口与挂载目录实时检查**：新建容器与按配置更新统一支持实时检查目标机器端口占用（存在冲突时可点击端口框内随机图标一键分配空闲端口），支持切换本地目录挂载与命名数据卷、浏览目标机器文件夹并在挂载目录尚不存在时一键创建文件夹，同时内置网络模式、重启策略、运行用户、特权模式、端口映射、目录挂载、环境变量与硬件直通的 Compose / CLI 键名对照说明，并根据宽屏、分屏与窄屏窗口宽度自动调整卡片排布 ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc), [`d966680`](https://github.com/kukushouhou/DKStore/commit/d966680), [`db4509d`](https://github.com/kukushouhou/DKStore/commit/db4509d))
+- **容器页直接修改配置与旧配置对比还原**：「容器」页面每行新增「修改配置」按钮，无需等待新版本即可随时调整现有项目或独立单容器参数；按配置更新时支持切换「对比旧配置」双栏对照视图，被改动或删除的参数在对应行下方清晰标注旧配置值并提供单项还原、分栏还原与一键「恢复个性化配置」 ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc), [`d966680`](https://github.com/kukushouhou/DKStore/commit/d966680))
+- **测试版发布隔离与在线升级**：发布带 `-alpha` / `-beta` / `-rc` 后缀的测试版时不再覆盖 Docker `:latest` 镜像标签或正式版更新通道，正式版用户不会收到测试版提醒或被自动升级；已手动安装测试版的用户支持通过镜像源或 GitHub 在线检测并升级后续测试版（如 `beta.1` 升至 `beta.2`），并在正式版发布后自动升级回正式版，同时兼容群晖套件中心 Beta 标识与 OpenWrt 安装包版本校验 ([`4f3294d`](https://github.com/kukushouhou/DKStore/commit/4f3294d))
+
+### 问题修复
+- **群晖管理后台连接选择保存文件夹报错修复**：修复群晖设备使用管理后台连接（未开启 SSH）时，在文件夹选择器点击「确定选择」校验保存目录会提示不支持编辑的问题 ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc))
+
+---
+
+### Features
+- **New Container Wizard**: Added `New Container` actions across the `Updates`, `Containers`, and `Devices` pages to create Compose projects or standalone containers on any online device (Local, SSH, or Synology DSM Web Admin connection) by searching public registries online or pasting an image name, `docker run` command, or `compose.yaml`; automatically probes `:latest` or falls back to the highest stable release when no tag is given, preloads image default ports, volumes, and environment variables, and streams live setup, layer pull, and container creation progress ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc), [`d966680`](https://github.com/kukushouhou/DKStore/commit/d966680))
+- **Target Machine Port & Folder Checks**: Added live target-machine port conflict detection (with a quick random free-port button inside the port input), bind-mount vs. named-volume switching, remote folder browsing, one-click creation of missing target-machine folders, and built-in Compose / CLI key-mapping help popovers across runtime options, ports, volumes, environment variables, and hardware devices, with responsive card layouts across wide, split-screen, and narrow viewports ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc), [`d966680`](https://github.com/kukushouhou/DKStore/commit/d966680), [`db4509d`](https://github.com/kukushouhou/DKStore/commit/db4509d))
+- **Direct Config Editing on Containers Page & Old Config Diff Restore**: Added an `Edit Config` action on every row of the `Containers` page to modify existing Compose projects or standalone containers anytime; config updates now provide a `Compare Old Config` side-by-side view alongside inline `Old ...` hints with per-item restore, per-section restore, and one-click `Restore Custom Settings` ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc), [`d966680`](https://github.com/kukushouhou/DKStore/commit/d966680))
+- **Pre-release Isolation & Beta Online Updates**: Pre-release versions (`-alpha` / `-beta` / `-rc`) no longer overwrite the Docker `:latest` tag or stable update channel so stable users are never prompted or auto-upgraded to test builds; users running a pre-release build can check and upgrade to newer test builds online (e.g. `beta.1` to `beta.2`) via mirrors or GitHub and automatically graduate to the final stable release once published, alongside native Synology DSM Beta package metadata and OpenWrt version compatibility ([`4f3294d`](https://github.com/kukushouhou/DKStore/commit/4f3294d))
+
+### Fixes
+- **Synology Web Admin Folder Selection Check Fix**: Fixed selecting and confirming a save folder failing with an unsupported-edit error on Synology devices connected via DSM Web Admin API without SSH ([`519f5dc`](https://github.com/kukushouhou/DKStore/commit/519f5dc))
+
 ## [v0.9.0] - 2026-11-30
 
 ### 新功能
