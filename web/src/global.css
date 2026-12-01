@@ -169,3 +169,222 @@ html[data-theme='dark'] .dk-setup-right {
 .dk-ver-tag-row:focus-within .dk-ver-ignore-btn {
   display: inline-flex;
 }
+
+/* 可视化配置编辑器（ConfigVisualEditor）基于自身实际净宽的多档 @container 响应式排版 */
+.dk-cve-root {
+  container-type: inline-size;
+  container-name: cve;
+}
+
+.dk-cve-rt-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px 16px;
+}
+
+@container cve (min-width: 620px) {
+  .dk-cve-rt-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.dk-cve-rt-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dk-cve-rt-old-indent {
+  padding-left: 0;
+}
+
+@container cve (min-width: 440px) {
+  .dk-cve-rt-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dk-cve-rt-label {
+    width: 84px;
+    flex-shrink: 0;
+  }
+
+  .dk-cve-rt-old-indent {
+    padding-left: 92px;
+  }
+}
+
+.dk-cve-cards-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+.dk-cve-card-ports {
+  order: 1;
+}
+
+.dk-cve-card-vols {
+  order: 2;
+}
+
+.dk-cve-card-envs {
+  order: 3;
+}
+
+.dk-cve-card-devs {
+  order: 4;
+}
+
+@container cve (min-width: 640px) and (max-width: 979px) {
+  .dk-cve-cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dk-cve-card-ports {
+    order: 1;
+    grid-column: span 1;
+  }
+
+  .dk-cve-card-devs {
+    order: 2;
+    grid-column: span 1;
+  }
+
+  .dk-cve-card-vols {
+    order: 3;
+    grid-column: 1 / -1;
+  }
+
+  .dk-cve-card-envs {
+    order: 4;
+    grid-column: 1 / -1;
+  }
+}
+
+@container cve (min-width: 980px) {
+  .dk-cve-cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dk-cve-card-ports {
+    order: 1;
+    grid-column: span 1;
+  }
+
+  .dk-cve-card-vols {
+    order: 2;
+    grid-column: span 1;
+  }
+
+  .dk-cve-card-envs {
+    order: 3;
+    grid-column: span 1;
+  }
+
+  .dk-cve-card-devs {
+    order: 4;
+    grid-column: span 1;
+  }
+}
+
+/* 目录挂载卡片内部子容器查询：卡片自身净宽 < 480px（窄窗/手机）时自动折为双行卡片，>= 480px 单行对齐 */
+.dk-vol-card-inner {
+  container-type: inline-size;
+  container-name: volcard;
+}
+
+.dk-vol-col-hdr {
+  display: none;
+}
+
+.dk-vol-row-line {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.16);
+}
+
+.dk-vol-cell-kind {
+  grid-column: 1 / 2;
+  grid-row: 1;
+}
+
+.dk-vol-cell-mode {
+  grid-column: 2 / 3;
+  grid-row: 1;
+}
+
+.dk-vol-cell-del {
+  grid-column: 3 / 4;
+  grid-row: 1;
+}
+
+.dk-vol-cell-host {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.dk-vol-cell-sep {
+  display: none;
+}
+
+.dk-vol-cell-ctr {
+  grid-column: 1 / -1;
+  grid-row: 3;
+}
+
+@container volcard (min-width: 480px) {
+  .dk-vol-col-hdr {
+    display: flex;
+  }
+
+  .dk-vol-row-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: none;
+  }
+
+  .dk-vol-cell-kind {
+    width: 122px;
+    flex-shrink: 0;
+    order: 1;
+  }
+
+  .dk-vol-cell-host {
+    flex: 1.25;
+    min-width: 0;
+    order: 2;
+  }
+
+  .dk-vol-cell-sep {
+    display: inline-block;
+    width: 10px;
+    text-align: center;
+    flex-shrink: 0;
+    order: 3;
+  }
+
+  .dk-vol-cell-ctr {
+    flex: 1;
+    min-width: 0;
+    order: 4;
+  }
+
+  .dk-vol-cell-mode {
+    width: 106px;
+    flex-shrink: 0;
+    order: 5;
+  }
+
+  .dk-vol-cell-del {
+    width: 28px;
+    flex-shrink: 0;
+    order: 6;
+  }
+}

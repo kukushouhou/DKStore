@@ -62,22 +62,39 @@ function isServiceCaution(svc: ServiceItem): boolean {
 
 export default function ProjectUpdateModal(props: ProjectUpdateModalProps) {
   const screens = Grid.useBreakpoint()
+  const [activeTabState, setActiveTabState] = useState<{
+    key: string
+    tab: 'direct' | 'yaml'
+  }>({ key: '', tab: props.initialTab ?? 'direct' })
+  const bodyKey = `${props.app.key}::${props.initialTab ?? 'direct'}`
+  const effectiveOuterTab =
+    activeTabState.key === bodyKey ? activeTabState.tab : (props.initialTab ?? 'direct')
+
   return (
     <Modal
       open={props.open}
       onCancel={props.onClose}
       footer={null}
-      width={screens.md ? 860 : '95vw'}
-      style={{ maxWidth: '94vw' }}
+      width={
+        effectiveOuterTab === 'yaml'
+          ? screens.md
+            ? 'min(1180px, 94vw)'
+            : '96vw'
+          : screens.md
+            ? 860
+            : '95vw'
+      }
+      style={{ maxWidth: '96vw' }}
       destroyOnHidden
       closable={false}
       title={null}
-      styles={{ body: { paddingTop: 4 } }}
+      styles={{ body: { paddingTop: 4, paddingInline: screens.md ? undefined : 12 } }}
     >
       {props.open && (
         <ProjectUpdateModalBody
-          key={`${props.app.key}::${props.initialTab ?? 'direct'}`}
+          key={bodyKey}
           {...props}
+          onTabChange={(next) => setActiveTabState({ key: bodyKey, tab: next })}
         />
       )}
     </Modal>
@@ -87,9 +104,10 @@ export default function ProjectUpdateModal(props: ProjectUpdateModalProps) {
 function ProjectUpdateModalBody({
   app,
   initialTab = 'direct',
+  onTabChange,
   onClose,
   onUpdated,
-}: ProjectUpdateModalProps) {
+}: ProjectUpdateModalProps & { onTabChange?: (next: 'direct' | 'yaml') => void }) {
   const { token } = theme.useToken()
   const { locale, t } = useI18n()
   const upsertUpdateJob = useUIStore((s) => s.upsertUpdateJob)
@@ -101,7 +119,11 @@ function ProjectUpdateModalBody({
   const totalCount = app.totalServiceCount ?? services.length
   const projectTitle = app.projectName || app.appName || app.name
 
-  const [tab, setTab] = useState<'direct' | 'yaml'>(initialTab)
+  const [tab, setTabInner] = useState<'direct' | 'yaml'>(initialTab)
+  const setTab = (next: 'direct' | 'yaml') => {
+    setTabInner(next)
+    onTabChange?.(next)
+  }
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => {
     const initSet = new Set<string>()
     for (const s of services) {

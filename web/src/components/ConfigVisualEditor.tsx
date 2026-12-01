@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AutoComplete,
   Button,
-  Card,
   Checkbox,
   Col,
   Flex,
@@ -12,6 +11,7 @@ import {
   Segmented,
   Select,
   Space,
+  Tag,
   Tooltip,
   Typography,
   message,
@@ -616,14 +616,15 @@ export default function ConfigVisualEditor({
     }
   }
 
-  // 问号帮助浮层渲染器
+  // 问号帮助浮层渲染器（默认向下展开并开启自动防溢出，避免遮挡上方步骤条）
   const renderHelpIcon = (
     title: string,
     items?: { code: string; desc: string }[],
     desc?: string,
+    alignRight?: boolean,
   ) => (
     <Popover
-      placement="top"
+      placement={alignRight ? 'bottomRight' : 'bottomLeft'}
       trigger={['hover', 'click']}
       content={
         <div style={{ maxWidth: 360, fontSize: 12, lineHeight: 1.6 }}>
@@ -646,10 +647,11 @@ export default function ConfigVisualEditor({
     >
       <QuestionCircleOutlined
         style={{
-          fontSize: 12.5,
+          fontSize: 13,
           color: token.colorTextTertiary,
           cursor: 'help',
           marginLeft: 4,
+          flexShrink: 0,
         }}
       />
     </Popover>
@@ -723,25 +725,72 @@ export default function ConfigVisualEditor({
     </Flex>
   )
 
-  const renderTrashBtn = (key: string, onClick: () => void) => {
+  const renderTrashBtn = (key: string, onClick: () => void, extraClassName?: string) => {
     const hovered = hoveredTrashKey === key
     return (
       <Tooltip title={t.versionPicker.removeRowTip}>
         <Button
           type="text"
-          size="small"
           icon={<DeleteOutlined />}
           aria-label={t.versionPicker.removeRowTip}
+          className={extraClassName}
           onMouseEnter={() => setHoveredTrashKey(key)}
           onMouseLeave={() => setHoveredTrashKey((cur) => (cur === key ? null : cur))}
           onClick={onClick}
           style={{
+            width: 28,
+            height: 32,
+            minWidth: 28,
+            padding: 0,
             color: hovered ? token.colorError : token.colorTextTertiary,
             flexShrink: 0,
           }}
         />
       </Tooltip>
     )
+  }
+
+  const activePortErrorsCount = useMemo(() => {
+    if (!activeSvc) return 0
+    const nm = normalizeNetMode(activeSvc.networkMode)
+    if (nm === 'host' || nm === 'none') return 0
+    let cnt = 0
+    for (const p of activeSvc.ports) {
+      const hp = p.hostPort.trim()
+      if (!hp) continue
+      const proto = (p.protocol || 'tcp').toLowerCase()
+      const k = `${hp}/${proto}`
+      if ((validationState.portFreq.get(k) ?? 0) > 1 || portOccupiedMap[k]) {
+        cnt++
+      }
+    }
+    return cnt
+  }, [activeSvc, portOccupiedMap, validationState.portFreq])
+
+  const activeVolErrorsCount = activeMissingBindDirs.length
+
+  const cardShellStyle: React.CSSProperties = {
+    borderRadius: token.borderRadiusLG,
+    border: `1px solid ${token.colorBorderSecondary}`,
+    background: token.colorBgContainer,
+    display: 'flex',
+    flexDirection: 'column',
+    overflow: 'hidden',
+  }
+
+  const cardHeaderStyle: React.CSSProperties = {
+    padding: '8px 12px',
+    background: token.colorFillAlter,
+    borderBottom: `1px solid ${token.colorBorderSecondary}`,
+  }
+
+  const colHeaderStyle: React.CSSProperties = {
+    padding: '6px 12px',
+    fontSize: 12,
+    fontWeight: 600,
+    color: token.colorTextSecondary,
+    background: token.colorFillQuaternary,
+    borderBottom: `1px solid ${token.colorSplit}`,
   }
 
   const hasChangedValues = diff.changed.length > 0
@@ -1178,10 +1227,10 @@ export default function ConfigVisualEditor({
         </Flex>
       )}
 
-      {/* 下方可视化表单区 */}
+      {/* 下方可视化表单区：基于编辑器自身实际净宽 (@container cve) 多档自适应 */}
       {activeSvc && (
-        <>
-          {/* 2x2 宽敞运行参数区：网络模式 / 重启策略 / 运行用户 / 特权模式 */}
+        <div className="dk-cve-root" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {/* 1. 运行参数区：左固定宽标签 + 右 32px 标准高度下拉框 */}
           <div
             style={{
               padding: '12px 14px',
@@ -1191,7 +1240,7 @@ export default function ConfigVisualEditor({
             }}
           >
             {(svcDiff?.runtime.length ?? 0) > 0 && (
-              <Flex justify="flex-end" style={{ marginBottom: 6 }}>
+              <Flex justify="flex-end" style={{ marginBottom: 8 }}>
                 <Typography.Link
                   onClick={() => handleSectionRestore('runtime')}
                   style={{ fontSize: 12 }}
@@ -1202,486 +1251,564 @@ export default function ConfigVisualEditor({
               </Flex>
             )}
 
-            <Row gutter={[14, 12]}>
+            <div className="dk-cve-rt-grid">
               {/* 网络模式 */}
-              <Col xs={24} sm={12}>
-                <div style={{ marginBottom: 4, fontSize: 12, fontWeight: 500 }}>
-                  <span>{t.configEditor.networkLabel}</span>
-                  {renderHelpIcon(
-                    t.configEditor.helpNetworkTitle,
-                    t.configEditor.helpNetworkItems,
-                  )}
-                </div>
-                <Select
-                  size="small"
-                  style={{ width: '100%' }}
-                  value={curNet}
-                  options={netSelectOptions}
-                  onChange={(val) =>
-                    updateActiveSvc((d) => {
-                      d.networkMode = val
-                    })
-                  }
-                />
-                {netChanged &&
-                  renderOldHintBar(t.configEditor.oldNetworkLabel, origNet, () =>
-                    updateActiveSvc((d) => {
-                      d.networkMode = origActiveSvc!.networkMode
-                      d.networkSource = origActiveSvc!.networkSource
-                    }),
-                  )}
-              </Col>
-
-              {/* 重启策略 */}
-              <Col xs={24} sm={12}>
-                <div style={{ marginBottom: 4, fontSize: 12, fontWeight: 500 }}>
-                  <span>{t.configEditor.restartLabel}</span>
-                  {renderHelpIcon(
-                    t.configEditor.helpRestartTitle,
-                    t.configEditor.helpRestartItems,
-                  )}
-                </div>
-                <Select
-                  size="small"
-                  style={{ width: '100%' }}
-                  value={curRp}
-                  options={[
-                    { value: 'unless-stopped', label: t.configEditor.restartOptUnlessStopped },
-                    { value: 'always', label: t.configEditor.restartOptAlways },
-                    { value: 'on-failure', label: t.configEditor.restartOptOnFailure },
-                    { value: 'no', label: t.configEditor.restartOptNo },
-                  ]}
-                  onChange={(val) =>
-                    updateActiveSvc((d) => {
-                      d.restartPolicy = val === 'no' ? '' : val
-                    })
-                  }
-                />
-                {rpChanged &&
-                  renderOldHintBar(t.configEditor.oldRestartLabel, origRp, () =>
-                    updateActiveSvc((d) => {
-                      d.restartPolicy = origActiveSvc!.restartPolicy
-                    }),
-                  )}
-              </Col>
-
-              {/* 运行用户 */}
-              <Col xs={24} sm={12}>
-                <div style={{ marginBottom: 4, fontSize: 12, fontWeight: 500 }}>
-                  <span>{t.configEditor.userLabel}</span>
-                  {renderHelpIcon(t.configEditor.helpUserTitle, t.configEditor.helpUserItems)}
-                </div>
-                <Flex gap={6}>
-                  <Select
-                    size="small"
-                    style={{ flex: isCustomUserActive ? '0 0 156px' : 1, minWidth: 0 }}
-                    value={userSelectValue}
-                    options={[
-                      { value: '', label: t.configEditor.userOptDefault },
-                      ...hostUsers.map((u) => ({
-                        value: u.uidGid,
-                        label: t.configEditor.userOptHostFmt
-                          .replace('{name}', u.name)
-                          .replace('{uidGid}', u.uidGid),
-                      })),
-                      { value: '__custom__', label: t.configEditor.userOptCustom },
-                    ]}
-                    onChange={(val) => {
-                      if (val === '__custom__') {
-                        setCustomUserForceOpen((prev) => ({
-                          ...prev,
-                          [activeSvc.name]: true,
-                        }))
-                      } else {
-                        setCustomUserForceOpen((prev) => ({
-                          ...prev,
-                          [activeSvc.name]: false,
-                        }))
-                        updateActiveSvc((d) => {
-                          d.user = val
-                        })
-                      }
-                    }}
-                  />
-                  {isCustomUserActive && (
-                    <Input
-                      size="small"
-                      value={activeSvc.user}
-                      placeholder={t.configEditor.userPlaceholder}
-                      style={{
-                        flex: 1,
-                        fontFamily: token.fontFamilyCode,
-                        fontSize: 12,
-                        ...modifiedInputStyle(userChanged),
-                      }}
-                      onChange={(e) =>
-                        updateActiveSvc((d) => {
-                          d.user = e.target.value
-                        })
-                      }
-                    />
-                  )}
-                </Flex>
-                {userChanged &&
-                  renderOldHintBar(
-                    t.configEditor.oldUserLabel,
-                    origUser || t.configEditor.diffUserDefault,
-                    () => {
-                      setCustomUserForceOpen((prev) => ({
-                        ...prev,
-                        [activeSvc.name]: Boolean(
-                          origUser && !presetUserValues.has(origUser),
-                        ),
-                      }))
-                      updateActiveSvc((d) => {
-                        d.user = origActiveSvc!.user
-                      })
-                    },
-                  )}
-              </Col>
-
-              {/* 特权模式 */}
-              <Col xs={24} sm={12}>
-                <div style={{ marginBottom: 4, fontSize: 12, fontWeight: 500 }}>
-                  <span>{t.configEditor.privilegedLabel}</span>
-                  {renderHelpIcon(t.configEditor.helpPrivTitle, t.configEditor.helpPrivItems)}
-                </div>
-                <Select
-                  size="small"
-                  style={{ width: '100%' }}
-                  value={curPriv ? 'true' : 'false'}
-                  options={[
-                    { value: 'false', label: t.configEditor.privOptOff },
-                    { value: 'true', label: t.configEditor.privOptOn },
-                  ]}
-                  onChange={(val) =>
-                    updateActiveSvc((d) => {
-                      d.privileged = val === 'true'
-                    })
-                  }
-                />
-                {privChanged &&
-                  renderOldHintBar(
-                    t.configEditor.oldPrivLabel,
-                    origPriv ? t.configEditor.diffPrivOn : t.configEditor.diffPrivOff,
-                    () =>
-                      updateActiveSvc((d) => {
-                        d.privileged = origActiveSvc!.privileged
-                      }),
-                  )}
-              </Col>
-            </Row>
-          </div>
-
-          {/* 2x2 映射配置卡片：端口映射 / 目录挂载 / 环境变量 / 硬件直通 */}
-          <Row gutter={[12, 12]}>
-            {/* 1. 端口映射 (-p) */}
-            <Col xs={24} lg={12}>
-              <Card
-                size="small"
-                style={{ height: '100%', borderColor: token.colorBorderSecondary }}
-                styles={{ body: { padding: '10px 12px' } }}
-              >
-                <Flex justify="space-between" align="center" gap={6} style={{ marginBottom: 8 }}>
-                  <Flex align="center">
-                    <Typography.Text strong style={{ fontSize: 12.5 }}>
-                      {t.configEditor.portTitle}
-                    </Typography.Text>
-                    {renderHelpIcon(
-                      t.configEditor.helpPortTitle,
-                      undefined,
-                      t.configEditor.helpPortDesc,
-                    )}
-                  </Flex>
-                  <Space size={8}>
-                    {(svcDiff?.ports.changed.length ?? 0) > 0 && (
-                      <Typography.Link
-                        onClick={() => handleSectionRestore('ports')}
-                        style={{ fontSize: 12 }}
-                      >
-                        <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                        {t.configEditor.restorePortBtn}
-                      </Typography.Link>
-                    )}
-                    <Button
-                      size="small"
-                      disabled={curNet === 'host' || curNet === 'none'}
-                      icon={<PlusOutlined />}
-                      onClick={() =>
-                        updateActiveSvc((d) => {
-                          d.ports.push({ hostPort: '', containerPort: '', protocol: 'tcp' })
-                        })
-                      }
-                    >
-                      {t.configEditor.addPortShort}
-                    </Button>
-                  </Space>
-                </Flex>
-
-                {curNet === 'host' || curNet === 'none' ? (
-                  <div
+              <div>
+                <div className="dk-cve-rt-row">
+                  <span
+                    className="dk-cve-rt-label"
                     style={{
-                      padding: '10px 12px',
-                      borderRadius: token.borderRadius,
-                      background: token.colorFillAlter,
+                      fontSize: 12.5,
                       color: token.colorTextSecondary,
-                      fontSize: 12,
+                      display: 'inline-flex',
+                      alignItems: 'center',
                     }}
                   >
-                    {curNet === 'host'
-                      ? t.configEditor.portHostModeHint
-                      : t.configEditor.portNoneModeHint}
+                    <span>{t.configEditor.networkLabel}</span>
+                    {renderHelpIcon(
+                      t.configEditor.helpNetworkTitle,
+                      t.configEditor.helpNetworkItems,
+                    )}
+                  </span>
+                  <Select
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={curNet}
+                    options={netSelectOptions}
+                    onChange={(val) =>
+                      updateActiveSvc((d) => {
+                        d.networkMode = val
+                      })
+                    }
+                  />
+                </div>
+                {netChanged && (
+                  <div className="dk-cve-rt-old-indent">
+                    {renderOldHintBar(t.configEditor.oldNetworkLabel, origNet, () =>
+                      updateActiveSvc((d) => {
+                        d.networkMode = origActiveSvc!.networkMode
+                        d.networkSource = origActiveSvc!.networkSource
+                      }),
+                    )}
                   </div>
-                ) : activeSvc.ports.length === 0 ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {t.configEditor.portEmpty}
+                )}
+              </div>
+
+              {/* 重启策略 */}
+              <div>
+                <div className="dk-cve-rt-row">
+                  <span
+                    className="dk-cve-rt-label"
+                    style={{
+                      fontSize: 12.5,
+                      color: token.colorTextSecondary,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <span>{t.configEditor.restartLabel}</span>
+                    {renderHelpIcon(
+                      t.configEditor.helpRestartTitle,
+                      t.configEditor.helpRestartItems,
+                      undefined,
+                      true,
+                    )}
+                  </span>
+                  <Select
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={curRp}
+                    options={[
+                      { value: 'unless-stopped', label: t.configEditor.restartOptUnlessStopped },
+                      { value: 'always', label: t.configEditor.restartOptAlways },
+                      { value: 'on-failure', label: t.configEditor.restartOptOnFailure },
+                      { value: 'no', label: t.configEditor.restartOptNo },
+                    ]}
+                    onChange={(val) =>
+                      updateActiveSvc((d) => {
+                        d.restartPolicy = val === 'no' ? '' : val
+                      })
+                    }
+                  />
+                </div>
+                {rpChanged && (
+                  <div className="dk-cve-rt-old-indent">
+                    {renderOldHintBar(t.configEditor.oldRestartLabel, origRp, () =>
+                      updateActiveSvc((d) => {
+                        d.restartPolicy = origActiveSvc!.restartPolicy
+                      }),
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 运行用户 */}
+              <div>
+                <div className="dk-cve-rt-row">
+                  <span
+                    className="dk-cve-rt-label"
+                    style={{
+                      fontSize: 12.5,
+                      color: token.colorTextSecondary,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <span>{t.configEditor.userLabel}</span>
+                    {renderHelpIcon(t.configEditor.helpUserTitle, t.configEditor.helpUserItems)}
+                  </span>
+                  <Flex gap={6} style={{ flex: 1, minWidth: 0 }}>
+                    <Select
+                      style={{ flex: isCustomUserActive ? '0 0 156px' : 1, minWidth: 0 }}
+                      value={userSelectValue}
+                      options={[
+                        { value: '', label: t.configEditor.userOptDefault },
+                        ...hostUsers.map((u) => ({
+                          value: u.uidGid,
+                          label: t.configEditor.userOptHostFmt
+                            .replace('{name}', u.name)
+                            .replace('{uidGid}', u.uidGid),
+                        })),
+                        { value: '__custom__', label: t.configEditor.userOptCustom },
+                      ]}
+                      onChange={(val) => {
+                        if (val === '__custom__') {
+                          setCustomUserForceOpen((prev) => ({
+                            ...prev,
+                            [activeSvc.name]: true,
+                          }))
+                        } else {
+                          setCustomUserForceOpen((prev) => ({
+                            ...prev,
+                            [activeSvc.name]: false,
+                          }))
+                          updateActiveSvc((d) => {
+                            d.user = val
+                          })
+                        }
+                      }}
+                    />
+                    {isCustomUserActive && (
+                      <Input
+                        value={activeSvc.user}
+                        placeholder={t.configEditor.userPlaceholder}
+                        style={{
+                          flex: 1,
+                          minWidth: 96,
+                          fontFamily: token.fontFamilyCode,
+                          fontSize: 12.5,
+                          ...modifiedInputStyle(userChanged),
+                        }}
+                        onChange={(e) =>
+                          updateActiveSvc((d) => {
+                            d.user = e.target.value
+                          })
+                        }
+                      />
+                    )}
+                  </Flex>
+                </div>
+                {userChanged && (
+                  <div className="dk-cve-rt-old-indent">
+                    {renderOldHintBar(
+                      t.configEditor.oldUserLabel,
+                      origUser || t.configEditor.diffUserDefault,
+                      () => {
+                        setCustomUserForceOpen((prev) => ({
+                          ...prev,
+                          [activeSvc.name]: Boolean(
+                            origUser && !presetUserValues.has(origUser),
+                          ),
+                        }))
+                        updateActiveSvc((d) => {
+                          d.user = origActiveSvc!.user
+                        })
+                      },
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 特权模式 */}
+              <div>
+                <div className="dk-cve-rt-row">
+                  <span
+                    className="dk-cve-rt-label"
+                    style={{
+                      fontSize: 12.5,
+                      color: token.colorTextSecondary,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <span>{t.configEditor.privilegedLabel}</span>
+                    {renderHelpIcon(
+                      t.configEditor.helpPrivTitle,
+                      t.configEditor.helpPrivItems,
+                      undefined,
+                      true,
+                    )}
+                  </span>
+                  <Select
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={curPriv ? 'true' : 'false'}
+                    options={[
+                      { value: 'false', label: t.configEditor.privOptOff },
+                      { value: 'true', label: t.configEditor.privOptOn },
+                    ]}
+                    onChange={(val) =>
+                      updateActiveSvc((d) => {
+                        d.privileged = val === 'true'
+                      })
+                    }
+                  />
+                </div>
+                {privChanged && (
+                  <div className="dk-cve-rt-old-indent">
+                    {renderOldHintBar(
+                      t.configEditor.oldPrivLabel,
+                      origPriv ? t.configEditor.diffPrivOn : t.configEditor.diffPrivOff,
+                      () =>
+                        updateActiveSvc((d) => {
+                          d.privileged = origActiveSvc!.privileged
+                        }),
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* 2. 四张映射参数卡片（宽屏 2x2 四宫格；中宽短卡片双列 + 长路径/变量通栏；窄屏单列双行流式） */}
+          <div className="dk-cve-cards-grid">
+            {/* 2.1 端口映射 (-p) */}
+            <div className="dk-cve-card-ports" style={cardShellStyle}>
+              <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
+                <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                  <Typography.Text strong style={{ fontSize: 13 }}>
+                    {t.configEditor.portTitle}
                   </Typography.Text>
-                ) : (
-                  <Flex vertical gap={8}>
-                    <Flex
-                      align="center"
-                      gap={4}
-                      style={{ fontSize: 11, color: token.colorTextTertiary, paddingInline: 2 }}
+                  {renderHelpIcon(
+                    t.configEditor.helpPortTitle,
+                    undefined,
+                    t.configEditor.helpPortDesc,
+                  )}
+                  {curNet !== 'host' && curNet !== 'none' && activeSvc.ports.length > 0 && (
+                    <Tag
+                      variant="filled"
+                      color={activePortErrorsCount > 0 ? 'error' : 'success'}
+                      style={{ margin: 0, fontSize: 11, lineHeight: '18px', paddingInline: 6 }}
                     >
-                      <span style={{ flex: 1 }}>{t.configEditor.colPortHost}</span>
-                      <span style={{ width: 10, textAlign: 'center' }}>:</span>
-                      <span style={{ flex: 1 }}>{t.configEditor.colPortCtr}</span>
-                      <span style={{ width: 66 }}>{t.configEditor.colPortProto}</span>
-                      <span style={{ width: 24 }} />
+                      {activePortErrorsCount > 0
+                        ? t.configEditor.badgePortConflicts.replace(
+                            '{n}',
+                            String(activePortErrorsCount),
+                          )
+                        : t.configEditor.badgePortOk}
+                    </Tag>
+                  )}
+                </Flex>
+                <Space size={8} style={{ flexShrink: 0 }}>
+                  {(svcDiff?.ports.changed.length ?? 0) > 0 && (
+                    <Typography.Link
+                      onClick={() => handleSectionRestore('ports')}
+                      style={{ fontSize: 12 }}
+                    >
+                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
+                      {t.configEditor.restorePortBtn}
+                    </Typography.Link>
+                  )}
+                  <Button
+                    size="small"
+                    disabled={curNet === 'host' || curNet === 'none'}
+                    icon={<PlusOutlined />}
+                    onClick={() =>
+                      updateActiveSvc((d) => {
+                        d.ports.push({ hostPort: '', containerPort: '', protocol: 'tcp' })
+                      })
+                    }
+                  >
+                    {t.configEditor.addPortShort}
+                  </Button>
+                </Space>
+              </Flex>
+
+              {curNet === 'host' || curNet === 'none' ? (
+                <div
+                  style={{
+                    padding: '12px 14px',
+                    color: token.colorTextSecondary,
+                    fontSize: 12.5,
+                    lineHeight: 1.6,
+                  }}
+                >
+                  {curNet === 'host'
+                    ? t.configEditor.portHostModeHint
+                    : t.configEditor.portNoneModeHint}
+                </div>
+              ) : (
+                <>
+                  {activeSvc.ports.length > 0 && (
+                    <Flex align="center" gap={6} style={colHeaderStyle}>
+                      <span style={{ flex: 1, minWidth: 0 }}>{t.configEditor.colPortHost}</span>
+                      <span style={{ width: 10, textAlign: 'center', flexShrink: 0 }}>:</span>
+                      <span style={{ flex: 1, minWidth: 0 }}>{t.configEditor.colPortCtr}</span>
+                      <span style={{ width: 72, flexShrink: 0 }}>{t.configEditor.colPortProto}</span>
+                      <span style={{ width: 28, flexShrink: 0 }} />
                     </Flex>
+                  )}
 
-                    {activeSvc.ports.map((p, idx) => {
-                      const hpTrim = p.hostPort.trim()
-                      const proto = (p.protocol || 'tcp').toLowerCase()
-                      const pk = `${p.containerPort.trim()}/${proto}`
-                      const freqKey = `${hpTrim}/${proto}`
-                      const isDup = hpTrim !== '' && (validationState.portFreq.get(freqKey) ?? 0) > 1
-                      const isOccupied = hpTrim !== '' && Boolean(portOccupiedMap[freqKey])
-                      const hasPortError = isDup || isOccupied
-                      const rowKey = `${activeSvc.name}:${idx}`
-                      const showRandomIcon =
-                        hasPortError || hpTrim === '' || Boolean(rolledPortRows[rowKey])
+                  <div style={{ padding: 12, maxHeight: 228, overflowY: 'auto' }}>
+                    {activeSvc.ports.length === 0 && missingOldPorts.length === 0 ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                        {t.configEditor.portEmpty}
+                      </Typography.Text>
+                    ) : (
+                      <Flex vertical gap={10}>
+                        {activeSvc.ports.map((p, idx) => {
+                          const hpTrim = p.hostPort.trim()
+                          const proto = (p.protocol || 'tcp').toLowerCase()
+                          const pk = `${p.containerPort.trim()}/${proto}`
+                          const freqKey = `${hpTrim}/${proto}`
+                          const isDup =
+                            hpTrim !== '' && (validationState.portFreq.get(freqKey) ?? 0) > 1
+                          const isOccupied = hpTrim !== '' && Boolean(portOccupiedMap[freqKey])
+                          const hasPortError = isDup || isOccupied
+                          const rowKey = `${activeSvc.name}:${idx}`
+                          const showRandomIcon =
+                            hasPortError || hpTrim === '' || Boolean(rolledPortRows[rowKey])
 
-                      const origPort = origActiveSvc?.ports.find(
-                        (x) =>
-                          x.containerPort.trim() !== '' &&
-                          `${x.containerPort.trim()}/${(x.protocol || 'tcp').toLowerCase()}` === pk,
-                      )
-                      const isChanged = Boolean(origPort && origPort.hostPort.trim() !== hpTrim)
+                          const origPort = origActiveSvc?.ports.find(
+                            (x) =>
+                              x.containerPort.trim() !== '' &&
+                              `${x.containerPort.trim()}/${(x.protocol || 'tcp').toLowerCase()}` ===
+                                pk,
+                          )
+                          const isChanged = Boolean(origPort && origPort.hostPort.trim() !== hpTrim)
 
-                      return (
-                        <div key={`port-${idx}`}>
-                          <Flex align="center" gap={4}>
-                            <Input
-                              size="small"
-                              status={hasPortError ? 'error' : undefined}
-                              value={p.hostPort}
-                              placeholder={t.configEditor.portHostPh}
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                fontFamily: token.fontFamilyCode,
-                                fontSize: 12,
-                                ...(!hasPortError ? modifiedInputStyle(isChanged) : {}),
-                              }}
-                              suffix={
-                                showRandomIcon ? (
-                                  <Tooltip title={t.configEditor.portRandomTip}>
-                                    <span
-                                      role="button"
-                                      tabIndex={0}
-                                      aria-label={t.configEditor.portRandomTip}
-                                      onClick={(e) => {
-                                        e.stopPropagation()
-                                        rollRandomFreePort(idx, proto)
-                                      }}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter' || e.key === ' ') {
-                                          e.preventDefault()
-                                          rollRandomFreePort(idx, proto)
-                                        }
-                                      }}
-                                      style={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        color: hasPortError
-                                          ? token.colorError
-                                          : token.colorPrimary,
-                                        cursor: 'pointer',
-                                        padding: 1,
-                                      }}
-                                    >
-                                      <RandomPortSvgIcon />
-                                    </span>
-                                  </Tooltip>
-                                ) : null
-                              }
-                              onChange={(e) =>
-                                updateActiveSvc((d) => {
-                                  d.ports[idx].hostPort = e.target.value
-                                })
-                              }
-                            />
-                            <Typography.Text type="secondary" style={{ width: 10, textAlign: 'center' }}>
-                              :
-                            </Typography.Text>
-                            <Input
-                              size="small"
-                              value={p.containerPort}
-                              placeholder={t.configEditor.portCtrPh}
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                fontFamily: token.fontFamilyCode,
-                                fontSize: 12,
-                              }}
-                              onChange={(e) =>
-                                updateActiveSvc((d) => {
-                                  d.ports[idx].containerPort = e.target.value
-                                })
-                              }
-                            />
-                            <Select
-                              size="small"
-                              value={proto}
-                              style={{ width: 66 }}
-                              options={[
-                                { value: 'tcp', label: 'tcp' },
-                                { value: 'udp', label: 'udp' },
-                              ]}
-                              onChange={(val) =>
-                                updateActiveSvc((d) => {
-                                  d.ports[idx].protocol = val
-                                })
-                              }
-                            />
-                            {renderTrashBtn(`port-${idx}`, () =>
-                              updateActiveSvc((d) => {
-                                d.ports.splice(idx, 1)
-                              }),
-                            )}
-                          </Flex>
+                          return (
+                            <div key={`port-${idx}`}>
+                              <Flex align="center" gap={6}>
+                                <Input
+                                  status={hasPortError ? 'error' : undefined}
+                                  value={p.hostPort}
+                                  placeholder={t.configEditor.portHostPh}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    fontFamily: token.fontFamilyCode,
+                                    fontSize: 13,
+                                    fontWeight: 500,
+                                    ...(!hasPortError ? modifiedInputStyle(isChanged) : {}),
+                                  }}
+                                  suffix={
+                                    showRandomIcon ? (
+                                      <Tooltip title={t.configEditor.portRandomTip}>
+                                        <span
+                                          role="button"
+                                          tabIndex={0}
+                                          aria-label={t.configEditor.portRandomTip}
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            rollRandomFreePort(idx, proto)
+                                          }}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter' || e.key === ' ') {
+                                              e.preventDefault()
+                                              rollRandomFreePort(idx, proto)
+                                            }
+                                          }}
+                                          style={{
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            color: hasPortError
+                                              ? token.colorError
+                                              : token.colorPrimary,
+                                            cursor: 'pointer',
+                                            padding: 2,
+                                          }}
+                                        >
+                                          <RandomPortSvgIcon />
+                                        </span>
+                                      </Tooltip>
+                                    ) : null
+                                  }
+                                  onChange={(e) =>
+                                    updateActiveSvc((d) => {
+                                      d.ports[idx].hostPort = e.target.value
+                                    })
+                                  }
+                                />
+                                <Typography.Text
+                                  type="secondary"
+                                  style={{ width: 10, textAlign: 'center', flexShrink: 0 }}
+                                >
+                                  :
+                                </Typography.Text>
+                                <Input
+                                  value={p.containerPort}
+                                  placeholder={t.configEditor.portCtrPh}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    fontFamily: token.fontFamilyCode,
+                                    fontSize: 13,
+                                  }}
+                                  onChange={(e) =>
+                                    updateActiveSvc((d) => {
+                                      d.ports[idx].containerPort = e.target.value
+                                    })
+                                  }
+                                />
+                                <Select
+                                  value={proto}
+                                  style={{ width: 72, flexShrink: 0 }}
+                                  options={[
+                                    { value: 'tcp', label: 'tcp' },
+                                    { value: 'udp', label: 'udp' },
+                                  ]}
+                                  onChange={(val) =>
+                                    updateActiveSvc((d) => {
+                                      d.ports[idx].protocol = val
+                                    })
+                                  }
+                                />
+                                {renderTrashBtn(`port-${idx}`, () =>
+                                  updateActiveSvc((d) => {
+                                    d.ports.splice(idx, 1)
+                                  }),
+                                )}
+                              </Flex>
 
-                          {hasPortError && (
-                            <div
-                              style={{
-                                marginTop: 3,
-                                fontSize: 11.5,
-                                color: token.colorError,
-                                lineHeight: 1.4,
-                              }}
-                            >
-                              {isDup
-                                ? t.configEditor.portDupInFormMsg.replace('{port}', hpTrim)
-                                : t.configEditor.portOccupiedMsg.replace('{port}', hpTrim)}
+                              {hasPortError && (
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    fontSize: 12,
+                                    color: token.colorError,
+                                    lineHeight: 1.45,
+                                  }}
+                                >
+                                  {isDup
+                                    ? t.configEditor.portDupInFormMsg.replace('{port}', hpTrim)
+                                    : t.configEditor.portOccupiedMsg.replace('{port}', hpTrim)}
+                                </div>
+                              )}
+
+                              {isChanged &&
+                                origPort &&
+                                renderOldHintBar(
+                                  t.configEditor.oldPortLabel,
+                                  origPort.hostPort.trim(),
+                                  () =>
+                                    updateActiveSvc((d) => {
+                                      d.ports[idx].hostPort = origPort.hostPort
+                                    }),
+                                )}
                             </div>
-                          )}
+                          )
+                        })}
 
-                          {isChanged &&
-                            origPort &&
-                            renderOldHintBar(
-                              t.configEditor.oldPortLabel,
-                              origPort.hostPort.trim(),
+                        {missingOldPorts.map((op, mIdx) => (
+                          <div key={`mp-${mIdx}`}>
+                            {renderMissingOldBar(
+                              t.configEditor.missingOldPort,
+                              `${op.hostPort}:${op.containerPort}/${(op.protocol || 'tcp').toLowerCase()}`,
                               () =>
                                 updateActiveSvc((d) => {
-                                  d.ports[idx].hostPort = origPort.hostPort
+                                  d.ports.push({ ...op })
                                 }),
                             )}
-                        </div>
-                      )
-                    })}
-                  </Flex>
-                )}
-
-                {curNet !== 'host' &&
-                  curNet !== 'none' &&
-                  missingOldPorts.map((op, mIdx) => (
-                    <div key={`mp-${mIdx}`}>
-                      {renderMissingOldBar(
-                        t.configEditor.missingOldPort,
-                        `${op.hostPort}:${op.containerPort}/${(op.protocol || 'tcp').toLowerCase()}`,
-                        () =>
-                          updateActiveSvc((d) => {
-                            d.ports.push({ ...op })
-                          }),
-                      )}
-                    </div>
-                  ))}
-              </Card>
-            </Col>
-
-            {/* 2. 目录挂载 (-v) */}
-            <Col xs={24} lg={12}>
-              <Card
-                size="small"
-                style={{ height: '100%', borderColor: token.colorBorderSecondary }}
-                styles={{ body: { padding: '10px 12px' } }}
-              >
-                <Flex justify="space-between" align="center" gap={6} style={{ marginBottom: 8 }}>
-                  <Flex align="center">
-                    <Typography.Text strong style={{ fontSize: 12.5 }}>
-                      {t.configEditor.volTitle}
-                    </Typography.Text>
-                    {renderHelpIcon(t.configEditor.helpVolTitle, t.configEditor.helpVolItems)}
-                  </Flex>
-                  <Space size={6} wrap>
-                    {activeMissingBindDirs.length > 1 && hostId && (
-                      <Button
-                        size="small"
-                        loading={creatingDirKey === '__ALL__'}
-                        onClick={() => {
-                          void handleCreateAllActiveDirs()
-                        }}
-                      >
-                        {t.configEditor.volCreateAllDirsBtn.replace(
-                          '{n}',
-                          String(activeMissingBindDirs.length),
-                        )}
-                      </Button>
+                          </div>
+                        ))}
+                      </Flex>
                     )}
-                    {(svcDiff?.volumes.changed.length ?? 0) > 0 && (
-                      <Typography.Link
-                        onClick={() => handleSectionRestore('volumes')}
-                        style={{ fontSize: 12 }}
-                      >
-                        <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                        {t.configEditor.restoreVolBtn}
-                      </Typography.Link>
-                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* 2.2 目录挂载 (-v)：大宽屏四宫格宽敞单行；中宽自动独占通栏；窄屏内部子容器自动双行 */}
+            <div className="dk-cve-card-vols dk-vol-card-inner" style={cardShellStyle}>
+              <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
+                <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                  <Typography.Text strong style={{ fontSize: 13 }}>
+                    {t.configEditor.volTitle}
+                  </Typography.Text>
+                  {renderHelpIcon(
+                    t.configEditor.helpVolTitle,
+                    t.configEditor.helpVolItems,
+                  )}
+                  {activeSvc.volumes.length > 0 && (
+                    <Tag
+                      variant="filled"
+                      color={activeVolErrorsCount > 0 ? 'error' : 'success'}
+                      style={{ margin: 0, fontSize: 11, lineHeight: '18px', paddingInline: 6 }}
+                    >
+                      {activeVolErrorsCount > 0
+                        ? t.configEditor.badgeVolNotReady.replace(
+                            '{n}',
+                            String(activeVolErrorsCount),
+                          )
+                        : t.configEditor.badgeVolOk}
+                    </Tag>
+                  )}
+                </Flex>
+                <Space size={6} wrap style={{ flexShrink: 0 }}>
+                  {activeMissingBindDirs.length > 1 && hostId && (
                     <Button
                       size="small"
-                      icon={<PlusOutlined />}
-                      onClick={() =>
-                        updateActiveSvc((d) => {
-                          d.volumes.push({ hostPath: '', containerPath: '', mode: 'rw' })
-                        })
-                      }
+                      loading={creatingDirKey === '__ALL__'}
+                      onClick={() => {
+                        void handleCreateAllActiveDirs()
+                      }}
                     >
-                      {t.configEditor.addVolShort}
+                      {t.configEditor.volCreateAllDirsBtn.replace(
+                        '{n}',
+                        String(activeMissingBindDirs.length),
+                      )}
                     </Button>
-                  </Space>
-                </Flex>
+                  )}
+                  {(svcDiff?.volumes.changed.length ?? 0) > 0 && (
+                    <Typography.Link
+                      onClick={() => handleSectionRestore('volumes')}
+                      style={{ fontSize: 12 }}
+                    >
+                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
+                      {t.configEditor.restoreVolBtn}
+                    </Typography.Link>
+                  )}
+                  <Button
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={() =>
+                      updateActiveSvc((d) => {
+                        d.volumes.push({ hostPath: '', containerPath: '', mode: 'rw' })
+                      })
+                    }
+                  >
+                    {t.configEditor.addVolShort}
+                  </Button>
+                </Space>
+              </Flex>
 
-                {activeSvc.volumes.length === 0 ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {activeSvc.volumes.length > 0 && (
+                <div className="dk-vol-col-hdr" style={{ ...colHeaderStyle, alignItems: 'center', gap: 6 }}>
+                  <span style={{ width: 122, flexShrink: 0 }}>{t.configEditor.colVolType}</span>
+                  <span style={{ flex: 1.25, minWidth: 0 }}>{t.configEditor.colVolHost}</span>
+                  <span style={{ width: 10, textAlign: 'center', flexShrink: 0 }}>:</span>
+                  <span style={{ flex: 1, minWidth: 0 }}>{t.configEditor.colVolCtr}</span>
+                  <span style={{ width: 106, flexShrink: 0 }}>{t.configEditor.colVolPerm}</span>
+                  <span style={{ width: 28, flexShrink: 0 }} />
+                </div>
+              )}
+
+              <div style={{ padding: 12, maxHeight: 238, overflowY: 'auto' }}>
+                {activeSvc.volumes.length === 0 && missingOldVols.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                     {t.configEditor.volEmpty}
                   </Typography.Text>
                 ) : (
-                  <Flex vertical gap={8}>
-                    <Flex
-                      align="center"
-                      gap={4}
-                      style={{ fontSize: 11, color: token.colorTextTertiary, paddingInline: 2 }}
-                    >
-                      <span style={{ width: 92 }}>{t.configEditor.colVolType}</span>
-                      <span style={{ flex: 1.25 }}>{t.configEditor.colVolHost}</span>
-                      <span style={{ width: 8, textAlign: 'center' }}>:</span>
-                      <span style={{ flex: 0.9 }}>{t.configEditor.colVolCtr}</span>
-                      <span style={{ width: 78 }}>{t.configEditor.colVolPerm}</span>
-                      <span style={{ width: 24 }} />
-                    </Flex>
-
+                  <Flex vertical gap={10}>
                     {activeSvc.volumes.map((v, idx) => {
                       const rowKey = `${activeSvc.name}:${idx}`
                       const hpTrim = v.hostPath.trim()
@@ -1707,11 +1834,10 @@ export default function ConfigVisualEditor({
 
                       return (
                         <div key={`vol-${idx}`}>
-                          <Flex align="center" gap={4}>
+                          <div className="dk-vol-row-line">
                             <Select
-                              size="small"
+                              className="dk-vol-cell-kind"
                               value={curKind}
-                              style={{ width: 92, flexShrink: 0 }}
                               options={[
                                 { value: 'bind', label: t.configEditor.volTypeBind },
                                 { value: 'volume', label: t.configEditor.volTypeVolume },
@@ -1739,15 +1865,14 @@ export default function ConfigVisualEditor({
 
                             {curKind === 'bind' ? (
                               <Input
-                                size="small"
+                                className="dk-vol-cell-host"
                                 status={isMissingDir ? 'error' : undefined}
                                 value={v.hostPath}
+                                title={v.hostPath || undefined}
                                 placeholder={t.configEditor.volHostPh}
                                 style={{
-                                  flex: 1.25,
-                                  minWidth: 0,
                                   fontFamily: token.fontFamilyCode,
-                                  fontSize: 12,
+                                  fontSize: 12.5,
                                   ...(!isMissingDir ? modifiedInputStyle(isChanged) : {}),
                                 }}
                                 suffix={
@@ -1777,7 +1902,7 @@ export default function ConfigVisualEditor({
                               />
                             ) : (
                               <AutoComplete
-                                size="small"
+                                className="dk-vol-cell-host"
                                 value={v.hostPath}
                                 placeholder={t.configEditor.volNamePh}
                                 options={hostVolumes.map((vn) => ({ value: vn, label: vn }))}
@@ -1787,16 +1912,16 @@ export default function ConfigVisualEditor({
                                     .includes(inputVal.toLowerCase())
                                 }
                                 style={{
-                                  flex: 1.25,
-                                  minWidth: 0,
                                   fontFamily: token.fontFamilyCode,
-                                  fontSize: 12,
+                                  fontSize: 12.5,
                                 }}
                                 onChange={(val) => {
                                   setVolKindOverrides((prev) => ({
                                     ...prev,
                                     [rowKey]:
-                                      isBindMountPath(val) && val.startsWith('/') ? 'bind' : 'volume',
+                                      isBindMountPath(val) && val.startsWith('/')
+                                        ? 'bind'
+                                        : 'volume',
                                   }))
                                   updateActiveSvc((d) => {
                                     d.volumes[idx].hostPath = val
@@ -1805,19 +1930,21 @@ export default function ConfigVisualEditor({
                               />
                             )}
 
-                            <Typography.Text type="secondary" style={{ width: 8, textAlign: 'center' }}>
+                            <Typography.Text
+                              type="secondary"
+                              className="dk-vol-cell-sep"
+                            >
                               :
                             </Typography.Text>
 
                             <Input
-                              size="small"
+                              className="dk-vol-cell-ctr"
                               value={v.containerPath}
+                              title={v.containerPath || undefined}
                               placeholder={t.configEditor.volCtrPh}
                               style={{
-                                flex: 0.9,
-                                minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
-                                fontSize: 12,
+                                fontSize: 12.5,
                               }}
                               onChange={(e) =>
                                 updateActiveSvc((d) => {
@@ -1827,9 +1954,8 @@ export default function ConfigVisualEditor({
                             />
 
                             <Select
-                              size="small"
+                              className="dk-vol-cell-mode"
                               value={v.mode?.toLowerCase() === 'ro' ? 'ro' : 'rw'}
-                              style={{ width: 78, flexShrink: 0 }}
                               options={[
                                 { value: 'rw', label: t.configEditor.volPermRw },
                                 { value: 'ro', label: t.configEditor.volPermRo },
@@ -1841,21 +1967,25 @@ export default function ConfigVisualEditor({
                               }
                             />
 
-                            {renderTrashBtn(`vol-${idx}`, () =>
-                              updateActiveSvc((d) => {
-                                d.volumes.splice(idx, 1)
-                              }),
+                            {renderTrashBtn(
+                              `vol-${idx}`,
+                              () =>
+                                updateActiveSvc((d) => {
+                                  d.volumes.splice(idx, 1)
+                                }),
+                              'dk-vol-cell-del',
                             )}
-                          </Flex>
+                          </div>
 
                           {isMissingDir && (
                             <Flex
                               align="center"
                               justify="space-between"
+                              wrap="wrap"
                               gap={8}
-                              style={{ marginTop: 4, paddingLeft: 96 }}
+                              style={{ marginTop: 6, paddingInline: 2 }}
                             >
-                              <span style={{ fontSize: 11.5, color: token.colorError }}>
+                              <span style={{ fontSize: 12, color: token.colorError }}>
                                 {t.configEditor.volDirMissingMsg}
                               </span>
                               <Button
@@ -1864,7 +1994,6 @@ export default function ConfigVisualEditor({
                                 onClick={() => {
                                   void handleCreateSingleDir(resolvedBindPath)
                                 }}
-                                style={{ height: 22, fontSize: 11.5, paddingInline: 8 }}
                               >
                                 {t.configEditor.volCreateDirBtn}
                               </Button>
@@ -1892,92 +2021,88 @@ export default function ConfigVisualEditor({
                         </div>
                       )
                     })}
+
+                    {missingOldVols.map((ov, mIdx) => {
+                      const wasBind = isBindMountPath(ov.hostPath)
+                      return (
+                        <div key={`mv-${mIdx}`}>
+                          {renderMissingOldBar(
+                            wasBind
+                              ? t.configEditor.missingOldPath
+                              : t.configEditor.missingOldVolume,
+                            `${ov.hostPath}:${ov.containerPath}`,
+                            () => {
+                              const nextIdx = activeSvc.volumes.length
+                              setVolKindOverrides((prev) => ({
+                                ...prev,
+                                [`${activeSvc.name}:${nextIdx}`]: wasBind ? 'bind' : 'volume',
+                              }))
+                              updateActiveSvc((d) => {
+                                d.volumes.push({ ...ov })
+                              })
+                            },
+                          )}
+                        </div>
+                      )
+                    })}
                   </Flex>
                 )}
+              </div>
+            </div>
 
-                {missingOldVols.map((ov, mIdx) => {
-                  const wasBind = isBindMountPath(ov.hostPath)
-                  return (
-                    <div key={`mv-${mIdx}`}>
-                      {renderMissingOldBar(
-                        wasBind ? t.configEditor.missingOldPath : t.configEditor.missingOldVolume,
-                        `${ov.hostPath}:${ov.containerPath}`,
-                        () => {
-                          const nextIdx = activeSvc.volumes.length
-                          setVolKindOverrides((prev) => ({
-                            ...prev,
-                            [`${activeSvc.name}:${nextIdx}`]: wasBind ? 'bind' : 'volume',
-                          }))
-                          updateActiveSvc((d) => {
-                            d.volumes.push({ ...ov })
-                          })
-                        },
-                      )}
-                    </div>
-                  )
-                })}
-              </Card>
-            </Col>
-
-            {/* 3. 环境变量 (-e) */}
-            <Col xs={24} lg={12}>
-              <Card
-                size="small"
-                style={{ height: '100%', borderColor: token.colorBorderSecondary }}
-                styles={{ body: { padding: '10px 12px' } }}
-              >
-                <Flex justify="space-between" align="center" gap={6} style={{ marginBottom: 8 }}>
-                  <Flex align="center">
-                    <Typography.Text strong style={{ fontSize: 12.5 }}>
-                      {t.configEditor.envTitle}
-                    </Typography.Text>
-                    {renderHelpIcon(
-                      t.configEditor.helpEnvTitle,
-                      undefined,
-                      t.configEditor.helpEnvDesc,
-                    )}
-                  </Flex>
-                  <Space size={8}>
-                    {(svcDiff?.envs.changed.length ?? 0) > 0 && (
-                      <Typography.Link
-                        onClick={() => handleSectionRestore('envs')}
-                        style={{ fontSize: 12 }}
-                      >
-                        <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                        {t.configEditor.restoreEnvBtn}
-                      </Typography.Link>
-                    )}
-                    <Button
-                      size="small"
-                      icon={<PlusOutlined />}
-                      onClick={() =>
-                        updateActiveSvc((d) => {
-                          d.envs.push({ key: '', value: '' })
-                        })
-                      }
-                    >
-                      {t.configEditor.addEnvShort}
-                    </Button>
-                  </Space>
+            {/* 2.3 环境变量 (-e) */}
+            <div className="dk-cve-card-envs" style={cardShellStyle}>
+              <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
+                <Flex align="center" gap={6}>
+                  <Typography.Text strong style={{ fontSize: 13 }}>
+                    {t.configEditor.envTitle}
+                  </Typography.Text>
+                  {renderHelpIcon(
+                    t.configEditor.helpEnvTitle,
+                    undefined,
+                    t.configEditor.helpEnvDesc,
+                  )}
                 </Flex>
+                <Space size={8}>
+                  {(svcDiff?.envs.changed.length ?? 0) > 0 && (
+                    <Typography.Link
+                      onClick={() => handleSectionRestore('envs')}
+                      style={{ fontSize: 12 }}
+                    >
+                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
+                      {t.configEditor.restoreEnvBtn}
+                    </Typography.Link>
+                  )}
+                  <Button
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={() =>
+                      updateActiveSvc((d) => {
+                        d.envs.push({ key: '', value: '' })
+                      })
+                    }
+                  >
+                    {t.configEditor.addEnvShort}
+                  </Button>
+                </Space>
+              </Flex>
 
-                {activeSvc.envs.length === 0 ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {activeSvc.envs.length > 0 && (
+                <Flex align="center" gap={6} style={colHeaderStyle}>
+                  <span style={{ flex: 0.9, minWidth: 0 }}>{t.configEditor.colEnvKey}</span>
+                  <span style={{ width: 10, textAlign: 'center', flexShrink: 0 }}>=</span>
+                  <span style={{ flex: 1.2, minWidth: 0 }}>{t.configEditor.colEnvVal}</span>
+                  <span style={{ width: 28, flexShrink: 0 }} />
+                </Flex>
+              )}
+
+              <div style={{ padding: 12, maxHeight: 228, overflowY: 'auto' }}>
+                {activeSvc.envs.length === 0 && missingOldEnvs.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                     {t.configEditor.envEmpty}
                   </Typography.Text>
                 ) : (
-                  <Flex vertical gap={8}>
-                    <Flex
-                      align="center"
-                      gap={4}
-                      style={{ fontSize: 11, color: token.colorTextTertiary, paddingInline: 2 }}
-                    >
-                      <span style={{ flex: 0.95 }}>{t.configEditor.colEnvKey}</span>
-                      <span style={{ width: 10, textAlign: 'center' }}>=</span>
-                      <span style={{ flex: 1.25 }}>{t.configEditor.colEnvVal}</span>
-                      <span style={{ width: 24 }} />
-                    </Flex>
-
+                  <Flex vertical gap={10}>
                     {activeSvc.envs.map((env, idx) => {
                       const origEnv = origActiveSvc?.envs.find(
                         (x) => env.key.trim() !== '' && x.key.trim() === env.key.trim(),
@@ -1986,16 +2111,16 @@ export default function ConfigVisualEditor({
 
                       return (
                         <div key={`env-${idx}`}>
-                          <Flex align="center" gap={4}>
+                          <Flex align="center" gap={6}>
                             <Input
-                              size="small"
                               value={env.key}
+                              title={env.key || undefined}
                               placeholder={t.configEditor.envKeyPh}
                               style={{
-                                flex: 0.95,
+                                flex: 0.9,
                                 minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
-                                fontSize: 12,
+                                fontSize: 12.5,
                               }}
                               onChange={(e) =>
                                 updateActiveSvc((d) => {
@@ -2003,18 +2128,21 @@ export default function ConfigVisualEditor({
                                 })
                               }
                             />
-                            <Typography.Text type="secondary" style={{ width: 10, textAlign: 'center' }}>
+                            <Typography.Text
+                              type="secondary"
+                              style={{ width: 10, textAlign: 'center', flexShrink: 0 }}
+                            >
                               =
                             </Typography.Text>
                             <Input
-                              size="small"
                               value={env.value}
+                              title={env.value || undefined}
                               placeholder={t.configEditor.envValPh}
                               style={{
-                                flex: 1.25,
+                                flex: 1.2,
                                 minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
-                                fontSize: 12,
+                                fontSize: 12.5,
                                 ...modifiedInputStyle(isChanged),
                               }}
                               onChange={(e) =>
@@ -2043,83 +2171,77 @@ export default function ConfigVisualEditor({
                         </div>
                       )
                     })}
+
+                    {missingOldEnvs.map((oe, mIdx) => (
+                      <div key={`me-${mIdx}`}>
+                        {renderMissingOldBar(
+                          t.configEditor.missingOldEnv,
+                          `${oe.key}=${oe.value}`,
+                          () =>
+                            updateActiveSvc((d) => {
+                              d.envs.push({ ...oe })
+                            }),
+                        )}
+                      </div>
+                    ))}
                   </Flex>
                 )}
+              </div>
+            </div>
 
-                {missingOldEnvs.map((oe, mIdx) => (
-                  <div key={`me-${mIdx}`}>
-                    {renderMissingOldBar(
-                      t.configEditor.missingOldEnv,
-                      `${oe.key}=${oe.value}`,
-                      () =>
-                        updateActiveSvc((d) => {
-                          d.envs.push({ ...oe })
-                        }),
-                    )}
-                  </div>
-                ))}
-              </Card>
-            </Col>
-
-            {/* 4. 硬件直通 (--device) */}
-            <Col xs={24} lg={12}>
-              <Card
-                size="small"
-                style={{ height: '100%', borderColor: token.colorBorderSecondary }}
-                styles={{ body: { padding: '10px 12px' } }}
-              >
-                <Flex justify="space-between" align="center" gap={6} style={{ marginBottom: 8 }}>
-                  <Flex align="center">
-                    <Typography.Text strong style={{ fontSize: 12.5 }}>
-                      {t.configEditor.devTitle}
-                    </Typography.Text>
-                    {renderHelpIcon(
-                      t.configEditor.helpDevTitle,
-                      undefined,
-                      t.configEditor.helpDevDesc,
-                    )}
-                  </Flex>
-                  <Space size={8}>
-                    {(svcDiff?.devices.changed.length ?? 0) > 0 && (
-                      <Typography.Link
-                        onClick={() => handleSectionRestore('devices')}
-                        style={{ fontSize: 12 }}
-                      >
-                        <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                        {t.configEditor.restoreDevBtn}
-                      </Typography.Link>
-                    )}
-                    <Button
-                      size="small"
-                      icon={<PlusOutlined />}
-                      onClick={() =>
-                        updateActiveSvc((d) => {
-                          d.devices.push({ hostPath: '', containerPath: '' })
-                        })
-                      }
-                    >
-                      {t.configEditor.addDevShort}
-                    </Button>
-                  </Space>
+            {/* 2.4 硬件直通 (--device) */}
+            <div className="dk-cve-card-devs" style={cardShellStyle}>
+              <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
+                <Flex align="center" gap={6}>
+                  <Typography.Text strong style={{ fontSize: 13 }}>
+                    {t.configEditor.devTitle}
+                  </Typography.Text>
+                  {renderHelpIcon(
+                    t.configEditor.helpDevTitle,
+                    undefined,
+                    t.configEditor.helpDevDesc,
+                  )}
                 </Flex>
+                <Space size={8}>
+                  {(svcDiff?.devices.changed.length ?? 0) > 0 && (
+                    <Typography.Link
+                      onClick={() => handleSectionRestore('devices')}
+                      style={{ fontSize: 12 }}
+                    >
+                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
+                      {t.configEditor.restoreDevBtn}
+                    </Typography.Link>
+                  )}
+                  <Button
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={() =>
+                      updateActiveSvc((d) => {
+                        d.devices.push({ hostPath: '', containerPath: '' })
+                      })
+                    }
+                  >
+                    {t.configEditor.addDevShort}
+                  </Button>
+                </Space>
+              </Flex>
 
-                {activeSvc.devices.length === 0 ? (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {activeSvc.devices.length > 0 && (
+                <Flex align="center" gap={6} style={colHeaderStyle}>
+                  <span style={{ flex: 1, minWidth: 0 }}>{t.configEditor.colDevHost}</span>
+                  <span style={{ width: 10, textAlign: 'center', flexShrink: 0 }}>:</span>
+                  <span style={{ flex: 1, minWidth: 0 }}>{t.configEditor.colDevCtr}</span>
+                  <span style={{ width: 28, flexShrink: 0 }} />
+                </Flex>
+              )}
+
+              <div style={{ padding: 12, maxHeight: 228, overflowY: 'auto' }}>
+                {activeSvc.devices.length === 0 && missingOldDevs.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                     {t.configEditor.devEmpty}
                   </Typography.Text>
                 ) : (
-                  <Flex vertical gap={8}>
-                    <Flex
-                      align="center"
-                      gap={4}
-                      style={{ fontSize: 11, color: token.colorTextTertiary, paddingInline: 2 }}
-                    >
-                      <span style={{ flex: 1 }}>{t.configEditor.colDevHost}</span>
-                      <span style={{ width: 10, textAlign: 'center' }}>:</span>
-                      <span style={{ flex: 1 }}>{t.configEditor.colDevCtr}</span>
-                      <span style={{ width: 24 }} />
-                    </Flex>
-
+                  <Flex vertical gap={10}>
                     {activeSvc.devices.map((dev, idx) => {
                       const target = (dev.containerPath || dev.hostPath).trim()
                       const origDev = origActiveSvc?.devices.find(
@@ -2131,16 +2253,15 @@ export default function ConfigVisualEditor({
 
                       return (
                         <div key={`dev-${idx}`}>
-                          <Flex align="center" gap={4}>
+                          <Flex align="center" gap={6}>
                             <Input
-                              size="small"
                               value={dev.hostPath}
                               placeholder={t.configEditor.devHostPh}
                               style={{
                                 flex: 1,
                                 minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
-                                fontSize: 12,
+                                fontSize: 12.5,
                                 ...modifiedInputStyle(isChanged),
                               }}
                               onChange={(e) =>
@@ -2157,18 +2278,20 @@ export default function ConfigVisualEditor({
                                 })
                               }
                             />
-                            <Typography.Text type="secondary" style={{ width: 10, textAlign: 'center' }}>
+                            <Typography.Text
+                              type="secondary"
+                              style={{ width: 10, textAlign: 'center', flexShrink: 0 }}
+                            >
                               :
                             </Typography.Text>
                             <Input
-                              size="small"
                               value={dev.containerPath}
                               placeholder={t.configEditor.devCtrPh}
                               style={{
                                 flex: 1,
                                 minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
-                                fontSize: 12,
+                                fontSize: 12.5,
                               }}
                               onChange={(e) =>
                                 updateActiveSvc((d) => {
@@ -2196,25 +2319,25 @@ export default function ConfigVisualEditor({
                         </div>
                       )
                     })}
+
+                    {missingOldDevs.map((od, mIdx) => (
+                      <div key={`md-${mIdx}`}>
+                        {renderMissingOldBar(
+                          t.configEditor.missingOldDevice,
+                          `${od.hostPath}:${od.containerPath || od.hostPath}`,
+                          () =>
+                            updateActiveSvc((d) => {
+                              d.devices.push({ ...od })
+                            }),
+                        )}
+                      </div>
+                    ))}
                   </Flex>
                 )}
-
-                {missingOldDevs.map((od, mIdx) => (
-                  <div key={`md-${mIdx}`}>
-                    {renderMissingOldBar(
-                      t.configEditor.missingOldDevice,
-                      `${od.hostPath}:${od.containerPath || od.hostPath}`,
-                      () =>
-                        updateActiveSvc((d) => {
-                          d.devices.push({ ...od })
-                        }),
-                    )}
-                  </div>
-                ))}
-              </Card>
-            </Col>
-          </Row>
-        </>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {hostId && folderPickerRowIdx !== null && activeSvc && (

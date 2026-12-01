@@ -262,6 +262,15 @@ export default function VersionPickerModal(props: VersionPickerModalProps) {
   const screens = Grid.useBreakpoint()
   const qc = useQueryClient()
   const ignoreDirtyRef = useRef(false)
+  const canShowCfg = Boolean(!props.onPickOnly && props.app && props.app.source !== 'vendor_managed')
+  const defaultTab: 'version' | 'config' = canShowCfg ? (props.initialTab ?? 'version') : 'version'
+  const bodyKey = `${props.service?.key ?? ''}::${props.initialSelectedTag ?? ''}::${props.initialTab ?? 'version'}`
+  const [activeTabState, setActiveTabState] = useState<{
+    key: string
+    tab: 'version' | 'config'
+  }>({ key: '', tab: defaultTab })
+  const effectiveOuterTab =
+    activeTabState.key === bodyKey ? activeTabState.tab : defaultTab
 
   const handleClose = () => {
     if (ignoreDirtyRef.current) {
@@ -277,17 +286,26 @@ export default function VersionPickerModal(props: VersionPickerModalProps) {
       open={props.open}
       onCancel={handleClose}
       footer={null}
-      width={screens.md ? 880 : '95vw'}
-      style={{ maxWidth: '94vw' }}
+      width={
+        effectiveOuterTab === 'config'
+          ? screens.md
+            ? 'min(1180px, 94vw)'
+            : '96vw'
+          : screens.md
+            ? 880
+            : '95vw'
+      }
+      style={{ maxWidth: '96vw' }}
       destroyOnHidden
-      styles={{ body: { paddingTop: 4 } }}
+      styles={{ body: { paddingTop: 4, paddingInline: screens.md ? undefined : 12 } }}
       title={null}
       closable={false}
     >
       {props.open && props.service && (
         <VersionPickerModalBody
-          key={`${props.service.key}::${props.initialSelectedTag ?? ''}::${props.initialTab ?? 'version'}`}
+          key={bodyKey}
           {...props}
+          onTabChange={(next) => setActiveTabState({ key: bodyKey, tab: next })}
           onClose={handleClose}
           onMarkIgnoreDirty={() => {
             ignoreDirtyRef.current = true
@@ -307,11 +325,13 @@ function VersionPickerModalBody({
   initialTab = 'version',
   initialSelectedTag,
   onPickOnly,
+  onTabChange,
   onClose,
   onUpdated,
   onMarkIgnoreDirty,
 }: VersionPickerModalProps & {
   service: ServiceItem
+  onTabChange?: (next: 'version' | 'config') => void
   onMarkIgnoreDirty: () => void
 }) {
   const { token } = theme.useToken()
@@ -322,9 +342,13 @@ function VersionPickerModalBody({
   const userChangedPolicyRef = useRef<boolean>(false)
 
   const canShowConfigTab = Boolean(!onPickOnly && app && app.source !== 'vendor_managed')
-  const [tab, setTab] = useState<'version' | 'config'>(
+  const [tab, setTabInner] = useState<'version' | 'config'>(
     canShowConfigTab ? initialTab : 'version',
   )
+  const setTab = (next: 'version' | 'config') => {
+    setTabInner(next)
+    onTabChange?.(next)
+  }
 
   const initialPrereleaseOn = useMemo(
     () =>

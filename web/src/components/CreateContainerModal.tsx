@@ -143,23 +143,31 @@ export default function CreateContainerModal() {
   const initialHostId = useUIStore((s) => s.createInitialHostId)
   const closeCreateModal = useUIStore((s) => s.closeCreateModal)
   const screens = Grid.useBreakpoint()
+  const [curStep, setCurStep] = useState<number>(1)
+
+  const modalWidth = screens.md
+    ? curStep === 4
+      ? 'min(1180px, 94vw)'
+      : 'min(940px, 94vw)'
+    : '96vw'
 
   return (
     <Modal
       open={open}
       onCancel={closeCreateModal}
       footer={null}
-      width={screens.md ? 900 : '95vw'}
-      style={{ maxWidth: '94vw' }}
+      width={modalWidth}
+      style={{ maxWidth: '96vw' }}
       destroyOnHidden
       closable={false}
       title={null}
-      styles={{ body: { paddingTop: 6 } }}
+      styles={{ body: { paddingTop: 6, paddingInline: screens.md ? undefined : 12 } }}
     >
       {open && (
         <CreateContainerModalBody
           key={initialHostId || 'default'}
           initialHostId={initialHostId}
+          onStepChange={setCurStep}
           onClose={closeCreateModal}
         />
       )}
@@ -169,9 +177,11 @@ export default function CreateContainerModal() {
 
 function CreateContainerModalBody({
   initialHostId,
+  onStepChange,
   onClose,
 }: {
   initialHostId: string | null
+  onStepChange: (s: number) => void
   onClose: () => void
 }) {
   const { token } = theme.useToken()
@@ -206,6 +216,10 @@ function CreateContainerModalBody({
   const [maxReachedStep, setMaxReachedStep] = useState<number>(1)
   const [selectedHostId, setSelectedHostId] = useState<string>('')
   const initAppliedRef = useRef(false)
+
+  useEffect(() => {
+    onStepChange(step)
+  }, [onStepChange, step])
 
   useEffect(() => {
     if (initAppliedRef.current || hostsQuery.isPending) return
