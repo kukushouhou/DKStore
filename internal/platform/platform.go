@@ -555,3 +555,78 @@ type Service struct {
 	Labels       map[string]string `json:"labels,omitempty"`
 	Ports        []PortBinding     `json:"ports,omitempty"`
 }
+
+// HostUserItem 表示目标机器上可用于容器 --user 指定的系统账号。
+type HostUserItem struct {
+	Name   string `json:"name"`
+	UIDGID string `json:"uidGid"`
+}
+
+// HostCreateEnvInfo 汇总目标机器上已有的自定义 Docker 网络、命名数据卷、常见系统账号与目录快捷入口。
+type HostCreateEnvInfo struct {
+	CustomNetworks []string              `json:"customNetworks"`
+	Volumes        []string              `json:"volumes"`
+	Users          []HostUserItem        `json:"users"`
+	SuggestedDirs  []SuggestedComposeDir `json:"suggestedDirs,omitempty"`
+}
+
+// PortCheckResult 返回目标机器端口占用检测结果（键为端口号或 "port/proto"，值为是否已被占用）。
+type PortCheckResult struct {
+	Occupied        map[string]bool `json:"occupied"`
+	AllOccupiedTCP  []int           `json:"allOccupiedTcp,omitempty"`
+	AllOccupiedUDP  []int           `json:"allOccupiedUdp,omitempty"`
+	SelfExemptPorts []string        `json:"selfExemptPorts,omitempty"`
+}
+
+// DirCheckItem 描述目标机器上单个挂载文件夹路径的存在状态。
+type DirCheckItem struct {
+	Path   string `json:"path"`
+	Exists bool   `json:"exists"`
+}
+
+// CreateProjectRequest 是新建 Compose 项目的输入参数。
+type CreateProjectRequest struct {
+	ProjectName string
+	ComposePath string
+	Content     string
+	StartAfter  bool
+	LayerSizes  map[string]int64
+	MirrorPairs []MirrorPair
+}
+
+// CreateStandaloneRequest 是新建独立单容器的输入参数。
+type CreateStandaloneRequest struct {
+	ContainerName   string
+	ImageRef        string
+	RegistryAuthB64 string
+	StartAfter      bool
+	LayerSizes      map[string]int64
+	MirrorPairs     []MirrorPair
+	NetworkMode     string
+	RestartPolicy   string
+	User            string
+	Privileged      bool
+	CapAdd          []string
+	Hostname        string
+	ExtraHosts      []string
+	Env             []EnvVar
+	Ports           []PortBinding
+	Volumes         []VolumeBinding
+	Devices         []DeviceBinding
+}
+
+// HostCreateInspectAdapter 扩展 Adapter，提供目标机器已有网络/卷/用户查询、端口占用检测与挂载目录检测/创建能力。
+type HostCreateInspectAdapter interface {
+	Adapter
+	InspectCreateEnv(ctx context.Context) (*HostCreateEnvInfo, error)
+	CheckHostPorts(ctx context.Context, candidatePorts []PortBinding, exemptContainerNames []string) (*PortCheckResult, error)
+	CheckHostDirs(ctx context.Context, paths []string) ([]DirCheckItem, error)
+	EnsureHostDir(ctx context.Context, dirPath string) error
+}
+
+// ContainerCreateAdapter 扩展 Adapter，提供新建 Compose 项目与新建独立单容器能力。
+type ContainerCreateAdapter interface {
+	Adapter
+	CreateComposeProject(ctx context.Context, req CreateProjectRequest, onProgress func(PullProgress)) (*UpdateResult, error)
+	CreateStandaloneContainer(ctx context.Context, req CreateStandaloneRequest, onProgress func(PullProgress)) (*UpdateResult, error)
+}

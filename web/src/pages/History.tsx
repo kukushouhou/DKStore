@@ -354,8 +354,20 @@ export default function HistoryPage() {
                 <Space direction="vertical" size={8} style={{ width: '100%' }}>
                   <Flex justify="space-between" align="center" wrap gap={8}>
                     <Space wrap>
-                      <Tag color={job.kind === 'rollback' ? 'purple' : 'blue'}>
-                        {job.kind === 'rollback' ? t.history.kindRollback : t.history.kindUpgrade}
+                      <Tag
+                        color={
+                          job.kind === 'rollback'
+                            ? 'purple'
+                            : job.kind === 'create'
+                              ? 'cyan'
+                              : 'blue'
+                        }
+                      >
+                        {job.kind === 'rollback'
+                          ? t.history.kindRollback
+                          : job.kind === 'create'
+                            ? t.history.kindCreate
+                            : t.history.kindUpgrade}
                       </Tag>
                       <Typography.Text strong>
                         {job.appName}
@@ -419,10 +431,14 @@ export default function HistoryPage() {
                   </Flex>
 
                   <Space size={6} wrap>
-                    <Tag style={{ fontFamily: token.fontFamilyCode, margin: 0 }}>
-                      {job.oldVersion || job.oldImageRef || t.home.unknownCurrent}
-                    </Tag>
-                    <ArrowRightOutlined style={{ fontSize: token.fontSizeSM }} />
+                    {job.kind !== 'create' && (
+                      <>
+                        <Tag style={{ fontFamily: token.fontFamilyCode, margin: 0 }}>
+                          {job.oldVersion || job.oldImageRef || t.home.unknownCurrent}
+                        </Tag>
+                        <ArrowRightOutlined style={{ fontSize: token.fontSizeSM }} />
+                      </>
+                    )}
                     <Tag
                       color="processing"
                       style={{ fontFamily: token.fontFamilyCode, fontWeight: 600, margin: 0 }}

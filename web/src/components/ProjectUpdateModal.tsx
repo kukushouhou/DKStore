@@ -150,6 +150,8 @@ function ProjectUpdateModalBody({
     }
   } | null>(null)
   const [stoppedChoiceLoading, setStoppedChoiceLoading] = useState<'keep' | 'start' | null>(null)
+  const [editorHasBlockers, setEditorHasBlockers] = useState(false)
+  const [editorBlockerSummary, setEditorBlockerSummary] = useState('')
 
   const loadingYaml = tab === 'yaml' && !yamlLoaded
 
@@ -331,6 +333,12 @@ function ProjectUpdateModalBody({
         : ''
       : yamlPickedNewFile
     : ''
+  const composeBaseDir = useMemo(() => {
+    const targetFile = effectiveYamlTargetFile || yamlComposePath
+    if (!targetFile) return ''
+    const idx = targetFile.lastIndexOf('/')
+    return idx > 0 ? targetFile.slice(0, idx) : ''
+  }, [effectiveYamlTargetFile, yamlComposePath])
 
   const submitComposeWithOptions = async (opts?: {
     confirmRemoveServices?: boolean
@@ -784,10 +792,19 @@ function ProjectUpdateModalBody({
 
                 <ConfigVisualEditor
                   mode="yaml"
+                  scene="update"
+                  hostId={app.hostId}
+                  hostName={yamlHostName || app.hostName}
+                  excludeAppKey={app.key}
+                  composeBaseDir={composeBaseDir}
                   textValue={yamlText}
                   origTextValue={origYaml}
                   origConfigs={origYamlConfigs}
                   curConfigs={curYamlConfigs}
+                  onValidationChange={(blocked, summary) => {
+                    setEditorHasBlockers(blocked)
+                    setEditorBlockerSummary(summary)
+                  }}
                   onChangeText={(nextText) => setYamlText(nextText)}
                   onChangeService={(svcName, nextSvc) => {
                     setYamlText((prev) => patchComposeServiceInYaml(prev, svcName, nextSvc))
@@ -856,17 +873,25 @@ function ProjectUpdateModalBody({
               }}
             >
               <Typography.Text
-                type={needYamlSaveChoice && !effectiveYamlTargetFile ? 'warning' : 'secondary'}
+                type={
+                  editorHasBlockers
+                    ? 'danger'
+                    : needYamlSaveChoice && !effectiveYamlTargetFile
+                      ? 'warning'
+                      : 'secondary'
+                }
                 style={{ fontSize: token.fontSizeSM }}
               >
-                {needYamlSaveChoice
-                  ? effectiveYamlTargetFile
-                    ? t.composeSaveLocation.willSaveToHint.replace(
-                        '{path}',
-                        effectiveYamlTargetFile,
-                      )
-                    : t.composeSaveLocation.mustPickHint
-                  : t.projectUpdate.autoRollbackNote}
+                {editorHasBlockers
+                  ? editorBlockerSummary
+                  : needYamlSaveChoice
+                    ? effectiveYamlTargetFile
+                      ? t.composeSaveLocation.willSaveToHint.replace(
+                          '{path}',
+                          effectiveYamlTargetFile,
+                        )
+                      : t.composeSaveLocation.mustPickHint
+                    : t.projectUpdate.autoRollbackNote}
               </Typography.Text>
               <Space size={8}>
                 {totalCount >= 2 && initialTab !== 'yaml' ? (
@@ -882,6 +907,7 @@ function ProjectUpdateModalBody({
                     !yamlEditable ||
                     loadingYaml ||
                     !yamlText.trim() ||
+                    editorHasBlockers ||
                     (needYamlSaveChoice && !effectiveYamlTargetFile)
                   }
                   loading={submittingYaml}

@@ -28,9 +28,25 @@ export interface EditableServiceConfig {
 
 export interface DiffChangedItem {
   serviceName: string
+  kind?: 'net' | 'restart' | 'user' | 'priv' | 'env' | 'port' | 'vol' | 'dev'
+  itemKey?: string
   label: string
   from: string
   to: string
+}
+
+export function isBindMountPath(raw?: string): boolean {
+  const s = (raw ?? '').trim()
+  if (!s) return true
+  return (
+    s.startsWith('/') ||
+    s.startsWith('./') ||
+    s.startsWith('../') ||
+    s.startsWith('~/') ||
+    s === '.' ||
+    s === '..' ||
+    /^[a-zA-Z]:[\\/]/.test(s)
+  )
 }
 
 export interface SectionDiff {
@@ -865,7 +881,9 @@ export function patchComposeServiceInYaml(
   }
 
   if (!sameJson(next.ports, currentParsed.ports)) {
-    const validPorts = next.ports.filter((p) => p.hostPort.trim() || p.containerPort.trim())
+    const validPorts = next.ports.filter(
+      (p) => Boolean(p.hostPort.trim()) && Boolean(p.containerPort.trim()),
+    )
     if (validPorts.length === 0) {
       applyKeyPatch(work, 'ports', null)
     } else {
@@ -881,7 +899,7 @@ export function patchComposeServiceInYaml(
   }
 
   if (!sameJson(next.envs, currentParsed.envs)) {
-    const validEnvs = next.envs.filter((e) => e.key.trim() || e.value.trim())
+    const validEnvs = next.envs.filter((e) => Boolean(e.key.trim()))
     if (validEnvs.length === 0) {
       applyKeyPatch(work, 'environment', null)
     } else {
@@ -900,7 +918,7 @@ export function patchComposeServiceInYaml(
   }
 
   if (!sameJson(next.volumes, currentParsed.volumes)) {
-    const validVols = next.volumes.filter((v) => v.hostPath.trim() || v.containerPath.trim())
+    const validVols = next.volumes.filter((v) => Boolean(v.containerPath.trim()))
     if (validVols.length === 0) {
       applyKeyPatch(work, 'volumes', null)
     } else {
@@ -917,7 +935,7 @@ export function patchComposeServiceInYaml(
   }
 
   if (!sameJson(next.devices, currentParsed.devices)) {
-    const validDevs = next.devices.filter((d) => d.hostPath.trim() || d.containerPath.trim())
+    const validDevs = next.devices.filter((d) => Boolean(d.hostPath.trim()))
     if (validDevs.length === 0) {
       applyKeyPatch(work, 'devices', null)
     } else {
@@ -933,7 +951,161 @@ export function patchComposeServiceInYaml(
     }
   }
 
+  syncTopLevelComposeNamedVolumes(work)
   return work.join(eol)
+}
+
+function syncTopLevelComposeNamedVolumes(work: string[]): void {
+  const allSvcs = parseComposeServices(work.join('\n'))
+  const usedNamedVols: string[] = []
+  const seen = new Set<string>()
+  for (const s of allSvcs) {
+    for (const v of s.volumes) {
+      const hp = v.hostPath.trim()
+      if (hp && !isBindMountPath(hp) && !seen.has(hp)) {
+        seen.add(hp)
+        usedNamedVols.push(hp)
+      }
+    }
+  }
+  if (usedNamedVols.length === 0) return
+
+  // 查找顶层 volumes: 区块
+  let topVolLine = -1
+  let topVolEnd = work.length
+  for (let i = 0; i < work.length; i++) {
+    const raw = work[i]
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = countIndent(raw)
+    if (ind === 0) {
+      if (topVolLine >= 0) {
+        topVolEnd = i
+        break
+      }
+      if (/^volumes\s*:(?:\s*#.*)?$/.test(trimmed)) {
+        topVolLine = i
+      }
+    }
+  }
+
+  if (topVolLine < 0) {
+    while (work.length > 0 && work[work.length - 1].trim() === '') {
+      work.pop()
+    }
+    work.push('', 'volumes:')
+    for (const nv of usedNamedVols) {
+      work.push(`  ${nv}:`)
+    }
+    return
+  }
+
+  const declared = new Set<string>()
+  for (let i = topVolLine + 1; i < topVolEnd; i++) {
+    const raw = work[i]
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = countIndent(raw)
+    if (ind >= 2 && ind <= 4) {
+      const col = trimmed.indexOf(':')
+      if (col > 0) {
+        declared.add(unquoteYamlScalar(trimmed.slice(0, col).trim()))
+      }
+    }
+  }
+
+  const missing = usedNamedVols.filter((nv) => !declared.has(nv))
+  if (missing.length === 0) return
+
+  let insertPos = topVolEnd
+  while (insertPos > topVolLine + 1 && work[insertPos - 1].trim() === '') {
+    insertPos--
+  }
+  const toInsert = missing.map((nv) => `  ${nv}:`)
+  work.splice(insertPos, 0, ...toInsert)
+}
+
+/** 根据单容器结构化配置生成标准简洁的 compose.yaml */
+export function buildComposeYamlFromConfig(
+  serviceName: string,
+  cfg: EditableServiceConfig,
+): string {
+  const svc = (serviceName || cfg.name || 'app').trim() || 'app'
+  const lines: string[] = ['services:', `  ${svc}:`]
+  if (cfg.image.trim()) {
+    lines.push(`    image: ${cfg.image.trim()}`)
+  }
+  if (cfg.name.trim()) {
+    lines.push(`    container_name: ${cfg.name.trim()}`)
+  }
+  const net = normalizeNetMode(cfg.networkMode)
+  if (net && net !== 'bridge') {
+    lines.push(`    network_mode: ${net}`)
+  }
+  const rp = normalizeRestart(cfg.restartPolicy) || 'unless-stopped'
+  if (rp && rp !== 'no') {
+    lines.push(`    restart: ${rp}`)
+  }
+  if (cfg.user.trim()) {
+    lines.push(`    user: "${cfg.user.trim()}"`)
+  }
+  if (cfg.privileged) {
+    lines.push('    privileged: true')
+  }
+  if (cfg.hostname.trim()) {
+    lines.push(`    hostname: ${cfg.hostname.trim()}`)
+  }
+  const validCaps = cfg.capAdd.map((c) => c.trim()).filter(Boolean)
+  if (validCaps.length > 0) {
+    lines.push('    cap_add:')
+    for (const c of validCaps) lines.push(`      - ${c}`)
+  }
+  const validPorts =
+    net === 'host' || net === 'none'
+      ? []
+      : cfg.ports.filter((p) => p.hostPort.trim() || p.containerPort.trim())
+  if (validPorts.length > 0) {
+    lines.push('    ports:')
+    for (const p of validPorts) {
+      const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
+      const proto = (p.protocol || 'tcp').toLowerCase()
+      const protoPart = proto !== 'tcp' ? `/${proto}` : ''
+      lines.push(`      - "${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}"`)
+    }
+  }
+  const validEnvs = cfg.envs.filter((e) => e.key.trim() || e.value.trim())
+  if (validEnvs.length > 0) {
+    lines.push('    environment:')
+    for (const e of validEnvs) {
+      const itemStr = `${e.key.trim()}=${e.value}`
+      lines.push(
+        `      - ${/[:#{}[\]]|^\s|\s$/.test(itemStr) ? `"${itemStr.replace(/"/g, '\\"')}"` : itemStr}`,
+      )
+    }
+  }
+  const validVols = cfg.volumes.filter((v) => v.hostPath.trim() || v.containerPath.trim())
+  if (validVols.length > 0) {
+    lines.push('    volumes:')
+    for (const v of validVols) {
+      const hp = v.hostPath.trim()
+      const cp = v.containerPath.trim()
+      const roPart = v.mode?.toLowerCase() === 'ro' ? ':ro' : ''
+      lines.push(`      - ${hp ? `${hp}:${cp}${roPart}` : cp}`)
+    }
+  }
+  const validDevs = cfg.devices.filter((d) => d.hostPath.trim() || d.containerPath.trim())
+  if (validDevs.length > 0) {
+    lines.push('    devices:')
+    for (const d of validDevs) {
+      const hp = d.hostPath.trim()
+      const cp = (d.containerPath || d.hostPath).trim()
+      const permPart =
+        d.permissions && d.permissions !== 'rwm' ? `:${d.permissions.trim()}` : ''
+      lines.push(`      - "${hp || cp}:${cp || hp}${permPart}"`)
+    }
+  }
+  syncTopLevelComposeNamedVolumes(lines)
+  return lines.join('\n') + '\n'
 }
 
 /* ==================== 三分类对比（改值 / 新增 / 缺少）与仅还原改值项 ==================== */
@@ -963,7 +1135,13 @@ export function diffServiceConfig(
   const origNet = normalizeNetMode(origSvc.networkMode)
   const curNet = normalizeNetMode(curSvc.networkMode)
   if (origNet !== curNet) {
-    out.runtime.push({ serviceName: svcName, label: labels.diffNetLabel, from: curNet, to: origNet })
+    out.runtime.push({
+      serviceName: svcName,
+      kind: 'net',
+      label: labels.diffNetLabel,
+      from: curNet,
+      to: origNet,
+    })
   }
 
   const origRp = normalizeRestart(origSvc.restartPolicy) || 'no'
@@ -971,6 +1149,7 @@ export function diffServiceConfig(
   if (origRp !== curRp) {
     out.runtime.push({
       serviceName: svcName,
+      kind: 'restart',
       label: labels.diffRestartLabel,
       from: curRp,
       to: origRp,
@@ -982,6 +1161,7 @@ export function diffServiceConfig(
   if (origUser !== curUser) {
     out.runtime.push({
       serviceName: svcName,
+      kind: 'user',
       label: labels.diffUserLabel,
       from: curUser || labels.diffUserDefault,
       to: origUser || labels.diffUserDefault,
@@ -991,6 +1171,7 @@ export function diffServiceConfig(
   if (Boolean(origSvc.privileged) !== Boolean(curSvc.privileged)) {
     out.runtime.push({
       serviceName: svcName,
+      kind: 'priv',
       label: labels.diffPrivLabel,
       from: curSvc.privileged ? labels.diffPrivOn : labels.diffPrivOff,
       to: origSvc.privileged ? labels.diffPrivOn : labels.diffPrivOff,
@@ -1007,6 +1188,8 @@ export function diffServiceConfig(
     } else if (oe.value !== ce.value) {
       out.envs.changed.push({
         serviceName: svcName,
+        kind: 'env',
+        itemKey: k,
         label: `${labels.diffEnvPrefix}${k}`,
         from: ce.value || labels.emptyVal,
         to: oe.value || labels.emptyVal,
@@ -1030,6 +1213,8 @@ export function diffServiceConfig(
     } else if (op.hostPort.trim() !== cp.hostPort.trim()) {
       out.ports.changed.push({
         serviceName: svcName,
+        kind: 'port',
+        itemKey: pk,
         label: `${labels.diffPortPrefix}${cp.containerPort}`,
         from: cp.hostPort.trim() || labels.emptyVal,
         to: op.hostPort.trim(),
@@ -1053,6 +1238,8 @@ export function diffServiceConfig(
     } else if (ov.hostPath.trim() !== cv.hostPath.trim()) {
       out.volumes.changed.push({
         serviceName: svcName,
+        kind: 'vol',
+        itemKey: target,
         label: `${labels.diffVolPrefix}${target}`,
         from: cv.hostPath.trim() || labels.emptyVal,
         to: ov.hostPath.trim(),
@@ -1076,6 +1263,8 @@ export function diffServiceConfig(
     } else if (od.hostPath.trim() !== cd.hostPath.trim()) {
       out.devices.changed.push({
         serviceName: svcName,
+        kind: 'dev',
+        itemKey: target,
         label: `${labels.diffDevPrefix}${target}`,
         from: cd.hostPath.trim() || labels.emptyVal,
         to: od.hostPath.trim(),

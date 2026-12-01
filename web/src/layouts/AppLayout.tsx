@@ -31,6 +31,7 @@ import { Outlet, useLocation, useNavigate } from 'react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ApiError, api, onUnauthorized, type AuthStatus } from '../api/client'
 import AuthToolbar from '../components/AuthToolbar'
+import CreateContainerModal from '../components/CreateContainerModal'
 import DKStoreLogo from '../components/DKStoreLogo'
 import HostMirrorModal from '../components/HostMirrorModal'
 import StatusNoticeBar from '../components/StatusNoticeBar'
@@ -723,6 +724,7 @@ export default function AppLayout() {
       {/* 全局只读 xterm.js 实时原始日志终端弹窗 */}
       <UpdateLogModal />
       <HostMirrorModal />
+      <CreateContainerModal />
     </Layout>
   )
 }

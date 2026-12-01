@@ -270,7 +270,7 @@ func (a *Adapter) UpdateService(
 		}
 	}
 	if !sameRepoTag {
-		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil)
+		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
 	}
 
 	if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
@@ -674,6 +674,7 @@ func (a *Adapter) recreateStandalone(
 	emit func(platform.PullProgress),
 	overrideEnv *[]platform.EnvVar,
 	overridePorts *[]platform.PortBinding,
+	fullReq *platform.StandaloneUpdateRequest,
 ) (*platform.UpdateResult, error) {
 	cName := strings.TrimSpace(req.ServiceName)
 	if cName == "" || cName == "main" {
@@ -721,12 +722,18 @@ func (a *Adapter) recreateStandalone(
 
 	newProfile := cloneProfile(origProfile)
 	newProfile["image"] = req.TargetImageRef
-	isConfigOverride := overrideEnv != nil || overridePorts != nil
+	isConfigOverride := overrideEnv != nil || overridePorts != nil || fullReq != nil
 	if overrideEnv != nil {
 		applyDSMEnvToProfile(newProfile, *overrideEnv)
 	}
 	if overridePorts != nil {
 		applyDSMPortsToProfile(newProfile, *overridePorts)
+	}
+	if fullReq != nil {
+		if fullReq.Volumes != nil {
+			a.applyDSMVolumesToProfile(ctx, newProfile, *fullReq.Volumes)
+		}
+		applyDSMRuntimeFieldsToProfile(newProfile, fullReq.NetworkMode, fullReq.RestartPolicy, fullReq.Privileged)
 	}
 
 	emit(platform.PullProgress{
@@ -955,7 +962,7 @@ func (a *Adapter) UpdateStandaloneConfig(
 	authUser, authPass := decodeRegistryAuth(req.RegistryAuthB64)
 	envCopy := append([]platform.EnvVar(nil), req.Env...)
 	portsCopy := append([]platform.PortBinding(nil), req.Ports...)
-	return a.recreateStandalone(ctx, upReq, repo, tag, authUser, authPass, standalone, onProgress, emit, &envCopy, &portsCopy)
+	return a.recreateStandalone(ctx, upReq, repo, tag, authUser, authPass, standalone, onProgress, emit, &envCopy, &portsCopy, &req)
 }
 
 func extractDSMEnv(prof map[string]any) []platform.EnvVar {
@@ -1489,24 +1496,24 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 }
 
 func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*platform.ComposeHostDirList, error) {
-	if a.dock == nil {
-		return nil, i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	if a.dock != nil {
+		return a.dock.ListComposeHostDirs(ctx, dirPath)
 	}
-	return a.dock.ListComposeHostDirs(ctx, dirPath)
+	return a.listDSMHostDirsViaFileStation(ctx, dirPath)
 }
 
 func (a *Adapter) CreateComposeHostDir(ctx context.Context, parentDir, name string) (string, error) {
-	if a.dock == nil {
-		return "", i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	if a.dock != nil {
+		return a.dock.CreateComposeHostDir(ctx, parentDir, name)
 	}
-	return a.dock.CreateComposeHostDir(ctx, parentDir, name)
+	return a.createDSMHostDirViaFileStation(ctx, parentDir, name)
 }
 
 func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, project *platform.ProjectInfo, dirPath, subFolder string) (*platform.ComposeDirCheckResult, error) {
-	if a.dock == nil {
-		return nil, i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	if a.dock != nil {
+		return a.dock.CheckComposeSaveDir(ctx, appName, project, dirPath, subFolder)
 	}
-	return a.dock.CheckComposeSaveDir(ctx, appName, project, dirPath, subFolder)
+	return a.checkDSMComposeSaveDirViaFileStation(ctx, appName, project, dirPath, subFolder)
 }
 
 // UpdateProjectCompose 按新版完整 YAML 更新群晖项目：校验 services、备份原配置、写入新版 YAML 并流式执行 build_stream 拉取与重建；

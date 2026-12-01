@@ -747,7 +747,7 @@ export interface PullProgress {
 
 export interface UpdateJobItem {
   id: string
-  kind: 'upgrade' | 'rollback'
+  kind: 'upgrade' | 'rollback' | 'create'
   hostId: string
   hostName: string
   appKey: string
@@ -848,6 +848,86 @@ export interface SelfUpdateStatus {
   job?: SelfUpdateJob
 }
 
+export interface PublicRepoSearchItem {
+  repo: string
+  description?: string
+  stars?: number
+  official?: boolean
+}
+
+export interface DefaultTagResolution {
+  image: string
+  selectedTag: string
+  latestExists: boolean
+  reason: 'explicit' | 'latest_exists' | 'matched_stable' | 'unreachable_fallback' | string
+  highestStableTag?: string
+  tags?: string[]
+}
+
+export interface CreateTagItem {
+  tag: string
+  updatedAt?: number
+  prerelease?: boolean
+  aliasOf?: string
+  stableVisible?: boolean
+}
+
+export interface ImageConfigDefaults {
+  exposedPorts: ServicePortItem[]
+  volumes: string[]
+  env: ServiceEnvItem[]
+}
+
+export interface HostUserItem {
+  name: string
+  uidGid: string
+}
+
+export interface HostCreateEnvInfo {
+  customNetworks: string[]
+  volumes: string[]
+  users: HostUserItem[]
+  suggestedDirs?: SuggestedComposeDir[]
+}
+
+export interface PortCheckResult {
+  occupied: Record<string, boolean>
+  allOccupiedTcp?: number[]
+  allOccupiedUdp?: number[]
+  selfExemptPorts?: string[]
+}
+
+export interface DirCheckItem {
+  path: string
+  exists: boolean
+}
+
+export interface CreateComposePayload {
+  hostId: string
+  projectName: string
+  composePath: string
+  content: string
+  startAfter?: boolean
+}
+
+export interface CreateStandalonePayload {
+  hostId: string
+  containerName: string
+  imageRef: string
+  startAfter?: boolean
+  networkMode?: string
+  restartPolicy?: string
+  user?: string
+  privileged?: boolean
+  capAdd?: string[]
+  hostname?: string
+  extraHosts?: string[]
+  env: ServiceEnvItem[]
+  ports: ServicePortItem[]
+  volumes: ServiceVolumeItem[]
+  devices: ServiceDeviceItem[]
+}
+
 export const api = {
   authStatus: () => request<AuthStatus>('/auth/status'),
   login: (password: string) =>
@@ -865,6 +945,8 @@ export const api = {
 
   overview: (hostId?: string) =>
     request<OverviewResponse>(hostId ? `/overview?hostId=${encodeURIComponent(hostId)}` : '/overview'),
+  getApp: (key: string) =>
+    request<AppCardItem>(`/apps?key=${encodeURIComponent(key)}`),
   triggerCheck: (hostId?: string, bypassCache = true) =>
     request<CheckProgress>('/check', {
       method: 'POST',
@@ -935,6 +1017,79 @@ export const api = {
     request<{ ok: boolean; job?: UpdateJobItem; items?: UpdateJobItem[] }>('/apps/compose-update', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  createAppCompose: (payload: CreateComposePayload) =>
+    request<{ ok: boolean; job: UpdateJobItem }>('/apps/create-compose', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createAppStandalone: (payload: CreateStandalonePayload) =>
+    request<{ ok: boolean; job: UpdateJobItem }>('/apps/create-standalone', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  searchCreateRepos: (q: string, hostId?: string) => {
+    const params = new URLSearchParams({ q })
+    if (hostId) params.set('hostId', hostId)
+    return request<{ items: PublicRepoSearchItem[] }>(`/create/search-repos?${params.toString()}`)
+  },
+  resolveCreateTag: (image: string, hostId?: string) => {
+    const params = new URLSearchParams({ image })
+    if (hostId) params.set('hostId', hostId)
+    return request<DefaultTagResolution>(`/create/resolve-tag?${params.toString()}`)
+  },
+  searchCreateTags: (image: string, opts?: { hostId?: string; q?: string; prerelease?: boolean }) => {
+    const params = new URLSearchParams({ image })
+    if (opts?.hostId) params.set('hostId', opts.hostId)
+    if (opts?.q) params.set('q', opts.q)
+    if (opts?.prerelease) params.set('prerelease', '1')
+    return request<{ items: CreateTagItem[]; highestStableTag?: string }>(
+      `/create/tags?${params.toString()}`,
+    )
+  },
+  getCreateImageDefaults: (image: string, hostId?: string) => {
+    const params = new URLSearchParams({ image })
+    if (hostId) params.set('hostId', hostId)
+    return request<ImageConfigDefaults>(`/create/image-defaults?${params.toString()}`)
+  },
+  getHostCreateEnv: (hostId: string) =>
+    request<HostCreateEnvInfo>(`/hosts/${encodeURIComponent(hostId)}/create-env`),
+  checkHostPorts: (
+    hostId: string,
+    ports: ServicePortItem[],
+    opts?: { excludeAppKey?: string; excludeNames?: string[] },
+  ) =>
+    request<PortCheckResult>(`/hosts/${encodeURIComponent(hostId)}/check-ports`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ports,
+        excludeAppKey: opts?.excludeAppKey ?? '',
+        excludeNames: opts?.excludeNames ?? [],
+      }),
+    }),
+  checkHostDirs: (hostId: string, paths: string[]) =>
+    request<{ items: DirCheckItem[] }>(`/hosts/${encodeURIComponent(hostId)}/check-dirs`, {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    }),
+  mkdirHostDirs: (hostId: string, paths: string[]) =>
+    request<{ ok: boolean }>(`/hosts/${encodeURIComponent(hostId)}/mkdir`, {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    }),
+  listHostDirs: (hostId: string, dirPath = '/') =>
+    request<ComposeHostDirListResponse>(
+      `/hosts/${encodeURIComponent(hostId)}/dirs?path=${encodeURIComponent(dirPath)}`,
+    ),
+  createHostSubDir: (hostId: string, parentPath: string, name: string) =>
+    request<{ ok: boolean; path: string }>(`/hosts/${encodeURIComponent(hostId)}/sub-mkdir`, {
+      method: 'POST',
+      body: JSON.stringify({ parentPath, name }),
+    }),
+  checkHostComposeDir: (hostId: string, projectName: string, path: string, subFolder = '') =>
+    request<ComposeDirCheckResponse>(`/hosts/${encodeURIComponent(hostId)}/check-compose-dir`, {
+      method: 'POST',
+      body: JSON.stringify({ projectName, path, subFolder }),
     }),
   previewDeleteApp: (appKey: string) =>
     request<DeleteAppPreviewResponse>(`/apps/delete-preview?key=${encodeURIComponent(appKey)}`),

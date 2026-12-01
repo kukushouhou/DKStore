@@ -63,6 +63,7 @@ export default function HomePage() {
   const liveProgress = useUIStore((s) => s.liveProgress)
   const setLiveProgress = useUIStore((s) => s.setLiveProgress)
   const setActiveMirrorHostId = useUIStore((s) => s.setActiveMirrorHostId)
+  const openCreateModal = useUIStore((s) => s.openCreateModal)
   const queueCollapsed = useUIStore((s) => s.queueCollapsed)
   const isUltrawide = useIsUltrawide()
   const queueJobs = useOrderedQueueJobs()
@@ -740,54 +741,62 @@ export default function HomePage() {
           </Typography.Text>
         </div>
 
-        {isRunning ? (
-          <Tooltip title={checkTooltipTitle} placement="topRight">
-            <button
-              type="button"
-              aria-busy="true"
-              style={{
-                position: 'relative',
-                overflow: 'hidden',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 8,
-                height: token.controlHeight,
-                paddingInline: 15,
-                borderRadius: token.borderRadius,
-                fontSize: token.fontSize,
-                fontFamily: 'inherit',
-                fontWeight: 500,
-                lineHeight: 1,
-                border: `1px solid ${token.colorPrimaryBorderHover}`,
-                background: 'rgba(22, 119, 255, 0.08)',
-                color: token.colorPrimary,
-                cursor: 'default',
-                userSelect: 'none',
-                transition: 'border-color 0.2s ease, background 0.2s ease',
-              }}
-            >
-              <span
-                aria-hidden="true"
-                style={{
-                  position: 'absolute',
-                  insetBlock: 0,
-                  left: 0,
-                  width: `${checkFillPercent}%`,
-                  background: 'rgba(22, 119, 255, 0.22)',
-                  transition: 'width 0.22s ease',
-                  pointerEvents: 'none',
-                }}
-              />
-              <SyncOutlined spin style={{ position: 'relative', zIndex: 1 }} />
-              <span style={{ position: 'relative', zIndex: 1 }}>{t.home.checking}</span>
-            </button>
-          </Tooltip>
-        ) : (
-          <Button type="primary" icon={<SyncOutlined />} onClick={handleCheck}>
-            {t.home.checkNow}
+        <Space size={8} wrap>
+          <Button
+            icon={<PlusOutlined />}
+            onClick={() => openCreateModal(hostFilter || undefined)}
+          >
+            {t.home.createBtn}
           </Button>
-        )}
+          {isRunning ? (
+            <Tooltip title={checkTooltipTitle} placement="topRight">
+              <button
+                type="button"
+                aria-busy="true"
+                style={{
+                  position: 'relative',
+                  overflow: 'hidden',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 8,
+                  height: token.controlHeight,
+                  paddingInline: 15,
+                  borderRadius: token.borderRadius,
+                  fontSize: token.fontSize,
+                  fontFamily: 'inherit',
+                  fontWeight: 500,
+                  lineHeight: 1,
+                  border: `1px solid ${token.colorPrimaryBorderHover}`,
+                  background: 'rgba(22, 119, 255, 0.08)',
+                  color: token.colorPrimary,
+                  cursor: 'default',
+                  userSelect: 'none',
+                  transition: 'border-color 0.2s ease, background 0.2s ease',
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    insetBlock: 0,
+                    left: 0,
+                    width: `${checkFillPercent}%`,
+                    background: 'rgba(22, 119, 255, 0.22)',
+                    transition: 'width 0.22s ease',
+                    pointerEvents: 'none',
+                  }}
+                />
+                <SyncOutlined spin style={{ position: 'relative', zIndex: 1 }} />
+                <span style={{ position: 'relative', zIndex: 1 }}>{t.home.checking}</span>
+              </button>
+            </Tooltip>
+          ) : (
+            <Button type="primary" icon={<SyncOutlined />} onClick={handleCheck}>
+              {t.home.checkNow}
+            </Button>
+          )}
+        </Space>
       </Flex>
 
       {/* 中小屏（< 1980px）全宽内嵌更新任务队列：紧接标题栏下方，0 横向挤压、0 遮挡卡片 */}

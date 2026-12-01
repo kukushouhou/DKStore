@@ -105,8 +105,16 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
 
   const formatPhaseText = (job: UpdateJobItem): string => {
     if (job.status === 'queued') return t.queue.statusQueued
-    if (job.status === 'succeeded') return t.queue.statusSucceeded
-    if (job.status === 'failed') return job.errorMsg || job.errorCode || t.queue.statusFailed
+    if (job.status === 'succeeded') {
+      return job.kind === 'create' ? t.queue.statusCreateSucceeded : t.queue.statusSucceeded
+    }
+    if (job.status === 'failed') {
+      return (
+        job.errorMsg ||
+        job.errorCode ||
+        (job.kind === 'create' ? t.queue.statusCreateFailed : t.queue.statusFailed)
+      )
+    }
     switch (job.phase || job.progress?.phase) {
       case 'precheck':
         return t.home.phasePrecheck

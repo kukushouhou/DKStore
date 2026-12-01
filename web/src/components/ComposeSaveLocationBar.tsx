@@ -300,9 +300,11 @@ export default function ComposeSaveLocationBar({
   )
 }
 
-interface HostFolderPickerModalProps {
+export interface HostFolderPickerModalProps {
   open: boolean
-  appKey: string
+  appKey?: string
+  hostId?: string
+  pickMode?: 'composeFile' | 'directory'
   hostName?: string
   projectName?: string
   suggestedDirs: SuggestedComposeDir[]
@@ -311,9 +313,11 @@ interface HostFolderPickerModalProps {
   onConfirmFile: (fullFilePath: string) => void
 }
 
-function HostFolderPickerModal({
+export function HostFolderPickerModal({
   open,
   appKey,
+  hostId,
+  pickMode = 'composeFile',
   hostName,
   projectName,
   suggestedDirs,
@@ -336,6 +340,8 @@ function HostFolderPickerModal({
       {open && (
         <HostFolderPickerBody
           appKey={appKey}
+          hostId={hostId}
+          pickMode={pickMode}
           hostName={hostName}
           projectName={projectName}
           suggestedDirs={suggestedDirs}
@@ -350,6 +356,8 @@ function HostFolderPickerModal({
 
 function HostFolderPickerBody({
   appKey,
+  hostId,
+  pickMode = 'composeFile',
   hostName,
   projectName,
   suggestedDirs,
@@ -367,13 +375,16 @@ function HostFolderPickerBody({
 
   const startDir = useMemo(() => {
     if (initialFile) {
+      if (pickMode === 'directory' && !/\.(ya?ml)$/i.test(initialFile.trim())) {
+        return normalizePosixDirClient(initialFile)
+      }
       return parentPosixDir(initialFile)
     }
     const firstData = suggestedDirs.find((d) => d.kind === 'data_parent' && d.path)
     if (firstData) return normalizePosixDirClient(firstData.path)
     if (suggestedDirs[0]?.path) return normalizePosixDirClient(suggestedDirs[0].path)
     return '/'
-  }, [initialFile, suggestedDirs])
+  }, [initialFile, pickMode, suggestedDirs])
 
   const [curDir, setCurDir] = useState<string>(startDir)
   const [dirs, setDirs] = useState<string[]>([])
@@ -401,7 +412,9 @@ function HostFolderPickerBody({
       setErrorNotice('')
       setOverwritePrompt(null)
       try {
-        const res = await api.listAppComposeDirs(appKey, targetPath)
+        const res = hostId
+          ? await api.listHostDirs(hostId, targetPath)
+          : await api.listAppComposeDirs(appKey || '', targetPath)
         setCurDir(normalizePosixDirClient(res.path))
         setDirs(res.dirs ?? [])
         setCurWritable(res.writable)
@@ -418,7 +431,7 @@ function HostFolderPickerBody({
         setLoading(false)
       }
     },
-    [appKey],
+    [appKey, hostId],
   )
 
   useEffect(() => {
@@ -458,14 +471,19 @@ function HostFolderPickerBody({
   }, [curDir])
 
   const curBaseName = breadcrumbs[breadcrumbs.length - 1] || ''
-  const showProjSubCheckbox = Boolean(safeProjFolder && curBaseName !== safeProjFolder)
+  const showProjSubCheckbox = Boolean(
+    pickMode === 'composeFile' && safeProjFolder && curBaseName !== safeProjFolder,
+  )
   const effectiveSubFolder = showProjSubCheckbox && useProjSubfolder ? safeProjFolder : ''
 
   const previewTargetFile = useMemo(() => {
+    if (pickMode === 'directory') {
+      return curDir || '/'
+    }
     const base = curDir === '/' ? '' : curDir
     const sub = effectiveSubFolder ? `/${effectiveSubFolder}` : ''
     return `${base}${sub}/compose.yaml`
-  }, [curDir, effectiveSubFolder])
+  }, [curDir, effectiveSubFolder, pickMode])
 
   const handleCreateFolder = async () => {
     const raw = mkdirName.trim()
@@ -484,7 +502,9 @@ function HostFolderPickerBody({
     setMkdirSubmitting(true)
     setErrorNotice('')
     try {
-      const res = await api.createAppComposeDir(appKey, curDir, raw)
+      const res = hostId
+        ? await api.createHostSubDir(hostId, curDir, raw)
+        : await api.createAppComposeDir(appKey || '', curDir, raw)
       setMkdirOpen(false)
       setMkdirName('')
       setUseProjSubfolder(false)
@@ -497,11 +517,21 @@ function HostFolderPickerBody({
   }
 
   const handleConfirm = async () => {
+    if (pickMode === 'directory') {
+      if (curDir === '/') {
+        setErrorNotice(t.composeSaveLocation.errDirNotWritable)
+        return
+      }
+      onConfirmFile(curDir)
+      return
+    }
     setChecking(true)
     setErrorNotice('')
     setOverwritePrompt(null)
     try {
-      const res = await api.checkAppComposeDir(appKey, curDir, effectiveSubFolder)
+      const res = hostId
+        ? await api.checkHostComposeDir(hostId, projectName || '', curDir, effectiveSubFolder)
+        : await api.checkAppComposeDir(appKey || '', curDir, effectiveSubFolder)
       if (!res.writable) {
         setErrorNotice(t.composeSaveLocation.errDirNotWritable)
         return

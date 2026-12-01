@@ -31,6 +31,7 @@ import {
   ReloadOutlined,
   RightOutlined,
   SearchOutlined,
+  SettingOutlined,
   ShrinkOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
@@ -39,15 +40,19 @@ import { useNavigate } from 'react-router'
 import {
   api,
   showApiError,
+  type AppCardItem,
   type AppRuntimeTree,
   type ContainerRuntimeStat,
   type LifecycleAction,
+  type ServiceItem,
 } from '../api/client'
 import AppIconAvatar from '../components/AppIconAvatar'
 import ContainerMetaModal from '../components/ContainerMetaModal'
 import DeleteAppModal from '../components/DeleteAppModal'
 import { formatHostEndpoint, formatShortNames } from '../components/noticeUtils'
+import ProjectUpdateModal from '../components/ProjectUpdateModal'
 import StatusNoticeBar, { type StatusNoticeRow } from '../components/StatusNoticeBar'
+import VersionPickerModal from '../components/VersionPickerModal'
 import {
   buildMetaContextFromTree,
   pickUserTagColor,
@@ -56,6 +61,7 @@ import {
   type MetaModalContext,
 } from '../components/metaUtils'
 import { useI18n } from '../i18n'
+import { useUIStore } from '../store/ui'
 
 function formatMem(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 MB'
@@ -115,6 +121,7 @@ export default function ContainersPage() {
   const { token } = theme.useToken()
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const openCreateModal = useUIStore((s) => s.openCreateModal)
 
   const [hostFilter, setHostFilter] = useState<string>('')
   const [stateFilter, setStateFilter] = useState<'all' | 'running' | 'stopped'>('all')
@@ -123,6 +130,12 @@ export default function ContainersPage() {
   const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({})
   const [deletingApp, setDeletingApp] = useState<AppRuntimeTree | null>(null)
   const [actingSlot, setActingSlot] = useState<string>('')
+  const [loadingConfigKey, setLoadingConfigKey] = useState<string>('')
+  const [configProjectApp, setConfigProjectApp] = useState<AppCardItem | null>(null)
+  const [configSingleTarget, setConfigSingleTarget] = useState<{
+    app: AppCardItem
+    service: ServiceItem
+  } | null>(null)
   const [editingTarget, setEditingTarget] = useState<{
     appKey: string
     containerMetaKey?: string
@@ -662,6 +675,48 @@ export default function ContainersPage() {
     )
   }
 
+  const handleOpenEditConfig = async (tree: AppRuntimeTree) => {
+    if (loadingConfigKey) return
+    setLoadingConfigKey(tree.key)
+    try {
+      const card = await api.getApp(tree.key)
+      const allSvcs = card.allServices?.length ? card.allServices : card.services
+      const totalCnt = card.totalServiceCount ?? allSvcs.length
+      if (totalCnt >= 2) {
+        setConfigProjectApp(card)
+      } else {
+        const svc = allSvcs[0]
+        if (svc) {
+          setConfigSingleTarget({ app: card, service: svc })
+        }
+      }
+    } catch (e) {
+      showApiError(e)
+    } finally {
+      setLoadingConfigKey('')
+    }
+  }
+
+  const renderEditConfigBtn = (tree: AppRuntimeTree) => {
+    if (tree.source === 'vendor_managed') return null
+    return (
+      <Tooltip title={t.containers.editConfigTip}>
+        <Button
+          type="text"
+          size="small"
+          aria-label={t.containers.editConfigTip}
+          loading={loadingConfigKey === tree.key}
+          icon={<SettingOutlined />}
+          onClick={(e) => {
+            e.stopPropagation()
+            void handleOpenEditConfig(tree)
+          }}
+          style={{ color: token.colorTextSecondary }}
+        />
+      </Tooltip>
+    )
+  }
+
   const executeLifecycle = async (
     slotPrefix: string,
     action: LifecycleAction,
@@ -874,6 +929,13 @@ export default function ContainersPage() {
             onClick={handleRefresh}
           >
             {t.containers.refresh}
+          </Button>
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={() => openCreateModal(hostFilter || undefined)}
+          >
+            {t.containers.createBtn}
           </Button>
         </Space>
       </Flex>
@@ -1098,6 +1160,7 @@ export default function ContainersPage() {
                         )}
                         <Space size={2}>
                           {renderOpenIconBtn(appUrl)}
+                          {renderEditConfigBtn(app)}
                           <Tooltip
                             title={
                               app.source === 'compose' || app.source === 'dsm_project'
@@ -1302,6 +1365,7 @@ export default function ContainersPage() {
                         )}
                         <Space size={2}>
                           {renderOpenIconBtn(appUrl)}
+                          {renderEditConfigBtn(app)}
                           <Tooltip title={t.containers.deleteProjectBtn}>
                             <Button
                               type="text"
@@ -1477,6 +1541,33 @@ export default function ContainersPage() {
         }
         onClose={() => setDeletingApp(null)}
         onDeleted={handleRefresh}
+      />
+
+      {configProjectApp && (
+        <ProjectUpdateModal
+          open={Boolean(configProjectApp)}
+          app={configProjectApp}
+          initialTab="yaml"
+          onClose={() => setConfigProjectApp(null)}
+          onUpdated={() => {
+            void qc.invalidateQueries({ queryKey: ['overview'] })
+            handleRefresh()
+          }}
+        />
+      )}
+
+      <VersionPickerModal
+        open={Boolean(configSingleTarget)}
+        appName={configSingleTarget?.app.appName || configSingleTarget?.app.name || ''}
+        subtitle={configSingleTarget?.app.hostName || ''}
+        service={configSingleTarget?.service ?? null}
+        app={configSingleTarget?.app}
+        initialTab="config"
+        onClose={() => setConfigSingleTarget(null)}
+        onUpdated={() => {
+          void qc.invalidateQueries({ queryKey: ['overview'] })
+          handleRefresh()
+        }}
       />
     </Space>
   )

@@ -1,0 +1,802 @@
+package synology
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"path"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kukushouhou/DKStore/internal/i18n"
+	"github.com/kukushouhou/DKStore/internal/platform"
+	"github.com/kukushouhou/DKStore/internal/platform/docker"
+	"github.com/kukushouhou/DKStore/internal/transport"
+)
+
+type dsmShareEntry struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"` // 如 "/docker"
+	Additional struct {
+		RealPath string `json:"real_path"` // 如 "/volume1/docker"
+		Perm     struct {
+			POSIX int `json:"posix"`
+		} `json:"perm"`
+	} `json:"additional"`
+}
+
+func (c *dsmClient) listSharedFolders(ctx context.Context) ([]dsmShareEntry, error) {
+	var data struct {
+		Shares []dsmShareEntry `json:"shares"`
+	}
+	err := c.call(ctx, "SYNO.FileStation.List", "2", "list_share", map[string]string{
+		"additional": `["real_path","perm"]`,
+	}, &data)
+	if err != nil {
+		return nil, err
+	}
+	return data.Shares, nil
+}
+
+func (c *dsmClient) listSubDirs(ctx context.Context, sharePath string) ([]dsmShareEntry, error) {
+	var data struct {
+		Files []struct {
+			Name       string `json:"name"`
+			Path       string `json:"path"`
+			IsDir      bool   `json:"isdir"`
+			Additional struct {
+				RealPath string `json:"real_path"`
+			} `json:"additional"`
+		} `json:"files"`
+	}
+	err := c.call(ctx, "SYNO.FileStation.List", "2", "list", map[string]string{
+		"folder_path": jsonParam(sharePath),
+		"filetype":    `"dir"`,
+		"additional":  `["real_path"]`,
+	}, &data)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]dsmShareEntry, 0, len(data.Files))
+	for _, f := range data.Files {
+		if !f.IsDir || strings.HasPrefix(f.Name, ".") || strings.HasPrefix(f.Name, "@") {
+			continue
+		}
+		var item dsmShareEntry
+		item.Name = f.Name
+		item.Path = f.Path
+		item.Additional.RealPath = f.Additional.RealPath
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// resolveDSMSharePath 将 "/volume1/docker/sub" 或 "/docker/sub" 双向解析为 (sharePath="/docker/sub", realPath="/volume1/docker/sub")。
+func (c *dsmClient) resolveDSMSharePath(ctx context.Context, rawPath string) (sharePath string, realPath string, ok bool) {
+	clean := path.Clean("/" + strings.TrimSpace(strings.ReplaceAll(rawPath, "\\", "/")))
+	if clean == "/" || clean == "." {
+		return "/", "/", true
+	}
+	shares, err := c.listSharedFolders(ctx)
+	if err != nil {
+		return "", "", false
+	}
+	for _, sh := range shares {
+		sp := path.Clean(strings.TrimSpace(sh.Path))
+		rp := path.Clean(strings.TrimSpace(sh.Additional.RealPath))
+		if rp != "" && rp != "." && (clean == rp || strings.HasPrefix(clean, rp+"/")) {
+			rel := strings.TrimPrefix(clean, rp)
+			return path.Join(sp, rel), clean, true
+		}
+		if sp != "" && sp != "." && (clean == sp || strings.HasPrefix(clean, sp+"/")) {
+			rel := strings.TrimPrefix(clean, sp)
+			fullReal := clean
+			if rp != "" && rp != "." {
+				fullReal = path.Join(rp, rel)
+			}
+			return clean, fullReal, true
+		}
+	}
+	return "", "", false
+}
+
+func (c *dsmClient) createDSMFolder(ctx context.Context, shareParent, name string) error {
+	return c.call(ctx, "SYNO.FileStation.CreateFolder", "2", "create", map[string]string{
+		"folder_path":  jsonParam(shareParent),
+		"name":         jsonParam(name),
+		"force_parent": "true",
+	}, nil)
+}
+
+func (c *dsmClient) listNetworks(ctx context.Context) []string {
+	var data struct {
+		Networks []struct {
+			Name   string `json:"name"`
+			Driver string `json:"driver"`
+		} `json:"network"`
+	}
+	if err := c.call(ctx, "SYNO.Docker.Network", "1", "list", nil, &data); err != nil {
+		return []string{}
+	}
+	seen := map[string]bool{"bridge": true, "host": true, "none": true, "null": true, "default": true}
+	var out []string
+	for _, n := range data.Networks {
+		nm := strings.TrimSpace(n.Name)
+		if nm == "" || seen[strings.ToLower(nm)] || seen[nm] {
+			continue
+		}
+		seen[nm] = true
+		out = append(out, nm)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// InspectCreateEnv 查询群晖设备上的自定义网络、命名数据卷、可用账号与常用目录入口。
+func (a *Adapter) InspectCreateEnv(ctx context.Context) (*platform.HostCreateEnvInfo, error) {
+	if a.dock != nil {
+		return a.dock.InspectCreateEnv(ctx)
+	}
+	if a.dsmCli == nil {
+		return nil, i18n.NewHostError("dsm.not_configured", nil)
+	}
+	out := &platform.HostCreateEnvInfo{
+		CustomNetworks: a.dsmCli.listNetworks(ctx),
+		Volumes:        []string{},
+		Users:          []platform.HostUserItem{},
+	}
+	if strings.TrimSpace(a.dsm.Username) != "" {
+		out.Users = append(out.Users, platform.HostUserItem{
+			Name:   strings.TrimSpace(a.dsm.Username),
+			UIDGID: "1026:100",
+		})
+	}
+	out.Users = append(out.Users, platform.HostUserItem{Name: "root", UIDGID: "0:0"})
+
+	if shares, err := a.dsmCli.listSharedFolders(ctx); err == nil {
+		for _, sh := range shares {
+			if strings.EqualFold(sh.Name, "docker") {
+				p := strings.TrimSpace(sh.Additional.RealPath)
+				if p == "" {
+					p = strings.TrimSpace(sh.Path)
+				}
+				if p != "" {
+					out.SuggestedDirs = append(out.SuggestedDirs, platform.SuggestedComposeDir{
+						Kind: "data_parent",
+						Path: p,
+					})
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// CheckHostPorts 检测群晖设备上的端口占用情况（SSH/Local 复用底层 /proc/net；纯 DSM WebAPI 合并容器端口与 TCP 并发探测）。
+func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.PortBinding, exemptNames []string) (*platform.PortCheckResult, error) {
+	if a.dock != nil {
+		return a.dock.CheckHostPorts(ctx, candidatePorts, exemptNames)
+	}
+	if a.dsmCli == nil {
+		return nil, i18n.NewHostError("dsm.not_configured", nil)
+	}
+
+	exemptSet := make(map[string]bool, len(exemptNames))
+	for _, n := range exemptNames {
+		clean := strings.TrimPrefix(strings.TrimSpace(n), "/")
+		if clean != "" {
+			exemptSet[strings.ToLower(clean)] = true
+		}
+	}
+
+	tcpUsed := make(map[int]bool)
+	udpUsed := make(map[int]bool)
+	exemptTCP := make(map[int]bool)
+	exemptUDP := make(map[int]bool)
+	var selfExemptList []string
+	seenSelfExempt := make(map[string]bool)
+
+	if containers, err := a.dsmCli.ListContainers(ctx); err == nil {
+		a.ensureContainerPortsCached(ctx, containers)
+		for _, c := range containers {
+			cName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"))
+			cProj := strings.ToLower(strings.TrimSpace(c.Labels["com.docker.compose.project"]))
+			isExempt := (cName != "" && exemptSet[cName]) || (cProj != "" && exemptSet[cProj])
+			var allPts []platform.PortBinding
+			allPts = append(allPts, extractDSMPortItems(c.Ports)...)
+			allPts = append(allPts, extractDSMPortItems(c.PortBindings)...)
+			allPts = append(allPts, extractDSMPortItems(c.DockerPorts)...)
+			allPts = append(allPts, a.lookupContainerPorts(c)...)
+			for _, pt := range allPts {
+				hp, pErr := strconv.Atoi(strings.TrimSpace(pt.HostPort))
+				if pErr != nil || hp <= 0 || hp > 65535 {
+					continue
+				}
+				proto := strings.ToLower(strings.TrimSpace(pt.Protocol))
+				if proto == "" {
+					proto = "tcp"
+				}
+				if isExempt {
+					if proto == "udp" {
+						exemptUDP[hp] = true
+					} else {
+						exemptTCP[hp] = true
+					}
+					k := fmt.Sprintf("%d/%s", hp, proto)
+					if !seenSelfExempt[k] {
+						seenSelfExempt[k] = true
+						selfExemptList = append(selfExemptList, k)
+					}
+				} else {
+					if proto == "udp" {
+						udpUsed[hp] = true
+					} else {
+						tcpUsed[hp] = true
+					}
+				}
+			}
+		}
+	}
+
+	// 对候选 TCP 端口补充一次快速并发连通探测，捕获宿主机非容器进程（如 DSM 5000/5001/80/443/22）占用
+	hostAddr := ""
+	if u, err := url.Parse(strings.TrimSpace(a.dsm.URL)); err == nil {
+		hostAddr = u.Hostname()
+	}
+	if hostAddr != "" {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		probed := make(map[int]bool)
+		for _, cp := range candidatePorts {
+			hp, err := strconv.Atoi(strings.TrimSpace(cp.HostPort))
+			proto := strings.ToLower(strings.TrimSpace(cp.Protocol))
+			if err != nil || hp <= 0 || hp > 65535 || proto == "udp" || tcpUsed[hp] || exemptTCP[hp] || probed[hp] {
+				continue
+			}
+			probed[hp] = true
+			wg.Add(1)
+			go func(port int) {
+				defer wg.Done()
+				conn, dErr := net.DialTimeout("tcp", net.JoinHostPort(hostAddr, strconv.Itoa(port)), 350*time.Millisecond)
+				if dErr == nil {
+					_ = conn.Close()
+					mu.Lock()
+					tcpUsed[port] = true
+					mu.Unlock()
+				}
+			}(hp)
+		}
+		wg.Wait()
+	}
+
+	occupied := make(map[string]bool, len(candidatePorts)*2)
+	for _, cp := range candidatePorts {
+		hpStr := strings.TrimSpace(cp.HostPort)
+		hp, err := strconv.Atoi(hpStr)
+		if err != nil || hp <= 0 || hp > 65535 {
+			continue
+		}
+		proto := strings.ToLower(strings.TrimSpace(cp.Protocol))
+		if proto == "" {
+			proto = "tcp"
+		}
+		used := false
+		if proto == "udp" {
+			used = udpUsed[hp] && !exemptUDP[hp]
+		} else {
+			used = tcpUsed[hp] && !exemptTCP[hp]
+		}
+		occupied[fmt.Sprintf("%d/%s", hp, proto)] = used
+		if used {
+			occupied[hpStr] = true
+		} else if _, exists := occupied[hpStr]; !exists {
+			occupied[hpStr] = false
+		}
+	}
+
+	var allTCP, allUDP []int
+	for p := range tcpUsed {
+		if !exemptTCP[p] {
+			allTCP = append(allTCP, p)
+		}
+	}
+	for p := range udpUsed {
+		if !exemptUDP[p] {
+			allUDP = append(allUDP, p)
+		}
+	}
+	sort.Ints(allTCP)
+	sort.Ints(allUDP)
+
+	return &platform.PortCheckResult{
+		Occupied:        occupied,
+		AllOccupiedTCP:  allTCP,
+		AllOccupiedUDP:  allUDP,
+		SelfExemptPorts: selfExemptList,
+	}, nil
+}
+
+// CheckHostDirs 检查群晖目标机器上的目录路径是否存在。
+func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform.DirCheckItem, error) {
+	if a.dock != nil {
+		return a.dock.CheckHostDirs(ctx, paths)
+	}
+	if a.dsmCli == nil {
+		return nil, i18n.NewHostError("dsm.not_configured", nil)
+	}
+	out := make([]platform.DirCheckItem, 0, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		sp, _, ok := a.dsmCli.resolveDSMSharePath(ctx, p)
+		if !ok || sp == "/" {
+			out = append(out, platform.DirCheckItem{Path: p, Exists: false})
+			continue
+		}
+		// 若恰为顶层共享文件夹自身则存在；否则通过列父目录确认子目录存在
+		if strings.Count(strings.Trim(sp, "/"), "/") == 0 {
+			out = append(out, platform.DirCheckItem{Path: p, Exists: true})
+			continue
+		}
+		_, err := a.dsmCli.listSubDirs(ctx, sp)
+		out = append(out, platform.DirCheckItem{Path: p, Exists: err == nil})
+	}
+	return out, nil
+}
+
+// EnsureHostDir 在群晖目标机器上创建指定目录（含中间父目录）。
+func (a *Adapter) EnsureHostDir(ctx context.Context, dirPath string) error {
+	if a.dock != nil {
+		return a.dock.EnsureHostDir(ctx, dirPath)
+	}
+	if a.dsmCli == nil {
+		return i18n.NewHostError("dsm.not_configured", nil)
+	}
+	sp, _, ok := a.dsmCli.resolveDSMSharePath(ctx, dirPath)
+	if !ok || sp == "/" || strings.Count(strings.Trim(sp, "/"), "/") == 0 {
+		return i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	parent := path.Dir(sp)
+	base := path.Base(sp)
+	if base == "" || base == "." || base == "/" {
+		return i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	return a.dsmCli.createDSMFolder(ctx, parent, base)
+}
+
+func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath string) (*platform.ComposeHostDirList, error) {
+	if a.dsmCli == nil {
+		return nil, i18n.NewHostError("dsm.not_configured", nil)
+	}
+	clean := path.Clean("/" + strings.TrimSpace(strings.ReplaceAll(dirPath, "\\", "/")))
+	shares, err := a.dsmCli.listSharedFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 根目录：按真实存储空间（如 /volume1）分组，或若已在 /volume1 下列出其中共享文件夹
+	if clean == "/" || clean == "." {
+		volSet := make(map[string]bool)
+		var dirs []string
+		for _, sh := range shares {
+			rp := path.Clean(strings.TrimSpace(sh.Additional.RealPath))
+			if strings.HasPrefix(rp, "/volume") {
+				parts := strings.Split(strings.TrimPrefix(rp, "/"), "/")
+				if len(parts) >= 1 && parts[0] != "" && !volSet[parts[0]] {
+					volSet[parts[0]] = true
+					dirs = append(dirs, parts[0])
+				}
+			} else if nm := strings.Trim(sh.Path, "/"); nm != "" && !volSet[nm] {
+				volSet[nm] = true
+				dirs = append(dirs, nm)
+			}
+		}
+		sort.Strings(dirs)
+		return &platform.ComposeHostDirList{
+			Path:     "/",
+			Dirs:     dirs,
+			Writable: false,
+		}, nil
+	}
+
+	// 若路径是存储空间根（如 /volume1），列出落在该存储空间上的全部共享文件夹
+	if strings.Count(strings.Trim(clean, "/"), "/") == 0 && strings.HasPrefix(clean, "/volume") {
+		var dirs []string
+		for _, sh := range shares {
+			rp := path.Clean(strings.TrimSpace(sh.Additional.RealPath))
+			if path.Dir(rp) == clean {
+				dirs = append(dirs, path.Base(rp))
+			}
+		}
+		sort.Strings(dirs)
+		return &platform.ComposeHostDirList{
+			Path:     clean,
+			Dirs:     dirs,
+			Writable: false,
+		}, nil
+	}
+
+	sp, rp, ok := a.dsmCli.resolveDSMSharePath(ctx, clean)
+	if !ok {
+		return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	subs, err := a.dsmCli.listSubDirs(ctx, sp)
+	if err != nil {
+		return nil, err
+	}
+	dirs := make([]string, 0, len(subs))
+	for _, s := range subs {
+		dirs = append(dirs, s.Name)
+	}
+	sort.Strings(dirs)
+	return &platform.ComposeHostDirList{
+		Path:     rp,
+		Dirs:     dirs,
+		Writable: true,
+	}, nil
+}
+
+func (a *Adapter) createDSMHostDirViaFileStation(ctx context.Context, parentDir, name string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if !transport.IsSafeDirSegment(trimmed) {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	sp, rp, ok := a.dsmCli.resolveDSMSharePath(ctx, parentDir)
+	if !ok || sp == "/" {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	if err := a.dsmCli.createDSMFolder(ctx, sp, trimmed); err != nil {
+		return "", err
+	}
+	return path.Join(rp, trimmed), nil
+}
+
+func (a *Adapter) checkDSMComposeSaveDirViaFileStation(
+	ctx context.Context,
+	appName string,
+	project *platform.ProjectInfo,
+	dirPath string,
+	subFolder string,
+) (*platform.ComposeDirCheckResult, error) {
+	if a.dsmCli == nil {
+		return nil, i18n.NewHostError("dsm.not_configured", nil)
+	}
+	cleanBase := path.Clean("/" + strings.TrimSpace(strings.ReplaceAll(dirPath, "\\", "/")))
+	sub := strings.TrimSpace(subFolder)
+	if sub != "" && !transport.IsSafeDirSegment(sub) {
+		return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	targetDir := cleanBase
+	if sub != "" {
+		targetDir = path.Join(cleanBase, sub)
+	}
+
+	sp, rp, ok := a.dsmCli.resolveDSMSharePath(ctx, targetDir)
+	if !ok || sp == "/" {
+		return &platform.ComposeDirCheckResult{
+			TargetFile: path.Join(targetDir, "compose.yaml"),
+			Writable:   false,
+			ExistKind:  "none",
+		}, nil
+	}
+
+	effName := strings.TrimSpace(appName)
+	if effName == "" && project != nil {
+		effName = strings.TrimSpace(project.Name)
+	}
+	existKind := "none"
+	owner := ""
+	if projs, err := a.dsmCli.ListProjects(ctx); err == nil {
+		for _, p := range projs {
+			pPath := path.Clean(strings.TrimSpace(p.Path))
+			if pPath == rp || pPath == sp {
+				if effName != "" && strings.EqualFold(strings.TrimSpace(p.Name), effName) {
+					existKind = "same"
+				} else if strings.EqualFold(strings.TrimSpace(p.Status), "RUNNING") {
+					existKind = "other_running"
+					owner = p.Name
+				} else {
+					existKind = "other_stopped"
+					owner = p.Name
+				}
+				break
+			}
+		}
+	}
+
+	return &platform.ComposeDirCheckResult{
+		TargetFile: path.Join(rp, "compose.yaml"),
+		Writable:   true,
+		ExistKind:  existKind,
+		Owner:      owner,
+	}, nil
+}
+
+// CreateComposeProject 在群晖设备上新建 Compose 项目（SSH/Local 走底层文件原子写入 + Compose 流式创建；纯 DSM WebAPI 走 SYNO.Docker.Project create + build_stream）。
+func (a *Adapter) CreateComposeProject(
+	ctx context.Context,
+	req platform.CreateProjectRequest,
+	onProgress func(platform.PullProgress),
+) (*platform.UpdateResult, error) {
+	if a.dock != nil {
+		res, err := a.dock.CreateComposeProject(ctx, req, onProgress)
+		if err == nil {
+			a.invalidateProjectCache()
+		}
+		return res, err
+	}
+	if a.dsmCli == nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(i18n.NewHostError("dsm.not_configured", nil))}
+	}
+	if _, err := docker.ValidateComposeYAML(req.Content); err != nil {
+		return nil, err
+	}
+	projName := strings.TrimSpace(req.ProjectName)
+	if !docker.IsValidCreateEntityName(projName) {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	rawDir := strings.TrimSpace(req.ComposePath)
+	if strings.HasSuffix(strings.ToLower(rawDir), ".yaml") || strings.HasSuffix(strings.ToLower(rawDir), ".yml") {
+		rawDir = path.Dir(strings.ReplaceAll(rawDir, "\\", "/"))
+	}
+	sharePath, realPath, ok := a.dsmCli.resolveDSMSharePath(ctx, rawDir)
+	if !ok || sharePath == "/" {
+		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
+	}
+
+	if projs, err := a.dsmCli.ListProjects(ctx); err == nil {
+		for _, p := range projs {
+			if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
+				return nil, &platform.UpdateError{
+					Code:    "external_conflict",
+					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
+				}
+			}
+		}
+	}
+
+	emit := func(p platform.PullProgress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+	}
+	emit(platform.PullProgress{
+		Phase:      "precheck",
+		StatusText: "Creating DSM Container Manager project",
+		Percent:    0,
+		LogChunk:   fmt.Sprintf("==> Creating DSM Project %s at %s ...\r\n", projName, realPath),
+	})
+
+	_ = a.EnsureHostDir(ctx, realPath)
+
+	var crData struct {
+		ID string `json:"id"`
+	}
+	if err := a.dsmCli.call(ctx, "SYNO.Docker.Project", "1", "create", map[string]string{
+		"name":                  jsonParam(projName),
+		"share_path":            jsonParam(sharePath),
+		"content":               jsonParam(req.Content),
+		"service_portal_enable": "false",
+	}, &crData); err != nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
+	}
+
+	projectID := strings.TrimSpace(crData.ID)
+	if projectID == "" {
+		if projs, lErr := a.dsmCli.ListProjects(ctx); lErr == nil {
+			for _, p := range projs {
+				if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
+					projectID = p.ID
+					break
+				}
+			}
+		}
+	}
+	if projectID == "" {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: "DSM Project created without ID"}
+	}
+
+	parser := platform.NewComposeStreamParserWithSizes(req.LayerSizes)
+	emit(platform.PullProgress{
+		Phase:      "pulling",
+		StatusText: "Pulling images and building DSM project",
+		Percent:    5,
+		LogChunk:   "Starting DSM native Compose build_stream...\r\n",
+	})
+	if err := a.dsmCli.buildProjectWithStream(ctx, projectID, func(chunk string) {
+		emit(parser.Feed(chunk))
+	}); err != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		_ = a.dsmCli.CleanAndDeleteProject(rctx, projectID)
+		cancel()
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
+	}
+	parser.Flush()
+
+	if !req.StartAfter {
+		_ = a.dsmCli.StopProject(ctx, projectID)
+	}
+	a.invalidateProjectCache()
+
+	var firstCID, firstImgID, firstState string
+	if det, gErr := a.dsmCli.GetProject(ctx, projectID); gErr == nil && det != nil && len(det.Containers) > 0 {
+		firstCID = det.Containers[0].ID
+		firstImgID = det.Containers[0].Image
+		firstState = det.Containers[0].State.Status
+	}
+
+	emit(platform.PullProgress{
+		Phase:      "done",
+		StatusText: "DSM Compose project created",
+		Percent:    100,
+		LogChunk:   "DSM Compose project created.\r\n",
+	})
+	return &platform.UpdateResult{
+		NewImageID:     firstImgID,
+		NewContainerID: firstCID,
+		ContainerState: firstState,
+		ComposePath:    path.Join(realPath, "compose.yaml"),
+	}, nil
+}
+
+func (a *Adapter) applyDSMVolumesToProfile(ctx context.Context, prof map[string]any, vols []platform.VolumeBinding) {
+	items := make([]map[string]any, 0, len(vols))
+	for _, v := range vols {
+		hp := strings.TrimSpace(v.HostPath)
+		cp := strings.TrimSpace(v.ContainerPath)
+		if hp == "" || cp == "" {
+			continue
+		}
+		if a.dsmCli != nil && strings.HasPrefix(hp, "/volume") {
+			if sp, _, ok := a.dsmCli.resolveDSMSharePath(ctx, hp); ok && sp != "/" {
+				hp = sp
+			}
+		}
+		mode := strings.ToLower(strings.TrimSpace(v.Mode))
+		if mode != "ro" {
+			mode = "rw"
+		}
+		items = append(items, map[string]any{
+			"host_volume_file": hp,
+			"mount_point":      cp,
+			"type":             mode,
+		})
+	}
+	prof["volume_bindings"] = items
+}
+
+func applyDSMRuntimeFieldsToProfile(prof map[string]any, networkMode *string, restartPolicy *string, privileged *bool) {
+	if networkMode != nil {
+		nm := strings.TrimSpace(*networkMode)
+		if nm == "" || nm == "default" {
+			nm = "bridge"
+		}
+		isHost := strings.EqualFold(nm, "host")
+		prof["is_host_network"] = isHost
+		prof["use_host_network"] = isHost
+		prof["network_mode"] = nm
+		if isHost {
+			prof["network"] = []map[string]any{{"driver": "host", "name": "host"}}
+			prof["port_bindings"] = []map[string]any{}
+		} else if strings.EqualFold(nm, "none") {
+			prof["network"] = []map[string]any{}
+			prof["port_bindings"] = []map[string]any{}
+		} else {
+			drv := "bridge"
+			prof["network"] = []map[string]any{{"driver": drv, "name": nm}}
+		}
+	}
+	if restartPolicy != nil {
+		rp := strings.TrimSpace(*restartPolicy)
+		enable := rp != "" && rp != "no"
+		prof["enable_restart_policy"] = enable
+	}
+	if privileged != nil {
+		prof["is_privilege"] = *privileged
+	}
+}
+
+// CreateStandaloneContainer 在群晖设备上新建独立单容器（SSH/Local 走 Engine API；纯 DSM WebAPI 走 PullImage + CreateContainer）。
+func (a *Adapter) CreateStandaloneContainer(
+	ctx context.Context,
+	req platform.CreateStandaloneRequest,
+	onProgress func(platform.PullProgress),
+) (*platform.UpdateResult, error) {
+	if a.dock != nil {
+		return a.dock.CreateStandaloneContainer(ctx, req, onProgress)
+	}
+	if a.dsmCli == nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(i18n.NewHostError("dsm.not_configured", nil))}
+	}
+	cName := strings.TrimPrefix(strings.TrimSpace(req.ContainerName), "/")
+	if !docker.IsValidCreateEntityName(cName) {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	imgRef := strings.TrimSpace(req.ImageRef)
+	if imgRef == "" {
+		return nil, i18n.NewEngineError(i18n.MsgComposeInvalidYAML, "missing image")
+	}
+
+	if containers, err := a.dsmCli.ListContainers(ctx); err == nil {
+		for _, c := range containers {
+			if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"), cName) {
+				return nil, &platform.UpdateError{
+					Code:    "external_conflict",
+					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, cName),
+				}
+			}
+		}
+	}
+
+	emit := func(p platform.PullProgress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+	}
+	repo, tag := splitDSMRepoTag(imgRef)
+	authUser, authPass := decodeRegistryAuth(req.RegistryAuthB64)
+
+	if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
+		return nil, &platform.UpdateError{
+			Code:    "pull_failed",
+			Message: fmt.Sprintf("%s:%s — %s", repo, tag, biErr(err)),
+		}
+	}
+
+	emit(platform.PullProgress{
+		Phase:      "recreating",
+		StatusText: "Creating standalone container via DSM WebAPI",
+		Percent:    90,
+		LogChunk:   fmt.Sprintf("Creating standalone container %s via DSM WebAPI...\r\n", cName),
+	})
+
+	prof := map[string]any{
+		"name":  cName,
+		"image": imgRef,
+	}
+	applyDSMEnvToProfile(prof, req.Env)
+	applyDSMPortsToProfile(prof, req.Ports)
+	a.applyDSMVolumesToProfile(ctx, prof, req.Volumes)
+	nm := req.NetworkMode
+	rp := req.RestartPolicy
+	priv := req.Privileged
+	applyDSMRuntimeFieldsToProfile(prof, &nm, &rp, &priv)
+
+	if err := a.dsmCli.CreateContainer(ctx, prof, req.StartAfter); err != nil {
+		return nil, &platform.UpdateError{
+			Code:    "recreate_failed",
+			Message: biErr(err),
+		}
+	}
+
+	var foundID, foundImgID, foundState string
+	if containers, lErr := a.dsmCli.ListContainers(ctx); lErr == nil {
+		for _, c := range containers {
+			if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"), cName) {
+				foundID = c.ID
+				foundImgID = c.ImageID
+				foundState = c.State.Status
+				break
+			}
+		}
+	}
+	if foundState == "" {
+		if req.StartAfter {
+			foundState = "running"
+		} else {
+			foundState = "stopped"
+		}
+	}
+	emit(platform.PullProgress{Phase: "done", StatusText: "Container created", Percent: 100})
+	return &platform.UpdateResult{
+		NewImageID:     foundImgID,
+		NewContainerID: foundID,
+		ContainerState: foundState,
+		HealthStatus:   "none",
+	}, nil
+}

@@ -412,6 +412,8 @@ function VersionPickerModalBody({
     | null
   >(null)
   const [stoppedChoiceLoading, setStoppedChoiceLoading] = useState<'keep' | 'start' | null>(null)
+  const [editorHasBlockers, setEditorHasBlockers] = useState(false)
+  const [editorBlockerSummary, setEditorBlockerSummary] = useState('')
   const isSvcStopped = Boolean(
     service.state && service.state.trim() && service.state !== 'running',
   )
@@ -991,6 +993,12 @@ function VersionPickerModalBody({
         : ''
       : yamlPickedNewFile
     : ''
+  const composeBaseDir = useMemo(() => {
+    const targetFile = effectiveYamlTargetFile || yamlComposePath
+    if (!targetFile) return ''
+    const idx = targetFile.lastIndexOf('/')
+    return idx > 0 ? targetFile.slice(0, idx) : ''
+  }, [effectiveYamlTargetFile, yamlComposePath])
 
   const submitYamlConfigWithOptions = async (opts?: {
     confirmRemoveServices?: boolean
@@ -1888,10 +1896,19 @@ function VersionPickerModalBody({
 
               <ConfigVisualEditor
                 mode="yaml"
+                scene="update"
+                hostId={app?.hostId}
+                hostName={yamlHostName || app?.hostName}
+                excludeAppKey={app?.key}
+                composeBaseDir={composeBaseDir}
                 textValue={yamlText}
                 origTextValue={origYaml}
                 origConfigs={origYamlConfigs}
                 curConfigs={curYamlConfigs}
+                onValidationChange={(blocked, summary) => {
+                  setEditorHasBlockers(blocked)
+                  setEditorBlockerSummary(summary)
+                }}
                 onChangeText={(nextText) => setYamlText(nextText)}
                 onChangeService={(svcName, nextSvc) => {
                   setYamlText((prev) => patchComposeServiceInYaml(prev, svcName, nextSvc))
@@ -1953,10 +1970,18 @@ function VersionPickerModalBody({
             cmdCfg && (
               <ConfigVisualEditor
                 mode="cmd"
+                scene="update"
+                hostId={app?.hostId}
+                hostName={app?.hostName}
+                excludeAppKey={app?.key}
                 textValue={cmdText}
                 origTextValue={origCmdText}
                 origConfigs={[origCmdCfg]}
                 curConfigs={[cmdCfg]}
+                onValidationChange={(blocked, summary) => {
+                  setEditorHasBlockers(blocked)
+                  setEditorBlockerSummary(summary)
+                }}
                 onChangeText={(nextText) => {
                   setCmdText(nextText)
                   setCmdCfg(parseDockerRunCommand(nextText, origCmdCfg.name))
@@ -1991,14 +2016,22 @@ function VersionPickerModalBody({
             }}
           >
             <Typography.Text
-              type={needYamlSaveChoice && !effectiveYamlTargetFile ? 'warning' : 'secondary'}
+              type={
+                editorHasBlockers
+                  ? 'danger'
+                  : needYamlSaveChoice && !effectiveYamlTargetFile
+                    ? 'warning'
+                    : 'secondary'
+              }
               style={{ fontSize: token.fontSizeSM }}
             >
-              {needYamlSaveChoice
-                ? effectiveYamlTargetFile
-                  ? t.composeSaveLocation.willSaveToHint.replace('{path}', effectiveYamlTargetFile)
-                  : t.composeSaveLocation.mustPickHint
-                : t.projectUpdate.autoRollbackNote}
+              {editorHasBlockers
+                ? editorBlockerSummary
+                : needYamlSaveChoice
+                  ? effectiveYamlTargetFile
+                    ? t.composeSaveLocation.willSaveToHint.replace('{path}', effectiveYamlTargetFile)
+                    : t.composeSaveLocation.mustPickHint
+                  : t.projectUpdate.autoRollbackNote}
             </Typography.Text>
             <Space size={8}>
               <Button onClick={onClose}>{t.versionPicker.cancel}</Button>
@@ -2007,6 +2040,7 @@ function VersionPickerModalBody({
                 disabled={
                   !configEditable ||
                   loadingConfig ||
+                  editorHasBlockers ||
                   (!isStandaloneConfigMode && !yamlText.trim()) ||
                   (needYamlSaveChoice && !effectiveYamlTargetFile) ||
                   (isStandaloneConfigMode && !cmdText.trim())

@@ -1346,6 +1346,10 @@ func newJobProgressTracker(s *Service, j *Job) *jobProgressTracker {
 }
 
 func formatJobHeader(j Job) string {
+	if j.Kind == "create" {
+		return fmt.Sprintf("\x1b[36m==> [%s] Creating %s (%s)\x1b[0m\r\n",
+			time.Now().Format("15:04:05"), j.AppName, j.TargetImageRef)
+	}
 	oldRef := j.OldImageRef
 	if oldRef == "" {
 		oldRef = "current"

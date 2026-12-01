@@ -1,0 +1,786 @@
+package docker
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kukushouhou/DKStore/internal/i18n"
+	"github.com/kukushouhou/DKStore/internal/platform"
+	"github.com/kukushouhou/DKStore/internal/transport"
+)
+
+var validCreateEntityNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
+// IsValidCreateEntityName 校验新建容器名称或 Compose 项目名称是否合法。
+func IsValidCreateEntityName(name string) bool {
+	s := strings.TrimSpace(name)
+	return s != "" && len(s) <= 128 && validCreateEntityNameRe.MatchString(s)
+}
+
+// InspectCreateEnv 查询目标机器上已有的自定义 Docker 网络、命名数据卷、可用系统账号与目录快捷入口。
+func (a *Adapter) InspectCreateEnv(ctx context.Context) (*platform.HostCreateEnvInfo, error) {
+	out := &platform.HostCreateEnvInfo{
+		CustomNetworks: []string{},
+		Volumes:        []string{},
+		Users:          []platform.HostUserItem{},
+	}
+
+	var nets []struct {
+		Name string `json:"Name"`
+	}
+	if a.getJSON(ctx, "/networks", &nets) == nil {
+		seenNet := map[string]bool{"bridge": true, "host": true, "none": true, "null": true, "default": true}
+		for _, n := range nets {
+			nm := strings.TrimSpace(n.Name)
+			if nm == "" || seenNet[strings.ToLower(nm)] || seenNet[nm] {
+				continue
+			}
+			seenNet[nm] = true
+			out.CustomNetworks = append(out.CustomNetworks, nm)
+		}
+		sort.Strings(out.CustomNetworks)
+	}
+
+	var vols struct {
+		Volumes []struct {
+			Name string `json:"Name"`
+		} `json:"Volumes"`
+	}
+	if a.getJSON(ctx, "/volumes", &vols) == nil {
+		seenVol := make(map[string]bool)
+		for _, v := range vols.Volumes {
+			vn := strings.TrimSpace(v.Name)
+			if vn == "" || isAnonymousHexVolumeName(vn) || seenVol[vn] {
+				continue
+			}
+			seenVol[vn] = true
+			out.Volumes = append(out.Volumes, vn)
+		}
+		sort.Strings(out.Volumes)
+	}
+
+	if passwdBytes, err := a.tr.ReadFile(ctx, "/etc/passwd"); err == nil && len(passwdBytes) > 0 {
+		out.Users = parsePasswdUsers(passwdBytes)
+	}
+
+	if dirTr, ok := a.tr.(transport.HostDirInspectTransport); ok {
+		candidates := []struct {
+			kind string
+			path string
+		}{
+			{kind: "data_parent", path: "/volume1/docker"},
+			{kind: "data_parent", path: "/volume2/docker"},
+			{kind: "data_parent", path: "/vol1/1000/docker"},
+			{kind: "opt", path: "/opt"},
+		}
+		var checkPaths []string
+		for _, c := range candidates {
+			checkPaths = append(checkPaths, c.path)
+		}
+		if states, cErr := dirTr.CheckDirectories(ctx, checkPaths); cErr == nil {
+			existsMap := make(map[string]bool, len(states))
+			for _, st := range states {
+				existsMap[st.Path] = st.Exists
+			}
+			for _, c := range candidates {
+				if existsMap[c.path] {
+					out.SuggestedDirs = append(out.SuggestedDirs, platform.SuggestedComposeDir{
+						Kind: c.kind,
+						Path: c.path,
+					})
+				}
+			}
+		}
+	}
+
+	return out, nil
+}
+
+func isNoLoginShell(shell string) bool {
+	s := strings.ToLower(strings.TrimSpace(shell))
+	return strings.HasSuffix(s, "/nologin") || strings.HasSuffix(s, "/false") || s == "/bin/sync" || s == "/sbin/halt" || s == "/sbin/shutdown"
+}
+
+func isSystemAccountName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "nobody" || lower == "nogroup" || lower == "guest" || lower == "docker" || lower == "http" {
+		return true
+	}
+	for _, p := range []string{"sc-", "syno", "pkg-", "systemd-", "_"} {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePasswdUsers(b []byte) []platform.HostUserItem {
+	var regularUsers []platform.HostUserItem
+	var rootUser *platform.HostUserItem
+	seen := make(map[string]bool)
+
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) < 7 {
+			continue
+		}
+		name := strings.TrimSpace(parts[0])
+		uid, err1 := strconv.Atoi(strings.TrimSpace(parts[2]))
+		gid, err2 := strconv.Atoi(strings.TrimSpace(parts[3]))
+		shell := strings.TrimSpace(parts[6])
+		if err1 != nil || err2 != nil || name == "" || seen[name] {
+			continue
+		}
+		if uid == 0 {
+			if name == "root" && rootUser == nil {
+				item := platform.HostUserItem{Name: "root", UIDGID: fmt.Sprintf("0:%d", gid)}
+				rootUser = &item
+				seen[name] = true
+			}
+			continue
+		}
+		if uid < 1000 || uid >= 60000 || isSystemAccountName(name) {
+			continue
+		}
+		// 兼容标准 Linux 登录账号及群晖 DSM 面板创建的普通管理员/用户账号（UID >= 1026, GID == 100）
+		isSynologyPanelUser := uid >= 1026 && gid == 100
+		if isNoLoginShell(shell) && !isSynologyPanelUser {
+			continue
+		}
+		seen[name] = true
+		regularUsers = append(regularUsers, platform.HostUserItem{
+			Name:   name,
+			UIDGID: fmt.Sprintf("%d:%d", uid, gid),
+		})
+	}
+	if rootUser != nil {
+		regularUsers = append(regularUsers, *rootUser)
+	}
+	return regularUsers
+}
+
+// CheckHostPorts 检测目标机器上的端口占用状态（合并 /proc/net 监听表与全部容器已声明端口，并豁免正在编辑的自身容器端口）。
+func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.PortBinding, exemptNames []string) (*platform.PortCheckResult, error) {
+	exemptSet := make(map[string]bool, len(exemptNames))
+	for _, n := range exemptNames {
+		clean := strings.TrimPrefix(strings.TrimSpace(n), "/")
+		if clean != "" {
+			exemptSet[strings.ToLower(clean)] = true
+		}
+	}
+
+	tcpUsed := make(map[int]bool)
+	udpUsed := make(map[int]bool)
+	exemptTCP := make(map[int]bool)
+	exemptUDP := make(map[int]bool)
+	var selfExemptList []string
+	seenSelfExempt := make(map[string]bool)
+
+	var list []containerSummary
+	if a.getJSON(ctx, "/containers/json?all=1", &list) == nil {
+		for _, cs := range list {
+			isExempt := false
+			if proj := strings.ToLower(strings.TrimSpace(cs.Labels["com.docker.compose.project"])); proj != "" && exemptSet[proj] {
+				isExempt = true
+			}
+			if !isExempt {
+				for _, nm := range cs.Names {
+					if exemptSet[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(nm), "/"))] {
+						isExempt = true
+						break
+					}
+				}
+			}
+			for _, p := range cs.Ports {
+				if p.PublicPort <= 0 {
+					continue
+				}
+				proto := strings.ToLower(strings.TrimSpace(p.Type))
+				if proto == "" {
+					proto = "tcp"
+				}
+				if isExempt {
+					if proto == "udp" {
+						exemptUDP[p.PublicPort] = true
+					} else {
+						exemptTCP[p.PublicPort] = true
+					}
+					key := fmt.Sprintf("%d/%s", p.PublicPort, proto)
+					if !seenSelfExempt[key] {
+						seenSelfExempt[key] = true
+						selfExemptList = append(selfExemptList, key)
+					}
+				} else {
+					if proto == "udp" {
+						udpUsed[p.PublicPort] = true
+					} else {
+						tcpUsed[p.PublicPort] = true
+					}
+				}
+			}
+		}
+	}
+
+	for _, procFile := range []struct {
+		path  string
+		isUDP bool
+	}{
+		{path: "/proc/net/tcp", isUDP: false},
+		{path: "/proc/net/tcp6", isUDP: false},
+		{path: "/proc/net/udp", isUDP: true},
+		{path: "/proc/net/udp6", isUDP: true},
+	} {
+		b, err := a.tr.ReadFile(ctx, procFile.path)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		for _, port := range parseProcNetListeningPorts(b, procFile.isUDP) {
+			if procFile.isUDP {
+				if !exemptUDP[port] {
+					udpUsed[port] = true
+				}
+			} else {
+				if !exemptTCP[port] {
+					tcpUsed[port] = true
+				}
+			}
+		}
+	}
+
+	occupied := make(map[string]bool, len(candidatePorts)*2)
+	for _, cp := range candidatePorts {
+		hpStr := strings.TrimSpace(cp.HostPort)
+		hp, err := strconv.Atoi(hpStr)
+		if err != nil || hp <= 0 || hp > 65535 {
+			continue
+		}
+		proto := strings.ToLower(strings.TrimSpace(cp.Protocol))
+		if proto == "" {
+			proto = "tcp"
+		}
+		used := false
+		if proto == "udp" {
+			used = udpUsed[hp] && !exemptUDP[hp]
+		} else {
+			used = tcpUsed[hp] && !exemptTCP[hp]
+		}
+		occupied[fmt.Sprintf("%d/%s", hp, proto)] = used
+		if used {
+			occupied[hpStr] = true
+		} else if _, exists := occupied[hpStr]; !exists {
+			occupied[hpStr] = false
+		}
+	}
+
+	allTCP := make([]int, 0, len(tcpUsed))
+	for p := range tcpUsed {
+		if !exemptTCP[p] {
+			allTCP = append(allTCP, p)
+		}
+	}
+	sort.Ints(allTCP)
+
+	allUDP := make([]int, 0, len(udpUsed))
+	for p := range udpUsed {
+		if !exemptUDP[p] {
+			allUDP = append(allUDP, p)
+		}
+	}
+	sort.Ints(allUDP)
+
+	return &platform.PortCheckResult{
+		Occupied:        occupied,
+		AllOccupiedTCP:  allTCP,
+		AllOccupiedUDP:  allUDP,
+		SelfExemptPorts: selfExemptList,
+	}, nil
+}
+
+func parseProcNetListeningPorts(b []byte, isUDP bool) []int {
+	var ports []int
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	first := true
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if first {
+			first = false
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		// TCP 仅统计 LISTEN (0A)；UDP 统计所有已绑定非零本地端口的活跃/等待套接字 (07 UNCONN / 01 ESTABLISHED)
+		state := strings.ToUpper(fields[3])
+		if !isUDP && state != "0A" {
+			continue
+		}
+		_, hexPort, ok := strings.Cut(fields[1], ":")
+		if !ok || hexPort == "" {
+			continue
+		}
+		p, err := strconv.ParseInt(hexPort, 16, 32)
+		if err == nil && p > 0 && p <= 65535 {
+			ports = append(ports, int(p))
+		}
+	}
+	return ports
+}
+
+// CheckHostDirs 批量检查目标机器上的挂载目录是否已存在。
+func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform.DirCheckItem, error) {
+	dirTr, ok := a.tr.(transport.HostDirInspectTransport)
+	if !ok {
+		return nil, i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	}
+	states, err := dirTr.CheckDirectories(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]platform.DirCheckItem, 0, len(states))
+	for _, st := range states {
+		out = append(out, platform.DirCheckItem{
+			Path:   st.Path,
+			Exists: st.Exists,
+		})
+	}
+	return out, nil
+}
+
+// EnsureHostDir 在目标机器上按完整绝对路径创建文件夹（含缺失父级目录）。
+func (a *Adapter) EnsureHostDir(ctx context.Context, dirPath string) error {
+	dirTr, ok := a.tr.(transport.HostDirInspectTransport)
+	if !ok {
+		return i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	}
+	return dirTr.EnsureDirectoryPath(ctx, dirPath)
+}
+
+// CreateComposeProject 在目标机器指定存放目录下写入 compose.yaml 并流式拉取镜像、创建及按需启动 Compose 项目。
+func (a *Adapter) CreateComposeProject(
+	ctx context.Context,
+	req platform.CreateProjectRequest,
+	onProgress func(platform.PullProgress),
+) (*platform.UpdateResult, error) {
+	svcImgs, err := ValidateComposeYAML(req.Content)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ParseComposeServiceNames(req.Content); err != nil {
+		return nil, err
+	}
+	projName := strings.TrimSpace(req.ProjectName)
+	if !IsValidCreateEntityName(projName) {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	rawPath := strings.TrimSpace(req.ComposePath)
+	if rawPath == "" {
+		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
+	}
+	composePath := normalizeComposePosixPath(rawPath)
+	if !strings.HasSuffix(strings.ToLower(composePath), ".yml") && !strings.HasSuffix(strings.ToLower(composePath), ".yaml") {
+		composePath = path.Join(composePath, "compose.yaml")
+	}
+	workDir := posixDirOf(composePath)
+	if workDir == "" || workDir == "/" {
+		return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+
+	execTr, ok := a.tr.(transport.ExecutableTransport)
+	if !ok {
+		return nil, &platform.UpdateError{
+			Code:    "capability_unsupported",
+			Message: i18n.EngineDetail(i18n.MsgDockerNoExec),
+		}
+	}
+
+	emit := func(p platform.PullProgress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+	}
+	emit(platform.PullProgress{
+		Phase:      "precheck",
+		StatusText: "Preparing target directory & checking conflicts",
+		Percent:    0,
+		LogChunk:   fmt.Sprintf("Preparing Compose project %s at %s ...\r\n", projName, composePath),
+	})
+
+	// 检查是否已存在同名 Compose 项目或目标目录正被其他运行中容器占用
+	var existingList []containerSummary
+	if a.getJSON(ctx, "/containers/json?all=1", &existingList) == nil {
+		for _, cs := range existingList {
+			if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
+				return nil, &platform.UpdateError{
+					Code:    "external_conflict",
+					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
+				}
+			}
+		}
+	}
+	if chk, cErr := a.CheckComposeSaveDir(ctx, "", nil, workDir, ""); cErr == nil && chk != nil && chk.ExistKind == "other_running" {
+		return nil, &platform.UpdateError{
+			Code:    "external_conflict",
+			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+		}
+	}
+
+	// 确保项目存放目录已创建
+	if err := a.EnsureHostDir(ctx, workDir); err != nil {
+		return nil, &platform.UpdateError{
+			Code:    "recreate_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, i18n.DetailOf(err)),
+		}
+	}
+
+	fileExistedBefore := false
+	if _, rErr := a.tr.ReadFile(ctx, composePath); rErr == nil {
+		fileExistedBefore = true
+	}
+
+	yamlBytes := []byte(req.Content)
+	if err := execTr.WriteFileAtomic(ctx, composePath, yamlBytes, ""); err != nil {
+		return nil, &platform.UpdateError{
+			Code:    "recreate_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, err.Error()),
+		}
+	}
+	sum := sha256.Sum256(yamlBytes)
+	composeSHA := hex.EncodeToString(sum[:])
+
+	parser := platform.NewComposeStreamParserWithSizes(req.LayerSizes)
+	emit(platform.PullProgress{
+		Phase:      "pulling",
+		StatusText: "Pulling images and creating Compose project",
+		Percent:    5,
+		LogChunk:   "Pulling images and creating Compose project...\r\n",
+	})
+
+	var runErr error
+	pullViaCompose := true
+	if len(req.MirrorPairs) > 0 && len(svcImgs) > 0 {
+		hasCustomMatch := false
+		allConcrete := true
+		for _, ref := range svcImgs {
+			if strings.Contains(ref, "$") {
+				allConcrete = false
+				break
+			}
+			regHost, _, _ := splitImageRegistryAndRepoPath(ref)
+			if regHost != "" && regHost != "docker.io" {
+				for _, mp := range req.MirrorPairs {
+					if NormalizeRegistrySource(mp.Source) == regHost && len(mp.URLs) > 0 {
+						hasCustomMatch = true
+						break
+					}
+				}
+			}
+		}
+		if hasCustomMatch && allConcrete {
+			prePullOK := true
+			seenRef := make(map[string]bool)
+			for _, ref := range svcImgs {
+				if seenRef[ref] {
+					continue
+				}
+				seenRef[ref] = true
+				if _, _, pErr := a.pullImageWithMirrorPairs(ctx, execTr, ref, "", req.LayerSizes, req.MirrorPairs, emit); pErr != nil {
+					prePullOK = false
+					runErr = fmt.Errorf("compose pull: %w", pErr)
+					break
+				}
+			}
+			if prePullOK {
+				pullViaCompose = false
+			}
+		}
+	}
+
+	cfgFiles := []string{composePath}
+	if runErr == nil {
+		if !req.StartAfter {
+			if lcTr, ok := execTr.(transport.ComposeLifecycleTransport); ok {
+				_, runErr = lcTr.ExecComposeProjectNoStart(ctx, workDir, cfgFiles, nil, projName, pullViaCompose, false, nil, func(chunk string) {
+					emit(parser.Feed(chunk))
+				})
+				parser.Flush()
+			} else {
+				_, runErr = execTr.ExecComposeProject(ctx, workDir, cfgFiles, nil, projName, pullViaCompose)
+			}
+		} else if optsTr, ok := execTr.(transport.ComposeProjectOptionsTransport); ok {
+			_, runErr = optsTr.ExecComposeProjectWithOptions(ctx, workDir, cfgFiles, nil, projName, pullViaCompose, false, func(chunk string) {
+				emit(parser.Feed(chunk))
+			})
+			parser.Flush()
+		} else if streamTr, ok := execTr.(transport.StreamingComposeTransport); ok {
+			_, runErr = streamTr.ExecComposeProjectStream(ctx, workDir, cfgFiles, nil, projName, false, func(chunk string) {
+				emit(parser.Feed(chunk))
+			})
+			parser.Flush()
+		} else {
+			out, cErr := execTr.ExecComposeProject(ctx, workDir, cfgFiles, nil, projName, pullViaCompose)
+			runErr = cErr
+			if out != "" {
+				emit(parser.Feed(out + "\r\n"))
+				parser.Flush()
+			}
+		}
+	}
+
+	if runErr != nil {
+		if !fileExistedBefore {
+			if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+				_ = cleanTr.RemoveHostPaths(rctx, []string{composePath})
+				cancel()
+			}
+		}
+		errCode := "recreate_failed"
+		if strings.Contains(strings.ToLower(runErr.Error()), "compose pull:") || strings.Contains(strings.ToLower(runErr.Error()), "pull access denied") || strings.Contains(strings.ToLower(runErr.Error()), "manifest unknown") {
+			errCode = "pull_failed"
+		}
+		return nil, &platform.UpdateError{
+			Code:    errCode,
+			Message: runErr.Error(),
+		}
+	}
+
+	emit(platform.PullProgress{
+		Phase:      "verifying",
+		StatusText: "Verifying created Compose project containers",
+		Percent:    95,
+		LogChunk:   "Verifying created Compose project containers...\r\n",
+	})
+
+	var afterList []containerSummary
+	var firstCID, firstImgID, firstState string
+	if a.getJSON(ctx, "/containers/json?all=1", &afterList) == nil {
+		for _, cs := range afterList {
+			if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
+				firstCID = cs.ID
+				firstState = cs.State
+				var raw map[string]any
+				if a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &raw) == nil {
+					firstImgID, _ = raw["Image"].(string)
+				}
+				break
+			}
+		}
+	}
+
+	emit(platform.PullProgress{
+		Phase:      "done",
+		StatusText: "Compose project created",
+		Percent:    100,
+		LogChunk:   "Compose project created.\r\n",
+	})
+	return &platform.UpdateResult{
+		NewImageID:     firstImgID,
+		NewContainerID: firstCID,
+		ContainerState: firstState,
+		ComposePath:    composePath,
+		ComposeSHA256:  composeSHA,
+	}, nil
+}
+
+// CreateStandaloneContainer 在目标机器上拉取镜像并直接创建独立单容器。
+func (a *Adapter) CreateStandaloneContainer(
+	ctx context.Context,
+	req platform.CreateStandaloneRequest,
+	onProgress func(platform.PullProgress),
+) (*platform.UpdateResult, error) {
+	cName := strings.TrimPrefix(strings.TrimSpace(req.ContainerName), "/")
+	if !IsValidCreateEntityName(cName) {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	imgRef := strings.TrimSpace(req.ImageRef)
+	if imgRef == "" {
+		return nil, i18n.NewEngineError(i18n.MsgComposeInvalidYAML, "missing image")
+	}
+
+	execTr, ok := a.tr.(transport.ExecutableTransport)
+	if !ok {
+		return nil, &platform.UpdateError{
+			Code:    "capability_unsupported",
+			Message: i18n.EngineDetail(i18n.MsgDockerNoExec),
+		}
+	}
+
+	emit := func(p platform.PullProgress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+	}
+
+	var logs []string
+	addLog := func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...)))
+	}
+
+	emit(platform.PullProgress{
+		Phase:      "precheck",
+		StatusText: "Checking container name & host directories",
+		Percent:    0,
+		LogChunk:   fmt.Sprintf("Checking target machine for container %s ...\r\n", cName),
+	})
+
+	var existingList []containerSummary
+	if a.getJSON(ctx, "/containers/json?all=1", &existingList) == nil {
+		for _, cs := range existingList {
+			for _, nm := range cs.Names {
+				if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(nm), "/"), cName) {
+					return nil, &platform.UpdateError{
+						Code:    "external_conflict",
+						Message: i18n.EngineDetail(i18n.MsgCreateNameExists, cName),
+					}
+				}
+			}
+		}
+	}
+
+	emit(platform.PullProgress{
+		Phase:      "pulling",
+		StatusText: "Pulling image " + imgRef,
+		Percent:    2,
+		LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", imgRef),
+	})
+	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairs(ctx, execTr, imgRef, req.RegistryAuthB64, req.LayerSizes, req.MirrorPairs, emit)
+	if err != nil {
+		return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
+	}
+	addLog("image pulled: id=%s digest=%s", shortID(newImageID), newRepoDigest)
+
+	emit(platform.PullProgress{
+		Phase:      "recreating",
+		StatusText: "Creating container " + cName,
+		Percent:    90,
+		LogChunk:   fmt.Sprintf("Creating standalone container %s ...\r\n", cName),
+	})
+
+	netMode := strings.TrimSpace(req.NetworkMode)
+	if netMode == "" {
+		netMode = "bridge"
+	}
+	ports := req.Ports
+	if netMode == "host" || netMode == "none" {
+		ports = nil
+	}
+	envCopy := append([]platform.EnvVar(nil), req.Env...)
+	portsCopy := append([]platform.PortBinding(nil), ports...)
+	volsCopy := append([]platform.VolumeBinding(nil), req.Volumes...)
+	devsCopy := append([]platform.DeviceBinding(nil), req.Devices...)
+	rp := strings.TrimSpace(req.RestartPolicy)
+	user := strings.TrimSpace(req.User)
+	priv := req.Privileged
+	capsCopy := append([]string(nil), req.CapAdd...)
+	hn := strings.TrimSpace(req.Hostname)
+	extraHostsCopy := append([]string(nil), req.ExtraHosts...)
+
+	payload := map[string]any{
+		"Image":      imgRef,
+		"HostConfig": map[string]any{},
+	}
+	applyStandaloneOverrides(payload, nil, &standaloneOverrides{
+		env:           &envCopy,
+		ports:         &portsCopy,
+		volumes:       &volsCopy,
+		devices:       &devsCopy,
+		networkMode:   &netMode,
+		restartPolicy: &rp,
+		user:          &user,
+		privileged:    &priv,
+		capAdd:        &capsCopy,
+		hostname:      &hn,
+		extraHosts:    &extraHostsCopy,
+	})
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: err.Error()}
+	}
+
+	crResp, err := execTr.RequestDocker(ctx, http.MethodPost,
+		"/containers/create?name="+url.QueryEscape(cName),
+		bytes.NewReader(bodyBytes),
+		map[string]string{"Content-Type": "application/json"},
+	)
+	if err != nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerCreateFailed, err.Error())}
+	}
+	if crResp.StatusCode < 200 || crResp.StatusCode >= 300 {
+		msg := readBodyString(crResp.Body)
+		_ = crResp.Body.Close()
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerCreateFailed, dockerHTTPErr(crResp.StatusCode, msg))}
+	}
+	var crRes struct {
+		ID string `json:"Id"`
+	}
+	_ = json.NewDecoder(crResp.Body).Decode(&crRes)
+	_ = crResp.Body.Close()
+	newCID := crRes.ID
+
+	if req.StartAfter {
+		stResp, sErr := execTr.RequestDocker(ctx, http.MethodPost, "/containers/"+url.PathEscape(newCID)+"/start", nil, nil)
+		if sErr != nil {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+			if r, e := execTr.RequestDocker(rctx, http.MethodDelete, "/containers/"+url.PathEscape(newCID)+"?force=1", nil, nil); e == nil {
+				_ = r.Body.Close()
+			}
+			cancel()
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerStartFailed, sErr.Error())}
+		}
+		if stResp.StatusCode >= 300 && stResp.StatusCode != http.StatusNotModified {
+			msg := readBodyString(stResp.Body)
+			_ = stResp.Body.Close()
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+			if r, e := execTr.RequestDocker(rctx, http.MethodDelete, "/containers/"+url.PathEscape(newCID)+"?force=1", nil, nil); e == nil {
+				_ = r.Body.Close()
+			}
+			cancel()
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerStartFailed, dockerHTTPErr(stResp.StatusCode, msg))}
+		}
+		_ = stResp.Body.Close()
+	}
+
+	emit(platform.PullProgress{
+		Phase:      "verifying",
+		StatusText: "Verifying created container state",
+		Percent:    95,
+		LogChunk:   "Verifying created container state...\r\n",
+	})
+
+	res, err := a.verifyUpdatedService(ctx, platform.UpdateRequest{
+		AppName:        cName,
+		ServiceName:    cName,
+		Source:         platform.SourceStandalone,
+		TargetImageRef: imgRef,
+	}, newImageID, newRepoDigest, req.StartAfter)
+	if err != nil {
+		return nil, &platform.UpdateError{Code: "verify_failed", Message: i18n.DetailOf(err)}
+	}
+	res.Logs = logs
+	emit(platform.PullProgress{
+		Phase:      "done",
+		StatusText: "Container created",
+		Percent:    100,
+	})
+	return res, nil
+}

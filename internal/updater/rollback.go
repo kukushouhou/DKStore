@@ -459,24 +459,28 @@ func (s *Service) RetryJob(ctx context.Context, jobID string, lang i18n.Lang) (*
 	var (
 		orig                     Job
 		oldTagsJSON, tgtTagsJSON string
+		createPayloadJSON        string
 		eligibleInt              int
 	)
 	err := s.st.DB.QueryRowContext(ctx, `
 		SELECT id, kind, host_id, host_name, app_key, app_name, service_key, service_name, source,
 		       status, old_image_ref, COALESCE(old_image_id,''), COALESCE(old_repo_digest,''), COALESCE(old_version,''), COALESCE(old_resolved_tag,''), COALESCE(old_matched_tags_json,''),
 		       target_image_ref, COALESCE(target_repo_digest,''), COALESCE(target_version,''), COALESCE(target_resolved_tag,''), COALESCE(target_matched_tags_json,''),
-		       rollback_eligible, COALESCE(rollback_ref,''), COALESCE(rollback_reason,'')
+		       rollback_eligible, COALESCE(rollback_ref,''), COALESCE(rollback_reason,''), COALESCE(create_payload_json,'')
 		FROM update_job WHERE id=?`, jobID).Scan(
 		&orig.ID, &orig.Kind, &orig.HostID, &orig.HostName, &orig.AppKey, &orig.AppName, &orig.ServiceKey, &orig.ServiceName, &orig.Source,
 		&orig.Status, &orig.OldImageRef, &orig.OldImageID, &orig.OldRepoDigest, &orig.OldVersion, &orig.OldResolvedTag, &oldTagsJSON,
 		&orig.TargetImageRef, &orig.TargetRepoDigest, &orig.TargetVersion, &orig.TargetResolvedTag, &tgtTagsJSON,
-		&eligibleInt, &orig.RollbackRef, &orig.RollbackReason,
+		&eligibleInt, &orig.RollbackRef, &orig.RollbackReason, &createPayloadJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, jobID)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if orig.Kind == "create" {
+		return s.retryCreateJob(ctx, orig, createPayloadJSON, lang)
 	}
 	orig.RollbackEligible = eligibleInt == 1
 	if oldTagsJSON != "" {

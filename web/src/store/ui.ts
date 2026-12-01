@@ -116,6 +116,8 @@ interface UIState {
   queueCollapsed: boolean
   activeLogJobId: string | null
   activeMirrorHostId: string | null
+  createModalOpen: boolean
+  createInitialHostId: string | null
   setThemeMode: (m: ThemeMode) => void
   setLocale: (l: Locale) => void
   setProgressStyle: (style: ProgressStyle) => void
@@ -124,6 +126,8 @@ interface UIState {
   toggleQueueCollapsed: () => void
   setActiveLogJobId: (jobId: string | null) => void
   setActiveMirrorHostId: (hostId: string | null) => void
+  openCreateModal: (hostId?: string | null) => void
+  closeCreateModal: () => void
   dismissQueueJob: (jobId: string) => void
   clearFinishedQueueJobs: () => void
   clearJobsByScope: (scope: 'failed' | 'all') => void
@@ -141,6 +145,8 @@ export const useUIStore = create<UIState>((set) => ({
   queueCollapsed: false,
   activeLogJobId: null,
   activeMirrorHostId: null,
+  createModalOpen: false,
+  createInitialHostId: null,
   setThemeMode: (m) => {
     localStorage.setItem('dkstore.theme', m)
     set({ themeMode: m })
@@ -158,6 +164,10 @@ export const useUIStore = create<UIState>((set) => ({
   toggleQueueCollapsed: () => set((s) => ({ queueCollapsed: !s.queueCollapsed })),
   setActiveLogJobId: (jobId) => set({ activeLogJobId: jobId }),
   setActiveMirrorHostId: (hostId) => set({ activeMirrorHostId: hostId }),
+  openCreateModal: (hostId) =>
+    set({ createModalOpen: true, createInitialHostId: hostId ?? null }),
+  closeCreateModal: () =>
+    set({ createModalOpen: false, createInitialHostId: null }),
   dismissQueueJob: (jobId) =>
     set((s) => {
       if (!s.updateQueueJobs[jobId]) return s

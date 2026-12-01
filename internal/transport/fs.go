@@ -49,6 +49,66 @@ type HostFSTransport interface {
 	CreateDirectory(ctx context.Context, dirPath string) error
 }
 
+// DirExistState 描述目标主机上单个目录路径的存在状态。
+type DirExistState struct {
+	Path   string `json:"path"`
+	Exists bool   `json:"exists"`
+}
+
+// HostDirInspectTransport 扩展 HostFSTransport，支持批量检查挂载目录是否存在及按完整绝对路径创建多级目录。
+type HostDirInspectTransport interface {
+	HostFSTransport
+	CheckDirectories(ctx context.Context, paths []string) ([]DirExistState, error)
+	EnsureDirectoryPath(ctx context.Context, dirPath string) error
+}
+
+func isForbiddenCreateDir(p string) bool {
+	clean := normalizePosixDir(p)
+	if clean == "/" || isPseudoReadOnlyDir(clean) {
+		return true
+	}
+	for _, sys := range []string{"/bin", "/boot", "/etc", "/lib", "/lib32", "/lib64", "/run", "/sbin", "/usr", "/var/run", "/var/lock", "/var/packages"} {
+		if clean == sys || strings.HasPrefix(clean, sys+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateFullCreateDirPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	// 兼容本机 Windows 盘符绝对路径（开发/测试环境）
+	normSlash := strings.ReplaceAll(trimmed, "\\", "/")
+	if len(normSlash) >= 3 && normSlash[1] == ':' && normSlash[2] == '/' {
+		cleanWin := normSlash[:2] + path.Clean(normSlash[2:])
+		if cleanWin == normSlash[:2]+"/" {
+			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+		}
+		for _, seg := range strings.Split(strings.TrimPrefix(cleanWin[2:], "/"), "/") {
+			if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\r\n\t:*?\"<>|") {
+				return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+			}
+		}
+		return cleanWin, nil
+	}
+	if !strings.HasPrefix(normSlash, "/") {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	clean := normalizePosixDir(normSlash)
+	if isForbiddenCreateDir(clean) {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\r\n\t:") {
+			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+		}
+	}
+	return clean, nil
+}
+
 func normalizePosixDir(raw string) string {
 	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
 	if s == "" {
@@ -179,6 +239,32 @@ func (l *LocalTransport) CreateDirectory(_ context.Context, dirPath string) erro
 		return i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	return os.MkdirAll(clean, 0o755)
+}
+
+// CheckDirectories 批量检测本机挂载路径（目录、普通文件或 Socket）是否已存在。
+func (l *LocalTransport) CheckDirectories(_ context.Context, paths []string) ([]DirExistState, error) {
+	out := make([]DirExistState, 0, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		_, err := os.Stat(p)
+		out = append(out, DirExistState{
+			Path:   p,
+			Exists: err == nil,
+		})
+	}
+	return out, nil
+}
+
+// EnsureDirectoryPath 按完整绝对路径在本机创建目录（含缺失的中间父级目录）。
+func (l *LocalTransport) EnsureDirectoryPath(_ context.Context, dirPath string) error {
+	clean, err := validateFullCreateDirPath(dirPath)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(filepath.FromSlash(clean), 0o755)
 }
 
 func (t *SSHTransport) runHostProbeWithSudoFallback(ctx context.Context, script string, escalate func(out string, err error) bool) (string, error) {
@@ -355,6 +441,93 @@ func (t *SSHTransport) CreateDirectory(ctx context.Context, dirPath string) erro
 	base := path.Base(clean)
 	if !IsSafeDirSegment(base) {
 		return i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	if err := t.ensureClient(ctx); err != nil {
+		return err
+	}
+	cmd := "mkdir -p -- " + shellQuote(clean)
+	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(cmd), nil)
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%w (%s)", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+// CheckDirectories 批量检测远端主机上指定目录路径是否已存在（必要时自动尝试 sudo 探测受限父目录）。
+func (t *SSHTransport) CheckDirectories(ctx context.Context, paths []string) ([]DirExistState, error) {
+	var cleaned []string
+	var origs []string
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" || strings.ContainsRune(p, 0) {
+			continue
+		}
+		origs = append(origs, p)
+		cleaned = append(cleaned, normalizePosixDir(p))
+	}
+	if len(cleaned) == 0 {
+		return []DirExistState{}, nil
+	}
+	if err := t.ensureClient(ctx); err != nil {
+		return nil, err
+	}
+
+	var sb strings.Builder
+	for i, cp := range cleaned {
+		fmt.Fprintf(&sb, "if [ -e %s ]; then printf '%d\\t1\\n'; else printf '%d\\t0\\n'; fi\n", shellQuote(cp), i, i)
+	}
+	parseOut := func(raw string) (map[int]bool, bool) {
+		res := make(map[int]bool, len(cleaned))
+		for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+			idxStr, valStr, ok := strings.Cut(strings.TrimSpace(line), "\t")
+			if !ok {
+				continue
+			}
+			var idx int
+			if _, sErr := fmt.Sscanf(idxStr, "%d", &idx); sErr == nil {
+				res[idx] = valStr == "1"
+			}
+		}
+		return res, len(res) == len(cleaned)
+	}
+
+	outStr, err := t.runHostProbeWithSudoFallback(ctx, sb.String(), func(s string, e error) bool {
+		if e != nil {
+			return true
+		}
+		m, ok := parseOut(s)
+		if !ok {
+			return true
+		}
+		for _, exists := range m {
+			if !exists {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, err
+	}
+	m, _ := parseOut(outStr)
+	out := make([]DirExistState, len(origs))
+	for i, orig := range origs {
+		out[i] = DirExistState{
+			Path:   orig,
+			Exists: m[i],
+		}
+	}
+	return out, nil
+}
+
+// EnsureDirectoryPath 按完整绝对路径在远端主机创建多级文件夹（支持自动 sudo 提权）。
+func (t *SSHTransport) EnsureDirectoryPath(ctx context.Context, dirPath string) error {
+	clean, err := validateFullCreateDirPath(dirPath)
+	if err != nil {
+		return err
 	}
 	if err := t.ensureClient(ctx); err != nil {
 		return err

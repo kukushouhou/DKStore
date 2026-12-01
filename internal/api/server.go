@@ -93,6 +93,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/apps/compose-check-dir", s.requireAuth(s.handleCheckAppComposeDir))
 	mux.HandleFunc("POST /api/v1/apps/compose-update", s.requireAuth(s.handleUpdateAppCompose))
 	mux.HandleFunc("PUT /api/v1/apps/compose", s.requireAuth(s.handleUpdateAppCompose))
+	mux.HandleFunc("POST /api/v1/apps/create-compose", s.requireAuth(s.handleCreateAppCompose))
+	mux.HandleFunc("POST /api/v1/apps/create-standalone", s.requireAuth(s.handleCreateAppStandalone))
+	mux.HandleFunc("GET /api/v1/create/search-repos", s.requireAuth(s.handleCreateSearchRepos))
+	mux.HandleFunc("GET /api/v1/create/resolve-tag", s.requireAuth(s.handleCreateResolveTag))
+	mux.HandleFunc("GET /api/v1/create/tags", s.requireAuth(s.handleCreateSearchTags))
+	mux.HandleFunc("GET /api/v1/create/image-defaults", s.requireAuth(s.handleCreateImageDefaults))
 	mux.HandleFunc("GET /api/v1/apps/delete-preview", s.requireAuth(s.handlePreviewDeleteApp))
 	mux.HandleFunc("POST /api/v1/apps/delete-preview", s.requireAuth(s.handlePreviewDeleteApp))
 	mux.HandleFunc("POST /api/v1/apps/delete", s.requireAuth(s.handleDeleteApp))
@@ -120,6 +126,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/hosts/{id}/mirrors", s.requireAuth(s.handleSaveHostMirrors))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/mirrors/test", s.requireAuth(s.handleTestHostMirrors))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/mirrors/search", s.requireAuth(s.handleSearchHostMirrorRepos))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/create-env", s.requireAuth(s.handleGetHostCreateEnv))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/check-ports", s.requireAuth(s.handleCheckHostPorts))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/check-dirs", s.requireAuth(s.handleCheckHostDirs))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/mkdir", s.requireAuth(s.handleCreateHostDirs))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/dirs", s.requireAuth(s.handleListHostDirs))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/sub-mkdir", s.requireAuth(s.handleCreateHostSubDir))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/check-compose-dir", s.requireAuth(s.handleCheckHostComposeDir))
 	mux.HandleFunc("POST /api/v1/hosts/test", s.requireAuth(s.handleTestHost))
 	mux.HandleFunc("POST /api/v1/hosts/keygen", s.requireAuth(s.handleKeygen))
 
@@ -335,6 +348,17 @@ func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, s.langOf(r), http.StatusInternalServerError, "db_error", err.Error())
 		return
+	}
+	if card == nil && s.d.Hosts != nil && s.d.Updater != nil {
+		if hosts, hErr := s.d.Hosts.List(r.Context()); hErr == nil {
+			for _, h := range hosts {
+				if h.ID != "" && strings.HasPrefix(key, h.ID) {
+					s.d.Updater.SyncHostInventory(r.Context(), h.ID)
+					card, _ = s.d.Checker.GetApp(r.Context(), key, s.langOf(r))
+					break
+				}
+			}
+		}
 	}
 	if card == nil {
 		writeError(w, s.langOf(r), http.StatusNotFound, "not_found", "")

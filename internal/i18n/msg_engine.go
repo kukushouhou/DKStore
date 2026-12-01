@@ -33,6 +33,10 @@ const (
 	MsgComposeTargetInUse     = "compose.target_in_use"    // 目标目录正被其他运行中容器占用
 	MsgDeleteAppNotFound     = "delete.app_not_found"     // 未找到目标应用: %s
 	MsgDeleteUnsupported     = "delete.unsupported"       // 当前设备连接方式不支持删除操作
+	MsgCreateNameExists      = "create.name_exists"       // 目标机器已存在同名容器或项目: %s
+	MsgCreateMissingPath     = "create.missing_path"      // 未填写目标机器存放文件夹
+	MsgCreateInvalidName     = "create.invalid_name"      // 名称不合法
+	MsgCreateMissingBindDir  = "create.missing_bind_dir"  // 目标机器尚无此文件夹: %s
 
 	// Docker 引擎更新执行（platform/docker）
 	MsgDockerContainerNotFound = "docker.container_not_found" // 未找到目标服务容器 (%s/%s)
@@ -104,6 +108,10 @@ var engineMessages = map[string][2]string{
 	MsgComposeTargetInUse:     {"该文件夹下的配置文件正被运行中的容器（%s）使用，不能覆盖", "The configuration file in this folder is currently in use by running container(s) (%s) and cannot be overwritten"},
 	MsgDeleteAppNotFound:      {"未找到目标容器或项目：%s", "Target container or project not found: %s"},
 	MsgDeleteUnsupported:     {"当前设备的连接方式暂不支持执行删除操作", "The current connection mode of this device does not support deletion"},
+	MsgCreateNameExists:      {"目标机器已存在同名容器或项目（%s），请更换名称", "A container or project named %s already exists on the target machine; please choose another name"},
+	MsgCreateMissingPath:     {"请选择目标机器存放文件夹（保存 compose.yaml）", "Please select a project folder on the target machine (to save compose.yaml)"},
+	MsgCreateInvalidName:     {"名称不合法，请以字母或数字开头，仅使用英文字母、数字、连字符、下划线或圆点", "Invalid name; start with a letter or digit and use only letters, digits, hyphens, underscores, or dots"},
+	MsgCreateMissingBindDir:  {"目标机器尚无此文件夹（%s），请先在挂载目录栏点击创建文件夹", "Folder %s does not exist on the target machine; please create it in the Volume Mounts section first"},
 
 	MsgDockerContainerNotFound: {"未找到目标服务容器（%s/%s）", "Target service container not found (%s/%s)"},
 	MsgDockerNoContainerName:   {"无法读取原容器名称", "Unable to read the original container name"},
