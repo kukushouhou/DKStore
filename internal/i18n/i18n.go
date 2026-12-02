@@ -69,9 +69,9 @@ func FormatReasonWithRole(lang Lang, reason, dbName, roleKind, fromVer, toVer st
 		return fmt.Sprintf("跨大版本升级（%s → %s），建议先查看新版更新说明。", fromVer, toVer)
 	case "zero_minor_bump":
 		if lang == EnUS {
-			return fmt.Sprintf("0.x minor version upgrade (%s → %s) may include breaking changes. Please check the release notes before updating.", fromVer, toVer)
+			return fmt.Sprintf("Early-stage minor version upgrade (%s → %s) may include breaking changes. Please check the release notes before updating.", fromVer, toVer)
 		}
-		return fmt.Sprintf("0.x 阶段跨中版本更新（%s → %s），可能包含较大变动，建议先查看新版更新说明。", fromVer, toVer)
+		return fmt.Sprintf("早期阶段跨中版本更新（%s → %s），可能包含较大变动，建议先查看新版更新说明。", fromVer, toVer)
 	case "database", "database_suspected":
 		switch roleKind {
 		case "mq":
@@ -150,7 +150,7 @@ func FormatHint(lang Lang, hint string) string {
 		return fmt.Sprintf("当前大版本内另有更新：%s", val)
 	case "in_minor_series_update":
 		if lang == EnUS {
-			return fmt.Sprintf("Patch update within current 0.x minor series is also available: %s", val)
+			return fmt.Sprintf("Patch update within current minor version is also available: %s", val)
 		}
 		return fmt.Sprintf("当前中版本内另有小版本更新：%s", val)
 	case "higher_tag":

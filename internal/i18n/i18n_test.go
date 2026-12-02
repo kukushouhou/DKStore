@@ -36,10 +36,10 @@ func TestNormalizeAndFormat(t *testing.T) {
 
 	zhZero := FormatReason(ZhCN, "zero_minor_bump", "", "0.8.5", "0.9.0")
 	enZero := FormatReason(EnUS, "zero_minor_bump", "", "0.8.5", "0.9.0")
-	if !strings.Contains(zhZero, "0.x 阶段跨中版本更新") || strings.Contains(zhZero, "跨大版本") {
+	if !strings.Contains(zhZero, "早期阶段跨中版本更新") || strings.Contains(zhZero, "跨大版本") || strings.Contains(zhZero, "0.x") {
 		t.Fatalf("unexpected zh zero_minor_bump: %q", zhZero)
 	}
-	if !strings.Contains(enZero, "0.x minor version upgrade") {
+	if !strings.Contains(enZero, "Early-stage minor version upgrade") || strings.Contains(enZero, "0.x") {
 		t.Fatalf("unexpected en zero_minor_bump: %q", enZero)
 	}
 	if got := FormatHint(ZhCN, "in_minor_series_update:0.8.7"); !strings.Contains(got, "当前中版本内另有小版本更新：0.8.7") {
