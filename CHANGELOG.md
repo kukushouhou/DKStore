@@ -6,6 +6,26 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v1.0.0-beta.3] - 2026-12-03
+
+### 新功能
+- **多渠道通知管理与自动检查设置**：重构设置页「自动检查与通知渠道」卡片并统一设置页全部卡片标题图标，后台自动检查频率改为分段点选立即生效；新增支持同时添加并独立启停多个通知渠道，完整支持 Bark（含内置铃声搜索、手机导入铃声、通知级别、分组与图标）、ntfy、Gotify、Telegram Bot（支持自定义 API 地址）、Server酱（兼容 Turbo 与 Server酱³）、PushPlus、企业微信机器人、钉钉机器人（支持加签密钥）、飞书机器人（支持签名校验）及自定义 HTTP 推送（支持请求方法、参数、请求头与正文模板），渠道凭据加密保存且支持不保存直接发送草稿测试（旧版已配推送渠道自动迁移） ([`d1880ce`](https://github.com/kukushouhou/DKStore/commit/d1880ce), [`a4f713e`](https://github.com/kukushouhou/DKStore/commit/a4f713e))
+- **版本更新卡片排布与设置收起展开**：设置页「DKStore 版本更新」改为按「当前版本 / 版本状态 / 更新策略」分列展示，默认收起更新配置表单（点击右上角「更新设置」按需展开，保存后自动收起，离线更新包上传入口移入展开面板）；升级进度改为沿卡片外框顺时针走满一圈，并在右侧实时显示当前阶段与已下载大小 ([`4b47986`](https://github.com/kukushouhou/DKStore/commit/4b47986))
+
+### 问题修复
+- **自更新进度条色差与 100% 显示不满格修复**：修复点击「立即更新」后进度条半截悬空、出现两截色差，以及进入平滑重启阶段已显示 `100%` 但进度条未填满的问题 ([`4b47986`](https://github.com/kukushouhou/DKStore/commit/4b47986))
+- **谨慎更新提示文案与确认弹窗版本展示优化**：移除早期跨中版本、跨大版本及数据库跨系列升级提示句中拼接的括号版本号，统一改为通顺纯文字说明（如「早期阶段跨中版本更新可能包含较大变动，建议先查看新版更新说明。」），并在谨慎更新确认弹窗顶部以独立版本标签行清晰展示应用名称与起止版本号 ([`9ec9c3c`](https://github.com/kukushouhou/DKStore/commit/9ec9c3c), [`ae78ae5`](https://github.com/kukushouhou/DKStore/commit/ae78ae5))
+
+---
+
+### Features
+- **Multi-Channel Notifications & Auto-Check Settings**: Redesigned the `Auto Check & Notification Channels` card on the Settings page and unified header icons across all Settings cards, featuring instant-save segmented check intervals and multi-channel management (independent enable/disable, test, edit, delete, encrypted credential storage, draft test without saving, and automatic migration from legacy single-channel settings), supporting Bark (built-in & phone-imported sounds, interruption level, group, and icon), ntfy, Gotify, Telegram Bot (custom API base URL), ServerChan (Turbo & v3), PushPlus, WeCom Bot, DingTalk Bot (HMAC signing), Feishu Bot (signature check), and Custom HTTP (method, parameters, query params, headers, and body templates) ([`d1880ce`](https://github.com/kukushouhou/DKStore/commit/d1880ce), [`a4f713e`](https://github.com/kukushouhou/DKStore/commit/a4f713e))
+- **Version Update Card Layout & Collapsible Settings**: Redesigned the `DKStore Version Update` card on the Settings page with aligned `Current Version / Status / Update Policy` columns and collapsed configuration fields by default (expandable via `Update Settings` in the top-right corner with auto-collapse on save and offline package upload inside the panel); upgrade progress now traces clockwise around the card border alongside live phase and download size readouts ([`4b47986`](https://github.com/kukushouhou/DKStore/commit/4b47986))
+
+### Fixes
+- **Self-Update Progress Bar Color Split & Incomplete 100% Fill Fix**: Fixed the self-update progress bar floating half-width with a two-tone color split and failing to fill completely when reaching `100%` during smooth restart ([`4b47986`](https://github.com/kukushouhou/DKStore/commit/4b47986))
+- **Caution Update Copy & Confirmation Modal Version Display**: Removed parenthetical version strings from early-stage minor, major, and cross-series database upgrade notices in favor of clean plain-language messages, and added a dedicated header row in the caution confirmation modal displaying the app name alongside source and target version badges ([`9ec9c3c`](https://github.com/kukushouhou/DKStore/commit/9ec9c3c), [`ae78ae5`](https://github.com/kukushouhou/DKStore/commit/ae78ae5))
+
 ## [v1.0.0-beta.2] - 2026-12-02
 
 ### 问题修复
