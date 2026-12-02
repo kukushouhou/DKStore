@@ -166,6 +166,7 @@ export default function ComposeSaveLocationBar({
                     }
                   }}
                   style={{
+                    boxSizing: 'border-box',
                     height: '100%',
                     padding: '8px 12px',
                     borderRadius: token.borderRadius,
@@ -227,6 +228,7 @@ export default function ComposeSaveLocationBar({
                   }
                 }}
                 style={{
+                  boxSizing: 'border-box',
                   height: '100%',
                   padding: '8px 12px',
                   borderRadius: token.borderRadius,

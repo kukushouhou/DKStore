@@ -1,16 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
-  AutoComplete,
   Button,
-  Col,
   Empty,
   Flex,
   Grid,
   Input,
   Modal,
   Progress,
-  Row,
   Space,
   Spin,
   Tag,
@@ -24,11 +21,11 @@ import {
   CheckOutlined,
   CloseCircleFilled,
   CloseOutlined,
+  DownOutlined,
   FolderOpenOutlined,
   LoadingOutlined,
   PlusOutlined,
   SearchOutlined,
-  StarOutlined,
   SyncOutlined,
 } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -259,20 +256,25 @@ function CreateContainerModalBody({
 
   const [searchResults, setSearchResults] = useState<PublicRepoSearchItem[]>([])
   const [searchingRepos, setSearchingRepos] = useState(false)
-  const [hideSearchPanel, setHideSearchPanel] = useState(false)
+  const pickedFromListRef = useRef(false)
 
   const [selectedTag, setSelectedTag] = useState('')
+  const [tagDropdownOpen, setTagDropdownOpen] = useState(false)
   const [resolvingTag, setResolvingTag] = useState(false)
   const [resolvedHint, setResolvedHint] = useState('')
   const [tagPool, setTagPool] = useState<string[]>([])
   const [tagSearchLoading, setTagSearchLoading] = useState(false)
   const lastResolvedRepoRef = useRef<string>('')
 
-  // 在线公开仓库搜索防抖
+  // 在线公开仓库搜索防抖（点击候选行切换已选仓库时保留当前候选列表不重搜闪烁）
   useEffect(() => {
-    if (sourceKind !== 'image' || parsedImageInput.explicitTag || hideSearchPanel) {
+    if (sourceKind !== 'image' || parsedImageInput.explicitTag) {
       setSearchResults([])
       setSearchingRepos(false)
+      return
+    }
+    if (pickedFromListRef.current) {
+      pickedFromListRef.current = false
       return
     }
     const q = parsedImageInput.repo.trim()
@@ -299,7 +301,7 @@ function CreateContainerModalBody({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [hideSearchPanel, parsedImageInput.explicitTag, parsedImageInput.repo, selectedHostId, sourceKind])
+  }, [parsedImageInput.explicitTag, parsedImageInput.repo, selectedHostId, sourceKind])
 
   // 当输入镜像名但未指定 :tag 时，自动探测 :latest 是否存在，不存在则选最新正式版（绝不提前硬编码填入 latest）
   useEffect(() => {
@@ -1144,53 +1146,68 @@ function CreateContainerModalBody({
                 </Button>
               </Empty>
             ) : (
-              <Row gutter={[12, 12]}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: screens.md ? 'repeat(2, minmax(0, 1fr))' : 'minmax(0, 1fr)',
+                  gap: 12,
+                }}
+              >
                 {hosts.map((h) => {
                   const offline = h.status === 'offline'
                   return (
-                    <Col key={h.id} xs={24} md={12}>
-                      <div style={{ opacity: offline ? 0.55 : 1, height: '100%' }}>
-                        <HostCard
-                          host={h}
-                          metric={metricsMap.get(h.id)}
-                          mode="small"
-                          selected={selectedHostId === h.id}
-                          onSelect={() => {
-                            if (!offline) setSelectedHostId(h.id)
-                          }}
-                        />
-                      </div>
-                    </Col>
+                    <div key={h.id} style={{ minWidth: 0 }}>
+                      <HostCard
+                        host={h}
+                        metric={metricsMap.get(h.id)}
+                        mode="small"
+                        selected={selectedHostId === h.id}
+                        onSelect={() => {
+                          if (!offline) setSelectedHostId(h.id)
+                        }}
+                      />
+                    </div>
                   )
                 })}
-              </Row>
+              </div>
             )}
 
             <Flex
-              justify="flex-end"
+              justify="space-between"
+              align="center"
               gap={8}
               style={{
                 paddingTop: 12,
                 borderTop: `1px solid ${token.colorSplit}`,
               }}
             >
-              <Button onClick={onClose}>{t.createContainer.cancelBtn}</Button>
-              <Button
-                type="primary"
-                disabled={!selectedHostId || onlineHosts.length === 0}
-                onClick={advanceFromStep1}
-              >
-                {t.createContainer.nextBtn}
-              </Button>
+              <Typography.Text type="secondary" ellipsis style={{ fontSize: 13 }}>
+                {selectedHost ? (
+                  <>
+                    <span>{t.createContainer.targetMachineLabel}</span>
+                    <Typography.Text strong>{selectedHost.name}</Typography.Text>
+                  </>
+                ) : null}
+              </Typography.Text>
+              <Space size={8} style={{ flexShrink: 0 }}>
+                <Button onClick={onClose}>{t.createContainer.cancelBtn}</Button>
+                <Button
+                  type="primary"
+                  disabled={!selectedHostId || onlineHosts.length === 0}
+                  onClick={advanceFromStep1}
+                >
+                  {t.createContainer.nextBtn}
+                </Button>
+              </Space>
             </Flex>
           </Flex>
         )}
 
-        {/* 第 2 步：镜像来源 */}
+        {/* 第 2 步：镜像来源（严格对齐 v26 定稿：首行镜像输入 + 右侧同行版本胶囊，下方展开标签面板，最下方在线仓库候选） */}
         {step === 2 && (
-          <Flex vertical gap={14}>
+          <Flex vertical gap={12}>
             <Flex align="center" justify="space-between" wrap="wrap" gap={8}>
-              <Typography.Text strong style={{ fontSize: 14 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                 {t.createContainer.step2Heading}
               </Typography.Text>
               {rawSource.trim() && (
@@ -1204,27 +1221,152 @@ function CreateContainerModalBody({
               )}
             </Flex>
 
-            <Input.TextArea
-              value={rawSource}
-              onChange={(e) => {
-                setRawSource(e.target.value)
-                setHideSearchPanel(false)
-              }}
-              autoSize={{ minRows: 2, maxRows: 8 }}
-              placeholder={t.createContainer.step2Placeholder}
-              style={{
-                fontFamily:
-                  sourceKind === 'compose' || sourceKind === 'docker_run'
-                    ? token.fontFamilyCode
-                    : undefined,
-                fontSize: 13,
-              }}
-            />
+            {/* 首行：镜像输入与版本按钮左右同行并排（粘贴多行命令或 YAML 时左侧自动多行展开） */}
+            <Flex gap={8} align="flex-start" wrap={screens.xs ? 'wrap' : 'nowrap'}>
+              <Input.TextArea
+                value={rawSource}
+                onChange={(e) => {
+                  pickedFromListRef.current = false
+                  setRawSource(e.target.value)
+                }}
+                autoSize={{
+                  minRows: sourceKind === 'image' && !rawSource.includes('\n') ? 1 : 3,
+                  maxRows: 8,
+                }}
+                placeholder={t.createContainer.step2Placeholder}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontFamily: token.fontFamilyCode,
+                  fontSize: 13,
+                }}
+              />
 
-            {/* 在线公开仓库搜索候选列表（超时或无结果时静默不展示，零报错打扰） */}
+              {sourceKind === 'image' && Boolean(parsedImageInput.repo) && (
+                <Button
+                  onClick={() => {
+                    const nextOpen = !tagDropdownOpen
+                    setTagDropdownOpen(nextOpen)
+                    if (nextOpen) {
+                      triggerRemoteTagSearch('')
+                    }
+                  }}
+                  style={{
+                    flexShrink: 0,
+                    fontFamily: token.fontFamilyCode,
+                    fontSize: 13,
+                    borderColor: tagDropdownOpen ? token.colorPrimary : undefined,
+                  }}
+                >
+                  <Space size={6}>
+                    {resolvingTag && !(parsedImageInput.explicitTag || selectedTag) ? (
+                      <>
+                        <LoadingOutlined style={{ color: token.colorPrimary, fontSize: 12 }} />
+                        <span>{t.createContainer.resolvingLatestText}</span>
+                      </>
+                    ) : (
+                      <>
+                        <span style={{ color: token.colorTextSecondary }}>
+                          {t.createContainer.versionBtnPrefix}
+                        </span>
+                        <Typography.Text strong style={{ fontFamily: token.fontFamilyCode }}>
+                          {parsedImageInput.explicitTag || selectedTag || 'latest'}
+                        </Typography.Text>
+                        <DownOutlined
+                          style={{
+                            fontSize: 10,
+                            color: token.colorTextTertiary,
+                            transform: tagDropdownOpen ? 'rotate(180deg)' : undefined,
+                            transition: 'transform 0.15s ease',
+                          }}
+                        />
+                      </>
+                    )}
+                  </Space>
+                </Button>
+              )}
+            </Flex>
+
+            {/* 点击右侧版本按钮时，紧贴在首行正下方展开手动版本输入与快捷标签胶囊 */}
+            {sourceKind === 'image' && Boolean(parsedImageInput.repo) && tagDropdownOpen && (
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: token.borderRadiusLG,
+                  border: `1px solid ${token.colorPrimary}`,
+                  background: token.colorFillAlter,
+                }}
+              >
+                <Flex vertical gap={8}>
+                  {resolvedHint && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {resolvedHint}
+                    </Typography.Text>
+                  )}
+                  <Input
+                    value={parsedImageInput.explicitTag || selectedTag}
+                    placeholder={t.createContainer.tagSelectPlaceholder}
+                    suffix={tagSearchLoading ? <LoadingOutlined /> : undefined}
+                    style={{ fontFamily: token.fontFamilyCode, fontSize: 13 }}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      if (parsedImageInput.explicitTag) {
+                        setRawSource(`${parsedImageInput.repo}:${val}`)
+                      } else {
+                        setSelectedTag(val)
+                      }
+                      triggerRemoteTagSearch(val)
+                    }}
+                  />
+                  {tagPool.length > 0 && (
+                    <Flex
+                      wrap="wrap"
+                      gap={6}
+                      style={{ maxHeight: 132, overflowY: 'auto', paddingTop: 2 }}
+                    >
+                      {tagPool.map((tg) => {
+                        const curTag = parsedImageInput.explicitTag || selectedTag
+                        const isPicked = curTag === tg
+                        return (
+                          <Button
+                            key={tg}
+                            size="small"
+                            type={isPicked ? 'primary' : 'default'}
+                            onClick={() => {
+                              if (parsedImageInput.explicitTag) {
+                                setRawSource(`${parsedImageInput.repo}:${tg}`)
+                              } else {
+                                setSelectedTag(tg)
+                              }
+                              setTagDropdownOpen(false)
+                            }}
+                            style={{ fontFamily: token.fontFamilyCode, fontSize: 12 }}
+                          >
+                            {tg}
+                          </Button>
+                        )
+                      })}
+                    </Flex>
+                  )}
+                </Flex>
+              </div>
+            )}
+
+            {/* 未展开面板但自动回退匹配了非 latest 正式版时，紧跟首行下方显示一行轻量提示 */}
+            {sourceKind === 'image' &&
+              Boolean(parsedImageInput.repo) &&
+              !tagDropdownOpen &&
+              !resolvingTag &&
+              resolvedHint &&
+              (parsedImageInput.explicitTag || selectedTag) !== 'latest' && (
+                <Typography.Text type="secondary" style={{ fontSize: 12, marginTop: -4 }}>
+                  {resolvedHint}
+                </Typography.Text>
+              )}
+
+            {/* 最下方：在线公开仓库搜索候选列表（右侧显示 已选 / 选择） */}
             {sourceKind === 'image' &&
               !parsedImageInput.explicitTag &&
-              !hideSearchPanel &&
               (searchingRepos || searchResults.length > 0) && (
                 <div
                   style={{
@@ -1264,8 +1406,8 @@ function CreateContainerModalBody({
                           tabIndex={0}
                           onClick={() => {
                             lastResolvedRepoRef.current = ''
+                            pickedFromListRef.current = true
                             setRawSource(item.repo)
-                            setHideSearchPanel(true)
                             if (!entityNameDirty) {
                               setEntityName(deriveEntityNameFromImage(item.repo))
                             }
@@ -1274,124 +1416,81 @@ function CreateContainerModalBody({
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault()
                               lastResolvedRepoRef.current = ''
+                              pickedFromListRef.current = true
                               setRawSource(item.repo)
-                              setHideSearchPanel(true)
                               if (!entityNameDirty) {
                                 setEntityName(deriveEntityNameFromImage(item.repo))
                               }
                             }
                           }}
                           style={{
-                            padding: '8px 12px',
+                            padding: '9px 14px',
                             cursor: 'pointer',
-                            background: active ? token.colorPrimaryBg : 'transparent',
+                            background: active ? token.colorFillAlter : 'transparent',
                             borderBottom:
                               idx === searchResults.length - 1
                                 ? 'none'
                                 : `1px solid ${token.colorBorderSecondary}`,
                           }}
                         >
-                          <Flex align="center" justify="space-between" gap={8}>
-                            <Space size={6} wrap>
-                              <Typography.Text
-                                strong
-                                style={{ fontFamily: token.fontFamilyCode, fontSize: 13 }}
-                              >
-                                {item.repo}
-                              </Typography.Text>
-                              {item.official && (
-                                <Tag
-                                  color="blue"
-                                  variant="filled"
-                                  style={{ margin: 0, fontSize: 11, lineHeight: '18px' }}
+                          <Flex align="center" justify="space-between" gap={12}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <Space size={8} wrap>
+                                <Typography.Text
+                                  strong
+                                  style={{
+                                    fontFamily: token.fontFamilyCode,
+                                    fontSize: 13,
+                                    color: active ? token.colorPrimary : token.colorText,
+                                  }}
                                 >
-                                  {t.createContainer.onlineSearchOfficialBadge}
-                                </Tag>
-                              )}
-                            </Space>
-                            {(item.stars ?? 0) > 0 && (
-                              <Space size={4} style={{ color: token.colorTextSecondary, fontSize: 12 }}>
-                                <StarOutlined style={{ fontSize: 12 }} />
-                                <span>{formatStarCount(item.stars ?? 0)}</span>
+                                  {item.repo}
+                                </Typography.Text>
+                                {item.official && (
+                                  <Tag
+                                    color="blue"
+                                    variant="filled"
+                                    style={{ margin: 0, fontSize: 11, lineHeight: '18px' }}
+                                  >
+                                    {t.createContainer.onlineSearchOfficialBadge}
+                                  </Tag>
+                                )}
+                                {(item.stars ?? 0) > 0 && (
+                                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                    {`${t.createContainer.repoStarsPrefix}${formatStarCount(item.stars ?? 0)}`}
+                                  </Typography.Text>
+                                )}
                               </Space>
-                            )}
-                          </Flex>
-                          {item.description && (
+                              {item.description && (
+                                <Typography.Text
+                                  type="secondary"
+                                  ellipsis={{ tooltip: item.description }}
+                                  style={{ fontSize: 12, display: 'block', marginTop: 2 }}
+                                >
+                                  {item.description}
+                                </Typography.Text>
+                              )}
+                            </div>
+
                             <Typography.Text
-                              type="secondary"
-                              ellipsis={{ tooltip: item.description }}
-                              style={{ fontSize: 12, display: 'block', marginTop: 2 }}
+                              style={{
+                                fontSize: 12,
+                                flexShrink: 0,
+                                fontWeight: active ? 600 : 400,
+                                color: active ? token.colorPrimary : token.colorTextSecondary,
+                              }}
                             >
-                              {item.description}
+                              {active
+                                ? t.createContainer.repoSelectedText
+                                : t.createContainer.repoSelectAction}
                             </Typography.Text>
-                          )}
+                          </Flex>
                         </div>
                       )
                     })}
                   </div>
                 </div>
               )}
-
-            {/* 镜像版本标签 (:tag) 智能解析与搜索选择 */}
-            {sourceKind === 'image' && parsedImageInput.repo && (
-              <div
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: token.borderRadiusLG,
-                  background: token.colorFillAlter,
-                  border: `1px solid ${token.colorBorderSecondary}`,
-                }}
-              >
-                <Flex align="center" justify="space-between" wrap="wrap" gap={8} style={{ marginBottom: 8 }}>
-                  <Typography.Text strong style={{ fontSize: 13 }}>
-                    {t.createContainer.versionLabel}
-                  </Typography.Text>
-                  {resolvingTag ? (
-                    <Space size={6}>
-                      <LoadingOutlined style={{ color: token.colorPrimary, fontSize: 12 }} />
-                      <Typography.Text style={{ fontSize: 12, color: token.colorPrimary }}>
-                        {t.createContainer.resolvingLatestText}
-                      </Typography.Text>
-                    </Space>
-                  ) : resolvedHint ? (
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      {resolvedHint}
-                    </Typography.Text>
-                  ) : null}
-                </Flex>
-
-                <AutoComplete
-                  value={parsedImageInput.explicitTag || selectedTag}
-                  disabled={resolvingTag && !parsedImageInput.explicitTag}
-                  onFocus={() => triggerRemoteTagSearch('')}
-                  onSearch={(q) => triggerRemoteTagSearch(q)}
-                  onChange={(val) => {
-                    if (parsedImageInput.explicitTag) {
-                      setRawSource(`${parsedImageInput.repo}:${val}`)
-                    } else {
-                      setSelectedTag(val)
-                    }
-                  }}
-                  options={tagPool.map((tg) => ({
-                    value: tg,
-                    label: (
-                      <span style={{ fontFamily: token.fontFamilyCode, fontSize: 13 }}>{tg}</span>
-                    ),
-                  }))}
-                  style={{ width: '100%' }}
-                >
-                  <Input
-                    placeholder={
-                      resolvingTag
-                        ? t.createContainer.resolvingLatestText
-                        : t.createContainer.tagSelectPlaceholder
-                    }
-                    suffix={tagSearchLoading ? <LoadingOutlined /> : undefined}
-                    style={{ fontFamily: token.fontFamilyCode }}
-                  />
-                </AutoComplete>
-              </div>
-            )}
 
             {/* 多容器 Compose 识别提示 */}
             {sourceKind === 'compose' && parsedComposePreview.length > 0 && (
@@ -1438,25 +1537,31 @@ function CreateContainerModalBody({
           </Flex>
         )}
 
-        {/* 第 3 步：模式与位置 */}
+        {/* 第 3 步：模式与位置（严格对齐 v26 定稿：CSS Grid 等高双列模式卡片 + Compose 下名称与存放目录双列并排） */}
         {step === 3 && (
-          <Flex vertical gap={14}>
-            <Typography.Text strong style={{ fontSize: 14 }}>
-              {sourceKind === 'compose'
-                ? t.createContainer.step3HeadingLocOnly
-                : t.createContainer.step3HeadingModeAndLoc}
-            </Typography.Text>
+          <Flex vertical gap={16}>
+            {sourceKind === 'compose' && (
+              <Typography.Text strong style={{ fontSize: 14 }}>
+                {t.createContainer.step3HeadingLocOnly}
+              </Typography.Text>
+            )}
 
             {/* 当第 2 步粘贴的是 compose.yaml 时隐藏运行模式选择，直接填写项目名与存放文件夹 */}
             {sourceKind !== 'compose' && (
               <div>
                 <Typography.Text
                   type="secondary"
-                  style={{ fontSize: 12, display: 'block', marginBottom: 8 }}
+                  style={{ fontSize: 12, fontWeight: 500, display: 'block', marginBottom: 8 }}
                 >
                   {t.createContainer.runModeLabel}
                 </Typography.Text>
-                <Row gutter={[12, 12]}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: screens.md ? 'repeat(2, minmax(0, 1fr))' : 'minmax(0, 1fr)',
+                    gap: 12,
+                  }}
+                >
                   {(
                     [
                       {
@@ -1478,62 +1583,58 @@ function CreateContainerModalBody({
                   ).map((opt) => {
                     const active = runMode === opt.key
                     return (
-                      <Col key={opt.key} xs={24} md={12}>
-                        <div
-                          role="radio"
-                          aria-checked={active}
-                          tabIndex={0}
-                          onClick={() => setRunMode(opt.key)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault()
-                              setRunMode(opt.key)
-                            }
-                          }}
+                      <div
+                        key={opt.key}
+                        role="radio"
+                        aria-checked={active}
+                        tabIndex={0}
+                        onClick={() => setRunMode(opt.key)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setRunMode(opt.key)
+                          }
+                        }}
+                        style={{
+                          boxSizing: 'border-box',
+                          padding: '14px',
+                          borderRadius: token.borderRadiusLG,
+                          border: active
+                            ? `2px solid ${token.colorPrimary}`
+                            : `1.5px solid ${token.colorBorderSecondary}`,
+                          background: active ? token.colorPrimaryBg : token.colorBgContainer,
+                          cursor: 'pointer',
+                          transition: 'border-color 0.15s ease, background-color 0.15s ease',
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: 10,
+                        }}
+                      >
+                        <span
                           style={{
-                            height: '100%',
-                            padding: '12px 14px',
-                            borderRadius: token.borderRadiusLG,
+                            width: 16,
+                            height: 16,
+                            marginTop: 2,
+                            borderRadius: '50%',
                             border: `1.5px solid ${
-                              active ? token.colorPrimary : token.colorBorderSecondary
+                              active ? token.colorPrimary : token.colorTextQuaternary
                             }`,
-                            background: active ? token.colorPrimaryBg : token.colorBgContainer,
-                            cursor: 'pointer',
-                            transition: 'all 0.15s ease',
+                            background: active ? token.colorPrimary : 'transparent',
+                            color: '#fff',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontSize: 10,
+                            flexShrink: 0,
                           }}
                         >
-                          <Flex align="center" justify="space-between" gap={8} style={{ marginBottom: 6 }}>
-                            <Space size={8} align="center">
-                              <span
-                                style={{
-                                  width: 15,
-                                  height: 15,
-                                  borderRadius: '50%',
-                                  border: `1.5px solid ${
-                                    active ? token.colorPrimary : token.colorBorder
-                                  }`,
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  background: token.colorBgContainer,
-                                  flexShrink: 0,
-                                }}
-                              >
-                                {active && (
-                                  <span
-                                    style={{
-                                      width: 7,
-                                      height: 7,
-                                      borderRadius: '50%',
-                                      background: token.colorPrimary,
-                                    }}
-                                  />
-                                )}
-                              </span>
-                              <Typography.Text strong style={{ fontSize: 13 }}>
-                                {opt.title}
-                              </Typography.Text>
-                            </Space>
+                          {active && <CheckOutlined />}
+                        </span>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <Flex align="center" gap={8} wrap="wrap">
+                            <Typography.Text strong style={{ fontSize: 13.5 }}>
+                              {opt.title}
+                            </Typography.Text>
                             {opt.synoBadge && (
                               <Tag color="blue" variant="filled" style={{ margin: 0, fontSize: 11 }}>
                                 {opt.synoBadge}
@@ -1542,15 +1643,15 @@ function CreateContainerModalBody({
                           </Flex>
                           <Typography.Text
                             type="secondary"
-                            style={{ fontSize: 12, display: 'block', paddingLeft: 23, lineHeight: 1.5 }}
+                            style={{ fontSize: 12, display: 'block', marginTop: 4, lineHeight: 1.5 }}
                           >
                             {opt.desc}
                           </Typography.Text>
                         </div>
-                      </Col>
+                      </div>
                     )
                   })}
-                </Row>
+                </div>
 
                 {runMode === 'standalone' && selectedHost?.kind === 'synology' && (
                   <Typography.Text
@@ -1563,93 +1664,130 @@ function CreateContainerModalBody({
               </div>
             )}
 
-            {/* 项目名称 / 容器名称 */}
-            <div>
-              <Typography.Text strong style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>
-                {effectiveMode === 'compose'
-                  ? t.createContainer.projectNameLabel
-                  : t.createContainer.containerNameLabel}
-              </Typography.Text>
-              <Input
-                value={entityName}
-                onChange={(e) => {
-                  setEntityName(e.target.value)
-                  setEntityNameDirty(true)
+            {/* Compose 模式：项目名称 与 目标机器存放文件夹 双列并排；独立单容器模式：容器名称 */}
+            {effectiveMode === 'compose' ? (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: screens.md ? 'repeat(2, minmax(0, 1fr))' : 'minmax(0, 1fr)',
+                  gap: 14,
+                  alignItems: 'start',
                 }}
-                status={
-                  entityName.trim() && !ENTITY_NAME_RE.test(entityName.trim()) ? 'error' : undefined
-                }
-                placeholder={
-                  effectiveMode === 'compose'
-                    ? t.createContainer.projectNamePlaceholder
-                    : t.createContainer.containerNamePlaceholder
-                }
-                style={{ fontFamily: token.fontFamilyCode }}
-              />
-            </div>
-
-            {/* Compose 模式：目标机器存放文件夹（默认留空，带右侧文件夹选择图标） */}
-            {effectiveMode === 'compose' && (
-              <div>
-                <Typography.Text strong style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>
-                  {t.createContainer.composeDirLabel}
-                </Typography.Text>
-                <Input
-                  value={composeDir}
-                  onChange={(e) => setComposeDir(e.target.value)}
-                  placeholder={t.createContainer.composeDirPlaceholder}
-                  style={{ fontFamily: token.fontFamilyCode }}
-                  suffix={
-                    <Tooltip title={t.createContainer.composeDirBrowseTip}>
-                      <Button
-                        type="text"
-                        size="small"
-                        icon={<FolderOpenOutlined />}
-                        onClick={() => setFolderPickerOpen(true)}
-                        aria-label={t.createContainer.composeDirBrowseTip}
-                        style={{
-                          width: 24,
-                          height: 24,
-                          minWidth: 24,
-                          padding: 0,
-                          color: token.colorTextSecondary,
-                        }}
-                      />
-                    </Tooltip>
-                  }
-                />
-                {cleanComposeDir && cleanComposeDir.startsWith('/') && (
+              >
+                <div>
                   <Typography.Text
                     type="secondary"
-                    style={{
-                      fontSize: 12,
-                      display: 'block',
-                      marginTop: 6,
-                      fontFamily: token.fontFamilyCode,
-                    }}
+                    style={{ fontSize: 12, fontWeight: 500, display: 'block', marginBottom: 6 }}
                   >
-                    {t.createContainer.composeSavePreview.replace(
-                      '{path}',
-                      `${cleanComposeDir}/compose.yaml`,
-                    )}
+                    {t.createContainer.projectNameLabel}
                   </Typography.Text>
-                )}
+                  <Input
+                    value={entityName}
+                    onChange={(e) => {
+                      setEntityName(e.target.value)
+                      setEntityNameDirty(true)
+                    }}
+                    status={
+                      entityName.trim() && !ENTITY_NAME_RE.test(entityName.trim())
+                        ? 'error'
+                        : undefined
+                    }
+                    placeholder={t.createContainer.projectNamePlaceholder}
+                    style={{ fontFamily: token.fontFamilyCode }}
+                  />
+                </div>
+
+                <div>
+                  <Typography.Text
+                    type="secondary"
+                    style={{ fontSize: 12, fontWeight: 500, display: 'block', marginBottom: 6 }}
+                  >
+                    {t.createContainer.composeDirLabel}
+                  </Typography.Text>
+                  <Input
+                    value={composeDir}
+                    onChange={(e) => setComposeDir(e.target.value)}
+                    placeholder={t.createContainer.composeDirPlaceholder}
+                    style={{ fontFamily: token.fontFamilyCode }}
+                    suffix={
+                      <Tooltip title={t.createContainer.composeDirBrowseTip}>
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<FolderOpenOutlined />}
+                          onClick={() => setFolderPickerOpen(true)}
+                          aria-label={t.createContainer.composeDirBrowseTip}
+                          style={{
+                            width: 24,
+                            height: 24,
+                            minWidth: 24,
+                            padding: 0,
+                            color: token.colorTextSecondary,
+                          }}
+                        />
+                      </Tooltip>
+                    }
+                  />
+                  {cleanComposeDir && cleanComposeDir.startsWith('/') && (
+                    <Typography.Text
+                      type="secondary"
+                      style={{
+                        fontSize: 12,
+                        display: 'block',
+                        marginTop: 6,
+                        fontFamily: token.fontFamilyCode,
+                      }}
+                    >
+                      {t.createContainer.composeSavePreview.replace(
+                        '{path}',
+                        `${cleanComposeDir}/compose.yaml`,
+                      )}
+                    </Typography.Text>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div>
+                <Typography.Text
+                  type="secondary"
+                  style={{ fontSize: 12, fontWeight: 500, display: 'block', marginBottom: 6 }}
+                >
+                  {t.createContainer.containerNameLabel}
+                </Typography.Text>
+                <Input
+                  value={entityName}
+                  onChange={(e) => {
+                    setEntityName(e.target.value)
+                    setEntityNameDirty(true)
+                  }}
+                  status={
+                    entityName.trim() && !ENTITY_NAME_RE.test(entityName.trim())
+                      ? 'error'
+                      : undefined
+                  }
+                  placeholder={t.createContainer.containerNamePlaceholder}
+                  style={{ maxWidth: 420, fontFamily: token.fontFamilyCode }}
+                />
               </div>
             )}
 
             <Flex
               justify="space-between"
               align="center"
+              wrap="wrap"
               gap={8}
               style={{
                 paddingTop: 12,
                 borderTop: `1px solid ${token.colorSplit}`,
               }}
             >
-              <Button disabled={loadingStep4} onClick={() => setStep(2)}>
-                {t.createContainer.prevBtn}
-              </Button>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {t.createContainer.step3NextStepHint}
+              </Typography.Text>
               <Space size={8}>
+                <Button disabled={loadingStep4} onClick={() => setStep(2)}>
+                  {t.createContainer.prevBtn}
+                </Button>
                 <Button disabled={loadingStep4} onClick={onClose}>
                   {t.createContainer.cancelBtn}
                 </Button>

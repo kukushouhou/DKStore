@@ -264,6 +264,7 @@ export default function HostCard({
           }
         }}
         style={{
+          boxSizing: 'border-box',
           position: 'relative',
           padding: '12px 14px',
           borderRadius: token.borderRadiusLG,
