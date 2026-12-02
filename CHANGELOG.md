@@ -6,6 +6,18 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v1.0.0-beta.2] - 2026-12-02
+
+### 问题修复
+- **新增容器向导版本选择排布与模式卡片遮挡修复**：将新增容器第 2 步的版本选择移至镜像输入框同行右侧（点击后紧贴首行下方展开版本搜索与快捷标签，不再被在线仓库搜索列表挤至底部）；修复第 3 步运行模式卡片及保存位置卡片因盒模型溢出遮挡下方「项目名称 / 容器名称」标题的问题，并将 Compose 模式下的项目名称与目标机器存放文件夹恢复为左右双列并排 ([`fcc13e5`](https://github.com/kukushouhou/DKStore/commit/fcc13e5))
+- **0.x 中版本谨慎更新提示文案与同系列提示修正**：修复 `0.x` 版本应用跨第 2 段版本号更新（如 `0.8.5 → 0.9.0`）归入「需谨慎更新」时被误提示为「跨大版本升级」，且详情页同时出现「当前大版本内另有更新：0.9.0」自相矛盾提示的问题；现准确提示为「0.x 阶段跨中版本更新」，并在同中版本内确有小版本补丁时独立提示（`latest` 等滚动标签反查出对应版本变化时同步按相同口径提醒） ([`4a88002`](https://github.com/kukushouhou/DKStore/commit/4a88002))
+
+---
+
+### Fixes
+- **New Container Wizard Version Selector Placement & Mode Card Overlap Fix**: Moved the version selector in Step 2 inline to the right of the image input (expanding tag search and quick tags right beneath the input instead of being pushed below public registry search results); fixed run-mode and save-location cards overflowing and partially covering the `Project Name / Container Name` label in Step 3, and restored side-by-side two-column placement for Project Name and Target Machine Folder in Compose mode ([`fcc13e5`](https://github.com/kukushouhou/DKStore/commit/fcc13e5))
+- **0.x Minor Caution Update Copy & In-Series Hint Fix**: Fixed `0.x` containers upgrading across the second version segment (e.g. `0.8.5 → 0.9.0`) under `Caution Updates` being mislabeled as a major version jump alongside a contradictory `Update within current major version is also available: 0.9.0` hint; DKStore now clearly reports `0.x minor version upgrade` and shows a dedicated patch-in-series hint only when a newer `0.x` patch actually exists (applying consistently to rolling tags like `latest` when concrete versions are resolved) ([`4a88002`](https://github.com/kukushouhou/DKStore/commit/4a88002))
+
 ## [v1.0.0-beta.1] - 2026-12-02
 
 ### 新功能
