@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -139,6 +140,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/v1/settings", s.requireAuth(s.handleSaveSettings))
 	mux.HandleFunc("POST /api/v1/notify/test", s.requireAuth(s.handleTestNotify))
+	mux.HandleFunc("GET /api/v1/notification-channels", s.requireAuth(s.handleListNotifyChannels))
+	mux.HandleFunc("POST /api/v1/notification-channels", s.requireAuth(s.handleCreateNotifyChannel))
+	mux.HandleFunc("POST /api/v1/notification-channels/test", s.requireAuth(s.handleTestDraftNotifyChannel))
+	mux.HandleFunc("PUT /api/v1/notification-channels/{id}", s.requireAuth(s.handleUpdateNotifyChannel))
+	mux.HandleFunc("DELETE /api/v1/notification-channels/{id}", s.requireAuth(s.handleDeleteNotifyChannel))
+	mux.HandleFunc("POST /api/v1/notification-channels/{id}/test", s.requireAuth(s.handleTestSavedNotifyChannel))
 
 	mux.HandleFunc("GET /api/v1/registry-credentials", s.requireAuth(s.handleListRegCreds))
 	mux.HandleFunc("POST /api/v1/registry-credentials", s.requireAuth(s.handleSaveRegCred))
@@ -812,7 +819,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved := s.d.Notify.LoadConfig(r.Context())
-	if strings.TrimSpace(saved.Channel) != "" && s.d.SelfUpdate != nil {
+	if s.d.Notify.HasEnabledChannels(r.Context()) && s.d.SelfUpdate != nil {
 		s.d.SelfUpdate.Wakeup(r.Context())
 	}
 	writeJSON(w, http.StatusOK, saved)
@@ -823,6 +830,123 @@ func (s *Server) handleTestNotify(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&cfg)
 	if err := s.d.Notify.SendTest(r.Context(), &cfg, s.langOf(r)); err != nil {
 		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) parseChannelID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", "invalid channel id")
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *Server) handleListNotifyChannels(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	view, err := s.d.Notify.GetChannelSettings(r.Context(), lang)
+	if err != nil {
+		writeError(w, lang, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleCreateNotifyChannel(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	var in notify.ChannelCreateInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	created, err := s.d.Notify.CreateChannel(r.Context(), in, lang)
+	if err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if created.Enabled && s.d.SelfUpdate != nil {
+		s.d.SelfUpdate.Wakeup(r.Context())
+	}
+	writeJSON(w, http.StatusOK, created)
+}
+
+func (s *Server) handleUpdateNotifyChannel(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	id, ok := s.parseChannelID(w, r)
+	if !ok {
+		return
+	}
+	var in notify.ChannelUpdateInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	updated, err := s.d.Notify.UpdateChannel(r.Context(), id, in, lang)
+	if err != nil {
+		code := http.StatusBadRequest
+		errCode := "bad_request"
+		if errors.Is(err, notify.ErrChannelNotFound) {
+			code = http.StatusNotFound
+			errCode = "not_found"
+		}
+		writeError(w, lang, code, errCode, err.Error())
+		return
+	}
+	if updated.Enabled && s.d.SelfUpdate != nil {
+		s.d.SelfUpdate.Wakeup(r.Context())
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteNotifyChannel(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	id, ok := s.parseChannelID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.d.Notify.DeleteChannel(r.Context(), id); err != nil {
+		code := http.StatusInternalServerError
+		errCode := "db_error"
+		if errors.Is(err, notify.ErrChannelNotFound) {
+			code = http.StatusNotFound
+			errCode = "not_found"
+		}
+		writeError(w, lang, code, errCode, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTestDraftNotifyChannel(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	var in notify.DraftTestInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err := s.d.Notify.TestDraftChannel(r.Context(), in, lang); err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTestSavedNotifyChannel(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	id, ok := s.parseChannelID(w, r)
+	if !ok {
+		return
+	}
+	if err := s.d.Notify.TestSavedChannel(r.Context(), id, lang); err != nil {
+		code := http.StatusBadRequest
+		errCode := "bad_request"
+		if errors.Is(err, notify.ErrChannelNotFound) {
+			code = http.StatusNotFound
+			errCode = "not_found"
+		}
+		writeError(w, lang, code, errCode, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

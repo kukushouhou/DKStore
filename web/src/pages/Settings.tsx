@@ -10,7 +10,6 @@ import {
   List,
   Row,
   Segmented,
-  Select,
   Space,
   Tooltip,
   Typography,
@@ -25,7 +24,6 @@ import {
   GithubOutlined,
   PlusOutlined,
   ReloadOutlined,
-  SendOutlined,
   SyncOutlined,
   UploadOutlined,
 } from '@ant-design/icons'
@@ -33,11 +31,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   api,
   showApiError,
-  type AppSettings,
   type RegistryCred,
   type SelfUpdateConfig,
   type SelfUpdateJob,
 } from '../api/client'
+import NotificationChannelsCard from '../components/NotificationChannelsCard'
 import SelfUpdateSourceFields from '../components/SelfUpdateSourceFields'
 import { useI18n } from '../i18n'
 import { useUIStore, type Locale, type ThemeMode } from '../store/ui'
@@ -277,51 +275,10 @@ export default function SettingsPage() {
     }
   }, [activeJob, localSucceeded, t.selfUpdate.upgradedReloading])
 
-  const [form] = Form.useForm<AppSettings>()
   const [credForm] = Form.useForm<RegistryCred>()
   const [oldPw, setOldPw] = useState('')
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [testingNotify, setTestingNotify] = useState(false)
-
-  useEffect(() => {
-    if (settingsQuery.data) {
-      form.setFieldsValue(settingsQuery.data)
-    }
-  }, [settingsQuery.data, form])
-
-  const channelVal = Form.useWatch('channel', form)
-
-  const onSaveSettings = async () => {
-    const vals = form.getFieldsValue(true) as AppSettings
-    vals.locale = locale
-    vals.progressStyle = useUIStore.getState().progressStyle
-    setSaving(true)
-    try {
-      await api.saveSettings(vals)
-      message.success(t.settings.settingsSaved)
-      qc.invalidateQueries({ queryKey: ['settings'] })
-    } catch (e) {
-      showApiError(e)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const onTestNotify = async () => {
-    const vals = form.getFieldsValue(true) as AppSettings
-    vals.locale = locale
-    setTestingNotify(true)
-    try {
-      await api.testNotify(vals)
-      message.success(t.settings.testSent)
-    } catch (e) {
-      showApiError(e)
-    } finally {
-      setTestingNotify(false)
-    }
-  }
 
   const onAddCred = async () => {
     const vals = await credForm.validateFields()
@@ -925,68 +882,7 @@ export default function SettingsPage() {
         </Space>
       </Card>
 
-      <Card title={`${t.settings.scheduleTitle} & ${t.settings.notifyTitle}`}>
-        <Form form={form} layout="vertical">
-          <Form.Item name="checkIntervalHours" label={t.settings.intervalLabel}>
-            <Select
-              style={{ maxWidth: 280 }}
-              options={[
-                { label: t.settings.intervalOff, value: 0 },
-                ...[1, 3, 6, 12, 24].map((n) => ({
-                  label: t.settings.intervalHours.replace('{n}', String(n)),
-                  value: n,
-                })),
-              ]}
-            />
-          </Form.Item>
-
-          <Form.Item name="channel" label={t.settings.channelLabel}>
-            <Select
-              style={{ maxWidth: 320 }}
-              options={[
-                { label: t.settings.channelNone, value: '' },
-                { label: t.settings.channelWebhook, value: 'webhook' },
-                { label: t.settings.channelWecom, value: 'wecom' },
-                { label: t.settings.channelBark, value: 'bark' },
-                { label: t.settings.channelTelegram, value: 'telegram' },
-                { label: t.settings.channelNtfy, value: 'ntfy' },
-              ]}
-            />
-          </Form.Item>
-
-          {channelVal && channelVal !== 'telegram' && (
-            <Form.Item name="webhookUrl" label={t.settings.webhookUrlLabel}>
-              <Input placeholder="https://..." />
-            </Form.Item>
-          )}
-
-          {channelVal === 'telegram' && (
-            <Row gutter={12}>
-              <Col xs={24} md={12}>
-                <Form.Item name="telegramBotToken" label={t.settings.tgTokenLabel}>
-                  <Input.Password />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item name="telegramChatId" label={t.settings.tgChatIdLabel}>
-                  <Input />
-                </Form.Item>
-              </Col>
-            </Row>
-          )}
-
-          <Space>
-            <Button type="primary" loading={saving} onClick={onSaveSettings}>
-              {t.settings.saveSettings}
-            </Button>
-            {channelVal && (
-              <Button icon={<SendOutlined />} loading={testingNotify} onClick={onTestNotify}>
-                {t.settings.testNotify}
-              </Button>
-            )}
-          </Space>
-        </Form>
-      </Card>
+      <NotificationChannelsCard />
 
       <Card title={t.settings.regCredsTitle}>
         <Space direction="vertical" size="middle" style={{ width: '100%' }}>

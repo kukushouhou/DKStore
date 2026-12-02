@@ -81,6 +81,8 @@ func run() error {
 	regCli := registry.New(st, box)
 	ignSvc := ignore.New(st)
 	ntfSvc := notify.New(st)
+	ntfSvc.SetCipher(box)
+	ntfSvc.EnsureMigrated(ctx)
 	chkSvc := checker.New(log, st, hostReg, invSvc, regCli, ignSvc, ntfSvc)
 	upSvc := updater.New(log, st, hostReg, invSvc, regCli)
 	reloadCh := make(chan string, 1)

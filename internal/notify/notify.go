@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kukushouhou/DKStore/internal/i18n"
+	"github.com/kukushouhou/DKStore/internal/secret"
 	"github.com/kukushouhou/DKStore/internal/store"
 )
 
@@ -40,6 +41,7 @@ type Config struct {
 // Service 管理设置读写与通知发送。
 type Service struct {
 	st         *store.Store
+	box        *secret.Box
 	httpClient *http.Client
 }
 
@@ -48,6 +50,13 @@ func New(st *store.Store) *Service {
 	return &Service{
 		st:         st,
 		httpClient: &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+// SetCipher 注入主密钥加解密盒（用于渠道配置 AES-256-GCM 密文落库）。
+func (s *Service) SetCipher(box *secret.Box) {
+	if s != nil {
+		s.box = box
 	}
 }
 
@@ -121,13 +130,47 @@ func (s *Service) SaveConfig(ctx context.Context, cfg Config) error {
 	return err
 }
 
-// SendUpdates 按系统语言发送新发现的更新汇总；若处于免打扰时段则返回 ErrQuietHours。
+func (s *Service) sendToActiveChannels(ctx context.Context, cfg Config, lang i18n.Lang, title, body string, itemCount int) (delivered bool, hasTarget bool, err error) {
+	rows, qErr := s.listChannelRows(ctx, true)
+	if qErr == nil && len(rows) > 0 {
+		var firstErr error
+		successCount := 0
+		for _, r := range rows {
+			resolved := s.resolveChannelRow(ctx, r, lang)
+			if resolved.ConfigError != "" {
+				if firstErr == nil {
+					firstErr = errors.New(resolved.ConfigError)
+				}
+				continue
+			}
+			if sErr := s.sendProviderMessage(ctx, resolved.Type, resolved.Config, lang, title, body, itemCount); sErr != nil {
+				if firstErr == nil {
+					firstErr = sErr
+				}
+			} else {
+				successCount++
+			}
+		}
+		if successCount > 0 {
+			return true, true, nil
+		}
+		return false, true, firstErr
+	}
+
+	if strings.TrimSpace(cfg.Channel) != "" {
+		dErr := s.dispatch(ctx, cfg, lang, title, body)
+		return dErr == nil, true, dErr
+	}
+	return false, false, nil
+}
+
+// SendUpdates 按系统语言向所有已启用渠道发送新发现的更新汇总；若处于免打扰时段则返回 ErrQuietHours。
 func (s *Service) SendUpdates(ctx context.Context, items []i18n.NotifyItem) error {
-	if len(items) == 0 {
+	if len(items) == 0 || s == nil || s.st == nil {
 		return nil
 	}
 	cfg := s.LoadConfig(ctx)
-	if cfg.Channel == "" {
+	if !s.HasEnabledChannels(ctx) {
 		return nil
 	}
 	if inQuietHours(time.Now(), cfg.QuietHoursStart, cfg.QuietHoursEnd) {
@@ -135,7 +178,8 @@ func (s *Service) SendUpdates(ctx context.Context, items []i18n.NotifyItem) erro
 	}
 	lang := i18n.Normalize(cfg.Locale)
 	title, body := i18n.FormatNotification(lang, items)
-	return s.dispatch(ctx, cfg, lang, title, body)
+	_, _, err := s.sendToActiveChannels(ctx, cfg, lang, title, body, len(items))
+	return err
 }
 
 // SendMessage 按系统当前语言配置向已启用的通知渠道发送自定义消息；未启用推送渠道时返回 ErrNoChannel，处于免打扰时段返回 ErrQuietHours。
@@ -144,7 +188,7 @@ func (s *Service) SendMessage(ctx context.Context, titleZh, bodyZh, titleEn, bod
 		return ErrNoChannel
 	}
 	cfg := s.LoadConfig(ctx)
-	if strings.TrimSpace(cfg.Channel) == "" {
+	if !s.HasEnabledChannels(ctx) {
 		return ErrNoChannel
 	}
 	if inQuietHours(time.Now(), cfg.QuietHoursStart, cfg.QuietHoursEnd) {
@@ -155,7 +199,11 @@ func (s *Service) SendMessage(ctx context.Context, titleZh, bodyZh, titleEn, bod
 	if lang == i18n.EnUS {
 		title, body = titleEn, bodyEn
 	}
-	return s.dispatch(ctx, cfg, lang, title, body)
+	_, hasTarget, err := s.sendToActiveChannels(ctx, cfg, lang, title, body, 1)
+	if !hasTarget {
+		return ErrNoChannel
+	}
+	return err
 }
 
 // inQuietHours 判断当前本地时间是否处于 [start, end) 免打扰区间（支持跨零点，如 "23:00" 至 "08:00"）。

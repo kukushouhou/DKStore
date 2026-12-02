@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kukushouhou/DKStore/internal/i18n"
+	"github.com/kukushouhou/DKStore/internal/secret"
 	"github.com/kukushouhou/DKStore/internal/store"
 )
 
@@ -149,5 +150,157 @@ func TestSendMessage_DistinguishesNoChannelQuietHoursAndActualDelivery(t *testin
 	}
 	if hits != 1 {
 		t.Fatalf("expected 1 hit, got %d", hits)
+	}
+}
+
+func TestMultiInstanceChannels_AllProvidersEncryptionRedactionAndMigration(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	box, err := secret.LoadOrCreate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(st)
+	svc.SetCipher(box)
+
+	// 1. Legacy single-channel migration
+	barkHits := 0
+	var lastBarkBody string
+	barkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		barkHits++
+		buf := make([]byte, 4096)
+		n, _ := r.Body.Read(buf)
+		lastBarkBody = string(buf[:n])
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"message":"success"}`))
+	}))
+	defer barkSrv.Close()
+
+	_ = svc.SaveConfig(ctx, Config{
+		Locale:     "zh-CN",
+		Channel:    "bark",
+		WebhookURL: barkSrv.URL + "/MySecretBarkKey",
+	})
+	svc.EnsureMigrated(ctx)
+
+	view, err := svc.GetChannelSettings(ctx, i18n.ZhCN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Providers) != 10 {
+		t.Fatalf("expected 10 providers, got %d", len(view.Providers))
+	}
+	if len(view.Channels) != 1 || view.Channels[0].Type != "bark" {
+		t.Fatalf("expected migrated bark channel, got %+v", view.Channels)
+	}
+	if svc.LoadConfig(ctx).Channel != "" {
+		t.Fatalf("expected legacy Channel cleared after migration")
+	}
+
+	// 2. Add second Bark instance + Feishu signed instance + Custom HTTP template instance
+	feishuHits := 0
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		feishuHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"ok"}`))
+	}))
+	defer feishuSrv.Close()
+
+	customHits := 0
+	var lastCustomHeader string
+	customSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		customHits++
+		lastCustomHeader = r.Header.Get("X-App")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer customSrv.Close()
+
+	ch2, err := svc.CreateChannel(ctx, ChannelCreateInput{
+		Type: "bark",
+		Name: "备用 iPhone",
+		Config: map[string]any{
+			"url":   barkSrv.URL + "/SecondKey",
+			"sound": "birdsong",
+			"level": "timeSensitive",
+			"group": "容器提醒",
+		},
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("create second bark: %v", err)
+	}
+
+	_, err = svc.CreateChannel(ctx, ChannelCreateInput{
+		Type: "feishu",
+		Name: "飞书运维群",
+		Config: map[string]any{
+			"webhookUrl": feishuSrv.URL + "/open-apis/bot/v2/hook/secretHookId",
+			"secret":     "feishu-sign-key",
+		},
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("create feishu: %v", err)
+	}
+
+	_, err = svc.CreateChannel(ctx, ChannelCreateInput{
+		Type: "custom-http",
+		Name: "HomeAssistant Webhook",
+		Config: map[string]any{
+			"method":   "POST",
+			"url":      customSrv.URL + "/hook",
+			"bodyType": "json",
+			"headers": []map[string]any{
+				{"key": "X-App", "value": "{{appName}}"},
+			},
+			"bodyTemplate": `{"headline":"{{title}}","detail":"{{body}}","n":"{{count}}"}`,
+		},
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("create custom-http: %v", err)
+	}
+
+	// Disable ch2 -> still testable via TestSavedChannel, skipped in SendMessage
+	f := false
+	if _, err := svc.UpdateChannel(ctx, ch2.ID, ChannelUpdateInput{Enabled: &f}, i18n.ZhCN); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.TestSavedChannel(ctx, ch2.ID, i18n.ZhCN); err != nil {
+		t.Fatalf("test disabled saved channel: %v", err)
+	}
+	if !strings.Contains(lastBarkBody, `"sound":"birdsong"`) || !strings.Contains(lastBarkBody, `"level":"timeSensitive"`) {
+		t.Fatalf("expected bark sound and level in JSON payload, got %s", lastBarkBody)
+	}
+
+	barkHits = 0
+	if err := svc.SendMessage(ctx, "发现更新", "内容", "Update Found", "Body"); err != nil {
+		t.Fatalf("SendMessage across active channels: %v", err)
+	}
+	if barkHits != 1 || feishuHits != 1 || customHits != 1 || lastCustomHeader != "DKStore" {
+		t.Fatalf("unexpected delivery counts: bark=%d feishu=%d custom=%d hdr=%q", barkHits, feishuHits, customHits, lastCustomHeader)
+	}
+
+	// 3. Draft test error redacts sensitive token
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":false,"description":"invalid token 123456:SuperSecretBotTokenXYZ"}`))
+	}))
+	defer failSrv.Close()
+
+	dErr := svc.TestDraftChannel(ctx, DraftTestInput{
+		Type: "telegram",
+		Name: "Draft TG",
+		Config: map[string]any{
+			"botToken":   "123456:SuperSecretBotTokenXYZ",
+			"chatId":     "998877",
+			"apiBaseUrl": failSrv.URL,
+		},
+	}, i18n.ZhCN)
+	if dErr == nil || strings.Contains(dErr.Error(), "SuperSecretBotTokenXYZ") || !strings.Contains(dErr.Error(), "[已隐藏]") {
+		t.Fatalf("expected redacted token error, got: %v", dErr)
 	}
 }

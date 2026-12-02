@@ -719,6 +719,52 @@ export interface AppSettings {
   quietHoursEnd?: string
 }
 
+export interface NotificationProviderFieldOption {
+  value: string
+  label: string
+}
+
+export interface NotificationProviderField {
+  key: string
+  label: string
+  type: 'url' | 'text' | 'password' | 'select' | 'bark-sound'
+  placeholder?: string
+  description?: string
+  required: boolean
+  advanced?: boolean
+  options?: NotificationProviderFieldOption[]
+}
+
+export interface NotificationProviderDefinition {
+  type: string
+  name: string
+  description: string
+  fields: NotificationProviderField[]
+  configMode?: 'fields' | 'custom-http'
+}
+
+export interface NotificationChannelView {
+  id: number
+  type: string
+  name: string
+  enabled: boolean
+  configured: boolean
+  config: Record<string, unknown>
+  configError?: string
+}
+
+export interface NotificationChannelSettings {
+  providers: NotificationProviderDefinition[]
+  channels: NotificationChannelView[]
+}
+
+export interface NotificationDraft {
+  type: string
+  name: string
+  enabled: boolean
+  config: Record<string, unknown>
+}
+
 export interface RegistryCred {
   registry: string
   username: string
@@ -1191,6 +1237,33 @@ export const api = {
     request<AppSettings>('/settings', { method: 'PUT', body: JSON.stringify(cfg) }),
   testNotify: (cfg: AppSettings) =>
     request<{ ok: boolean }>('/notify/test', { method: 'POST', body: JSON.stringify(cfg) }),
+  getNotificationChannels: () => request<NotificationChannelSettings>('/notification-channels'),
+  createNotificationChannel: (payload: NotificationDraft) =>
+    request<NotificationChannelView>('/notification-channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateNotificationChannel: (
+    id: number,
+    payload: Partial<Omit<NotificationDraft, 'type'>>,
+  ) =>
+    request<NotificationChannelView>(`/notification-channels/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteNotificationChannel: (id: number) =>
+    request<{ ok: boolean }>(`/notification-channels/${id}`, { method: 'DELETE' }),
+  testDraftNotificationChannel: (payload: {
+    type: string
+    name: string
+    config: Record<string, unknown>
+  }) =>
+    request<{ ok: boolean }>('/notification-channels/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testSavedNotificationChannel: (id: number) =>
+    request<{ ok: boolean }>(`/notification-channels/${id}/test`, { method: 'POST' }),
 
   listRegCreds: () => request<{ items: RegistryCred[] }>('/registry-credentials'),
   saveRegCred: (cred: RegistryCred) =>
