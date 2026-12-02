@@ -19,11 +19,15 @@ import {
 } from 'antd'
 import {
   CheckOutlined,
+  CloudSyncOutlined,
   DeleteOutlined,
   DownOutlined,
   GithubOutlined,
+  GlobalOutlined,
+  KeyOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SafetyOutlined,
   SyncOutlined,
   UploadOutlined,
 } from '@ant-design/icons'
@@ -572,7 +576,12 @@ export default function SettingsPage() {
         </svg>
 
         <Card
-          title={t.selfUpdate.cardTitle}
+          title={
+            <Space size={8}>
+              <CloudSyncOutlined />
+              <span>{t.selfUpdate.cardTitle}</span>
+            </Space>
+          }
           extra={
             <Space size={4}>
               <Tooltip title={t.selfUpdate.checkBtnTip}>
@@ -850,7 +859,14 @@ export default function SettingsPage() {
         </Card>
       </div>
 
-      <Card title={t.settings.appearanceAndLang}>
+      <Card
+        title={
+          <Space size={8}>
+            <GlobalOutlined />
+            <span>{t.settings.appearanceAndLang}</span>
+          </Space>
+        }
+      >
         <Space direction="vertical" size="middle">
           <Space wrap>
             <Typography.Text style={{ minWidth: 200, display: 'inline-block' }}>
@@ -884,7 +900,14 @@ export default function SettingsPage() {
 
       <NotificationChannelsCard />
 
-      <Card title={t.settings.regCredsTitle}>
+      <Card
+        title={
+          <Space size={8}>
+            <KeyOutlined />
+            <span>{t.settings.regCredsTitle}</span>
+          </Space>
+        }
+      >
         <Space direction="vertical" size="middle" style={{ width: '100%' }}>
           <Typography.Text type="secondary">{t.settings.regCredsDesc}</Typography.Text>
           <Form form={credForm} layout="inline" style={{ rowGap: 8 }}>
@@ -933,7 +956,14 @@ export default function SettingsPage() {
         </Space>
       </Card>
 
-      <Card title={t.settings.securityTitle}>
+      <Card
+        title={
+          <Space size={8}>
+            <SafetyOutlined />
+            <span>{t.settings.securityTitle}</span>
+          </Space>
+        }
+      >
         <Row gutter={[12, 12]} style={{ maxWidth: 860 }}>
           <Col xs={24} md={7}>
             <Input.Password
