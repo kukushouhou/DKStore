@@ -60,18 +60,18 @@ func FormatReason(lang Lang, reason, dbName, fromVer, toVer string) string {
 }
 
 // FormatReasonWithRole 根据结构化原因码、组件名称与角色类型（database/mq/middleware）生成对应语言的风险警告文案。
-func FormatReasonWithRole(lang Lang, reason, dbName, roleKind, fromVer, toVer string) string {
+func FormatReasonWithRole(lang Lang, reason, dbName, roleKind, _, _ string) string {
 	switch reason {
 	case "major_bump":
 		if lang == EnUS {
-			return fmt.Sprintf("Major version upgrade (%s → %s). Please check the release notes before updating.", fromVer, toVer)
+			return "Major version upgrades may include breaking changes. Please check the release notes before updating."
 		}
-		return fmt.Sprintf("跨大版本升级（%s → %s），建议先查看新版更新说明。", fromVer, toVer)
+		return "跨大版本升级可能包含不兼容改动，建议先查看新版更新说明。"
 	case "zero_minor_bump":
 		if lang == EnUS {
-			return fmt.Sprintf("Early-stage minor version upgrade (%s → %s) may include breaking changes. Please check the release notes before updating.", fromVer, toVer)
+			return "Early-stage minor version upgrades may include breaking changes. Please check the release notes before updating."
 		}
-		return fmt.Sprintf("早期阶段跨中版本更新（%s → %s），可能包含较大变动，建议先查看新版更新说明。", fromVer, toVer)
+		return "早期阶段跨中版本更新可能包含较大变动，建议先查看新版更新说明。"
 	case "database", "database_suspected":
 		switch roleKind {
 		case "mq":
@@ -94,19 +94,19 @@ func FormatReasonWithRole(lang Lang, reason, dbName, roleKind, fromVer, toVer st
 		switch roleKind {
 		case "mq":
 			if lang == EnUS {
-				return fmt.Sprintf("%s message queue cross-series upgrade (%s → %s). Please read the upgrade guide first!", dbName, fromVer, toVer)
+				return fmt.Sprintf("%s message queue cross-series upgrade. Please read the upgrade guide first!", dbName)
 			}
-			return fmt.Sprintf("%s 消息队列跨系列升级（%s → %s），请先查阅升级说明！", dbName, fromVer, toVer)
+			return fmt.Sprintf("%s 消息队列跨系列升级，请先查阅升级说明！", dbName)
 		case "middleware":
 			if lang == EnUS {
-				return fmt.Sprintf("%s middleware cross-series upgrade (%s → %s). Please back up your data and read the upgrade guide first!", dbName, fromVer, toVer)
+				return fmt.Sprintf("%s middleware cross-series upgrade. Please back up your data and read the upgrade guide first!", dbName)
 			}
-			return fmt.Sprintf("%s 中间件跨系列升级（%s → %s），请先备份数据并查阅升级说明！", dbName, fromVer, toVer)
+			return fmt.Sprintf("%s 中间件跨系列升级，请先备份数据并查阅升级说明！", dbName)
 		default:
 			if lang == EnUS {
-				return fmt.Sprintf("%s database major upgrade (%s → %s). Please back up your data and read the upgrade guide first!", dbName, fromVer, toVer)
+				return fmt.Sprintf("%s database major version upgrade. Please back up your data and read the upgrade guide first!", dbName)
 			}
-			return fmt.Sprintf("%s 数据库跨大版本升级（%s → %s），请先备份数据并查阅升级说明！", dbName, fromVer, toVer)
+			return fmt.Sprintf("%s 数据库跨大版本升级，请先备份数据并查阅升级说明！", dbName)
 		}
 	case "pinned_digest":
 		if lang == EnUS {

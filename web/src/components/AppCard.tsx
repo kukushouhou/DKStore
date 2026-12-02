@@ -1373,7 +1373,52 @@ export default function AppCard({
         onOk={() => cautionTargetSvc && requestSingleServiceUpdate(cautionTargetSvc)}
         onCancel={() => setCautionTargetSvc(null)}
       >
-        <Flex vertical gap="middle">
+        <Flex vertical gap={12}>
+          {cautionTargetSvc && (
+            <Flex
+              wrap="wrap"
+              align="center"
+              justify="space-between"
+              gap={8}
+              style={{
+                padding: '8px 12px',
+                borderRadius: token.borderRadius,
+                border: `1px solid ${token.colorBorderSecondary}`,
+                background: token.colorFillAlter,
+              }}
+            >
+              <Typography.Text strong style={{ wordBreak: 'break-word' }}>
+                {isMultiContainer && cautionTargetSvc.name && cautionTargetSvc.name !== 'main'
+                  ? cautionTargetSvc.name
+                  : displayTitle}
+              </Typography.Text>
+              <Space size={6} wrap>
+                <Tag
+                  style={{
+                    margin: 0,
+                    fontFamily: token.fontFamilyCode,
+                    wordBreak: 'break-all',
+                    whiteSpace: 'normal',
+                  }}
+                >
+                  {cautionTargetSvc.currentVersion || curVer}
+                </Tag>
+                <ArrowRightOutlined style={{ fontSize: 11, color: token.colorTextTertiary }} />
+                <Tag
+                  color="warning"
+                  style={{
+                    margin: 0,
+                    fontFamily: token.fontFamilyCode,
+                    fontWeight: 600,
+                    wordBreak: 'break-all',
+                    whiteSpace: 'normal',
+                  }}
+                >
+                  {cautionTargetSvc.targetVersion || tgtVer}
+                </Tag>
+              </Space>
+            </Flex>
+          )}
           <Alert
             type="warning"
             showIcon
