@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { InfoCircleOutlined } from '@ant-design/icons'
 import {
   AutoComplete,
@@ -37,6 +37,7 @@ interface Props {
   safetyModalOpen: boolean
   onSafetyModalChange: (open: boolean) => void
   showInlineSafetyLink?: boolean
+  extraRightAction?: ReactNode
 }
 
 export default function SelfUpdateSourceFields({
@@ -51,6 +52,7 @@ export default function SelfUpdateSourceFields({
   safetyModalOpen,
   onSafetyModalChange,
   showInlineSafetyLink = false,
+  extraRightAction,
 }: Props) {
   const { locale, t } = useI18n()
   const { token } = theme.useToken()
@@ -441,24 +443,27 @@ export default function SelfUpdateSourceFields({
         </Flex>
 
         {/* 行 4：请求地址 */}
-        <Flex align="center" gap={12} wrap>
-          <Typography.Text
-            type="secondary"
-            style={{ width: labelWidth, flexShrink: 0, whiteSpace: 'nowrap' }}
-          >
-            {t.selfUpdate.urlLabel}
-          </Typography.Text>
-          <Flex align="center" gap={8} wrap style={{ flex: 1, minWidth: 0 }}>
-            {urlInputGroup}
-            <Button loading={testing} onClick={handleTest}>
-              {testBtnLabel}
-            </Button>
-            {onSave && (
-              <Button type="primary" loading={saving} onClick={onSave}>
-                {t.selfUpdate.saveBtn}
+        <Flex align="center" justify="space-between" gap={12} wrap>
+          <Flex align="center" gap={12} wrap style={{ flex: 1, minWidth: 260 }}>
+            <Typography.Text
+              type="secondary"
+              style={{ width: labelWidth, flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
+              {t.selfUpdate.urlLabel}
+            </Typography.Text>
+            <Flex align="center" gap={8} wrap style={{ flex: 1, minWidth: 200 }}>
+              {urlInputGroup}
+              <Button loading={testing} onClick={handleTest}>
+                {testBtnLabel}
               </Button>
-            )}
+              {onSave && (
+                <Button type="primary" loading={saving} onClick={onSave}>
+                  {t.selfUpdate.saveBtn}
+                </Button>
+              )}
+            </Flex>
           </Flex>
+          {extraRightAction}
         </Flex>
       </Space>
       {safetyModal}

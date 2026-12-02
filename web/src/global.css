@@ -388,3 +388,37 @@ html[data-theme='dark'] .dk-setup-right {
     order: 6;
   }
 }
+
+/* 设置页 DKStore 版本更新卡片：宽容器下横向分列指标对照，窄屏自动折为无多余竖线的规整排布 */
+.dk-su-card-body {
+  container-type: inline-size;
+  container-name: sucard;
+}
+
+.dk-su-metrics {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px 16px;
+}
+
+.dk-su-metric-col {
+  min-width: 0;
+}
+
+@container sucard (min-width: 540px) {
+  .dk-su-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 0;
+  }
+
+  .dk-su-metric-col + .dk-su-metric-col {
+    padding-left: 24px;
+    border-left: 1px solid var(--dk-su-split, rgba(128, 128, 128, 0.18));
+  }
+
+  .dk-su-metric-col:not(:last-child) {
+    padding-right: 24px;
+  }
+}
