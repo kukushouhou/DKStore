@@ -200,3 +200,75 @@ func TestAppendixD_PrecisionScopingAndDigestFormattingAndStatefulRules(t *testin
 		t.Fatalf("expected patch/minor/major candidates, got %+v", out9.Candidates)
 	}
 }
+
+func TestZeroMajorMinorBumpReasonAndInSeriesHints(t *testing.T) {
+	// 1. 0.8.5 -> 0.9.0（无 0.8.x 更高补丁）：归入 caution，原因为 zero_minor_bump，且绝不误生成同系列提示
+	refZeroNoPatch, _ := version.ParseImageRef("ghcr.io/org/card-bill-assistant:0.8.5")
+	out1 := Evaluate(Input{
+		Ref:             refZeroNoPatch,
+		LocalRepoDigest: "sha256:cur085",
+		RemoteManifest:  &registry.ManifestResult{RepoDigest: "sha256:cur085"},
+		CandidateTags: []registry.TagDigestEntry{
+			{Name: "0.8.5", RepoDigest: "sha256:cur085"},
+			{Name: "0.9.0", RepoDigest: "sha256:new090"},
+		},
+	})
+	if out1.Kind != KindVersionUpdate || out1.Category != CategoryCaution || out1.Reason != "zero_minor_bump" || out1.Hint != "" {
+		t.Fatalf("expected zero_minor_bump with empty Hint, got %+v", out1)
+	}
+
+	// 2. 0.8.5 -> 0.9.0（同时存在 0.8.7 补丁）：提示 in_minor_series_update:0.8.7
+	out2 := Evaluate(Input{
+		Ref:             refZeroNoPatch,
+		LocalRepoDigest: "sha256:cur085",
+		RemoteManifest:  &registry.ManifestResult{RepoDigest: "sha256:cur085"},
+		CandidateTags: []registry.TagDigestEntry{
+			{Name: "0.8.5", RepoDigest: "sha256:cur085"},
+			{Name: "0.8.7", RepoDigest: "sha256:pat087"},
+			{Name: "0.9.0", RepoDigest: "sha256:new090"},
+		},
+	})
+	if out2.Reason != "zero_minor_bump" || out2.Hint != "in_minor_series_update:0.8.7" {
+		t.Fatalf("expected zero_minor_bump + in_minor_series_update:0.8.7, got %+v", out2)
+	}
+
+	// 3. 0.9.8 -> 1.0.0（第 1 段升至 1）：原因为 major_bump，若存在 0.9.12 则提示 in_minor_series_update:0.9.12
+	refToOne, _ := version.ParseImageRef("ghcr.io/org/sub-store:0.9.8")
+	out3 := Evaluate(Input{
+		Ref:             refToOne,
+		LocalRepoDigest: "sha256:cur098",
+		RemoteManifest:  &registry.ManifestResult{RepoDigest: "sha256:cur098"},
+		CandidateTags: []registry.TagDigestEntry{
+			{Name: "0.9.8", RepoDigest: "sha256:cur098"},
+			{Name: "0.9.12", RepoDigest: "sha256:pat0912"},
+			{Name: "1.0.0", RepoDigest: "sha256:maj100"},
+		},
+	})
+	if out3.Reason != "major_bump" || out3.Hint != "in_minor_series_update:0.9.12" {
+		t.Fatalf("expected major_bump + in_minor_series_update:0.9.12, got %+v", out3)
+	}
+
+	// 4. 滚动标签 latest 反查出 0.8.5 -> 0.9.0 及 v1.9.0 -> v2.0.0 同样归入 caution
+	refLatest, _ := version.ParseImageRef("ghcr.io/org/app:latest")
+	out4 := Evaluate(Input{
+		Ref:                refLatest,
+		LocalRepoDigest:    "sha256:old085",
+		RemoteManifest:     &registry.ManifestResult{RepoDigest: "sha256:new090"},
+		CurrentMatchedTags: []string{"0.8.5"},
+		RemoteMatchedTags:  []string{"latest", "0.9.0"},
+	})
+	if out4.Category != CategoryCaution || out4.Reason != "zero_minor_bump" {
+		t.Fatalf("expected latest (0.8.5 -> 0.9.0) caution zero_minor_bump, got %+v", out4)
+	}
+
+	out5 := Evaluate(Input{
+		Ref:                refLatest,
+		LocalRepoDigest:    "sha256:old190",
+		RemoteManifest:     &registry.ManifestResult{RepoDigest: "sha256:new200"},
+		CurrentMatchedTags: []string{"v1.9.0"},
+		RemoteMatchedTags:  []string{"latest", "v2.0.0"},
+	})
+	if out5.Category != CategoryCaution || out5.Reason != "major_bump" {
+		t.Fatalf("expected latest (v1.9.0 -> v2.0.0) caution major_bump, got %+v", out5)
+	}
+}

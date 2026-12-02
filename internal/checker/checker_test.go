@@ -670,3 +670,42 @@ func TestReevaluateLocalServices_DSMAPIWithoutRepoDigestNeverDegradesToUncompara
 		t.Fatalf("expected PolicyMode=prefix and IgnorePrefix=0.5, got %+v", ov.NoUpdate[0])
 	}
 }
+
+func TestOverviewAndGetApp_NormalizesLegacyZeroMinorReasonAndContradictoryHint(t *testing.T) {
+	chk, st := newTestChecker(t, nil)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', '本机群晖 NAS', 'synology', 'dsm_api', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, updated_at) VALUES ('h1/dsm_project/card-bill-assistant', 'h1', 'card-bill-assistant', 'dsm_project', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, updated_at)
+		VALUES ('h1/dsm_project/card-bill-assistant/main', 'h1/dsm_project/card-bill-assistant', 'card-bill-assistant', 'running', 'ghcr.io/org/card-bill-assistant:0.8.5', 'sha256:11', 'sha256:11', 'linux/amd64', ?)`, now)
+	// 模拟升级前 SQLite 中遗留的旧 major_bump 原因与自相矛盾的 in_series_update:0.9.0 提示
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, reason, current_version, target_version, target_ref, target_digest, hint, checked_at)
+		VALUES ('h1/dsm_project/card-bill-assistant/main', 'version_update', 'caution', 'major_bump', '0.8.5', '0.9.0', 'ghcr.io/org/card-bill-assistant:0.9.0', 'sha256:22', 'in_series_update:0.9.0', ?)`, now)
+
+	ov, err := chk.Overview(ctx, "", i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	if len(ov.Caution) != 1 {
+		t.Fatalf("expected 1 caution card, got %d", len(ov.Caution))
+	}
+	c := ov.Caution[0]
+	if c.Services[0].Reason != "zero_minor_bump" || !strings.Contains(c.ReasonText, "0.x 阶段跨中版本更新") || strings.Contains(c.ReasonText, "跨大版本") {
+		t.Fatalf("expected normalized zero_minor_bump reasonText, got reason=%q text=%q", c.Services[0].Reason, c.ReasonText)
+	}
+	if c.Services[0].Hint != "" {
+		t.Fatalf("expected contradictory in_series_update:0.9.0 hint to be cleared, got %q", c.Services[0].Hint)
+	}
+
+	detail, err := chk.GetApp(ctx, "h1/dsm_project/card-bill-assistant", i18n.ZhCN)
+	if err != nil || detail == nil {
+		t.Fatalf("GetApp: err=%v detail=%v", err, detail)
+	}
+	if detail.Services[0].Reason != "zero_minor_bump" || detail.Services[0].Hint != "" {
+		t.Fatalf("expected GetApp normalized zero_minor_bump + empty hint, got %+v", detail.Services[0])
+	}
+}

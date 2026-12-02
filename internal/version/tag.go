@@ -401,7 +401,8 @@ func CompatibleCandidate(current, candidate ParsedTag) bool {
 }
 
 // SameSeries 判断 candidate 与 current 是否处于同一发行系列。
-// seriesMode="minor" 时要求前两段（major.minor）相同；默认要求第 1 段（major）相同。
+// seriesMode="minor" 时要求前两段（major.minor）相同；
+// 默认要求第 1 段（major）相同，但当两端均为 SemVer 且主版本号均为 0（0.x 阶段）时要求第 2 段（minor）也相同。
 func SameSeries(current, candidate ParsedTag, seriesMode string) bool {
 	sa := segmentsOf(current)
 	sb := segmentsOf(candidate)
@@ -413,6 +414,9 @@ func SameSeries(current, candidate ParsedTag, seriesMode string) bool {
 	}
 	if seriesMode == "minor" {
 		return at(sa, 0) == at(sb, 0) && at(sa, 1) == at(sb, 1)
+	}
+	if current.Scheme == SchemeSemVer && candidate.Scheme == SchemeSemVer && at(sa, 0) == 0 && at(sb, 0) == 0 {
+		return at(sa, 1) == at(sb, 1)
 	}
 	return at(sa, 0) == at(sb, 0)
 }

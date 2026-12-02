@@ -56,7 +56,7 @@ type Input struct {
 type Output struct {
 	Kind               Kind           `json:"kind"`
 	Category           Category       `json:"category,omitempty"`
-	Reason             string         `json:"reason,omitempty"` // major_bump | database | database_suspected | database_cross_series | pinned_digest | republished
+	Reason             string         `json:"reason,omitempty"` // major_bump | zero_minor_bump | database | database_suspected | database_cross_series | pinned_digest | republished
 	ReasonText         string         `json:"reasonText,omitempty"`
 	CurrentVersion     string         `json:"currentVersion,omitempty"`
 	CurrentResolvedTag string         `json:"currentResolvedTag,omitempty"` // 真实识别到的可拉取精确旧版本标签
@@ -525,13 +525,11 @@ func Evaluate(in Input) Output {
 			out.TargetDigest = latestOverEntry.RepoDigest
 		}
 		out.TargetTags = []string{latestOverall.Raw}
-		if isMajorBump(curTag, *latestOverall) {
+		if bumpReason := classifyBumpReason(curTag, *latestOverall); bumpReason != "" {
 			out.Category = CategoryCaution
-			out.Reason = "major_bump"
+			out.Reason = bumpReason
 			out.ReasonText = i18n.FormatReason(lang, out.Reason, "", in.Ref.Tag, latestOverall.Raw)
-			if latestInSeries != nil {
-				out.Hint = "in_series_update:" + latestInSeries.Raw
-			}
+			out.Hint = inSeriesHintFor(curTag, latestInSeries, *latestOverall)
 		} else {
 			out.Category = CategoryNormal
 		}
@@ -582,7 +580,6 @@ func Evaluate(in Input) Output {
 					}
 					if bestCand != nil {
 						out.Kind = KindVersionUpdate
-						out.Category = CategoryNormal
 						out.TargetVersion = bestCand.Raw
 						out.TargetResolvedTag = bestCand.Raw
 						out.TargetRef = in.Ref.WithTag(bestCand.Raw)
@@ -590,6 +587,13 @@ func Evaluate(in Input) Output {
 							out.TargetDigest = bestEntry.RepoDigest
 						}
 						out.TargetTags = []string{bestCand.Raw}
+						if bumpReason := classifyBumpReason(pBase, *bestCand); bumpReason != "" {
+							out.Category = CategoryCaution
+							out.Reason = bumpReason
+							out.ReasonText = i18n.FormatReason(lang, out.Reason, "", out.CurrentVersion, out.TargetVersion)
+						} else {
+							out.Category = CategoryNormal
+						}
 						out.Links = resolveLinks(ruleSet, in.Ref, nil, in.Labels, out.TargetVersion)
 						return out
 					}
@@ -602,7 +606,17 @@ func Evaluate(in Input) Output {
 		out.Kind = KindDigestUpdate
 		out.Category = CategoryNormal
 		applyDigestVersions(remoteBest, remoteResolvedTag)
-		if remoteBest == "" && curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3 {
+		if curDisplay != "" && remoteBest != "" {
+			pCur := version.ParseTag(curDisplay)
+			pRem := version.ParseTag(remoteBest)
+			if pCur.Precision >= 2 && pRem.Precision >= 2 && version.Compare(pRem, pCur) > 0 {
+				if bumpReason := classifyBumpReason(pCur, pRem); bumpReason != "" {
+					out.Category = CategoryCaution
+					out.Reason = bumpReason
+					out.ReasonText = i18n.FormatReason(lang, out.Reason, "", out.CurrentVersion, out.TargetVersion)
+				}
+			}
+		} else if remoteBest == "" && curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3 {
 			out.Reason = "republished"
 			out.ReasonText = i18n.FormatReason(lang, out.Reason, "", out.CurrentVersion, out.TargetVersion)
 		}
@@ -626,10 +640,11 @@ func Evaluate(in Input) Output {
 			out.TargetDigest = latestOverEntry.RepoDigest
 		}
 		out.TargetTags = []string{latestOverall.Raw}
-		if isMajorBump(curTag, *latestOverall) {
+		if bumpReason := classifyBumpReason(curTag, *latestOverall); bumpReason != "" {
 			out.Category = CategoryCaution
-			out.Reason = "major_bump"
+			out.Reason = bumpReason
 			out.ReasonText = i18n.FormatReason(lang, out.Reason, "", in.Ref.Tag, latestOverall.Raw)
+			out.Hint = inSeriesHintFor(curTag, latestInSeries, *latestOverall)
 		} else {
 			out.Category = CategoryNormal
 		}
@@ -641,14 +656,79 @@ func Evaluate(in Input) Output {
 	return out
 }
 
-func isMajorBump(cur, target version.ParsedTag) bool {
+func classifyBumpReason(cur, target version.ParsedTag) string {
 	if cur.Scheme != version.SchemeSemVer || target.Scheme != version.SchemeSemVer {
-		return false
+		return ""
 	}
-	if cur.Major == 0 && target.Major == 0 {
-		return target.Minor > cur.Minor
+	if target.Major > cur.Major {
+		return "major_bump"
 	}
-	return target.Major > cur.Major
+	if cur.Major == 0 && target.Major == 0 && target.Minor > cur.Minor {
+		return "zero_minor_bump"
+	}
+	return ""
+}
+
+func inSeriesHintFor(cur version.ParsedTag, inSeries *version.ParsedTag, overall version.ParsedTag) string {
+	if inSeries == nil || strings.EqualFold(inSeries.Raw, overall.Raw) {
+		return ""
+	}
+	if cur.Scheme == version.SchemeSemVer && cur.Major == 0 {
+		return "in_minor_series_update:" + inSeries.Raw
+	}
+	return "in_series_update:" + inSeries.Raw
+}
+
+// DetectDisplayBumpReason 从格式化后的起止展示版本号（如 "0.8.5"、"latest (0.9.0)"）判定跨大版本或 0.x 跨中版本原因码。
+func DetectDisplayBumpReason(curDisplay, targetDisplay string) string {
+	curConcrete := version.UnwrapDisplayVersion(curDisplay)
+	tgtConcrete := version.UnwrapDisplayVersion(targetDisplay)
+	if curConcrete == "" || tgtConcrete == "" {
+		return ""
+	}
+	pCur := version.ParseTag(curConcrete)
+	pTgt := version.ParseTag(tgtConcrete)
+	if pCur.Precision < 2 || pTgt.Precision < 2 || version.Compare(pTgt, pCur) <= 0 {
+		return ""
+	}
+	return classifyBumpReason(pCur, pTgt)
+}
+
+// NormalizeBumpReason 将数据库中历史存储的 major_bump 按真实起止版本号归一化为 major_bump 或 zero_minor_bump。
+func NormalizeBumpReason(reasonCode, curDisplay, targetDisplay string) string {
+	if reasonCode != "major_bump" {
+		return reasonCode
+	}
+	if r := DetectDisplayBumpReason(curDisplay, targetDisplay); r != "" {
+		return r
+	}
+	return reasonCode
+}
+
+// NormalizeInSeriesHint 校验并归一化同系列更新提示（消除历史残留的起止同版本号矛盾提示，并区分 0.x 中版本内补丁提示）。
+func NormalizeInSeriesHint(hint, curDisplay, targetDisplay string) string {
+	kind, val, ok := strings.Cut(strings.TrimSpace(hint), ":")
+	if !ok || (kind != "in_series_update" && kind != "in_minor_series_update") {
+		return hint
+	}
+	val = strings.TrimSpace(val)
+	curConcrete := version.UnwrapDisplayVersion(curDisplay)
+	tgtConcrete := version.UnwrapDisplayVersion(targetDisplay)
+	if val == "" || (tgtConcrete != "" && strings.EqualFold(val, tgtConcrete)) {
+		return ""
+	}
+	pCur := version.ParseTag(curConcrete)
+	pVal := version.ParseTag(val)
+	if pCur.Scheme != version.SchemeUnknown && pVal.Scheme != version.SchemeUnknown {
+		if !version.SameSeries(pCur, pVal, "major") || version.Compare(pVal, pCur) <= 0 {
+			return ""
+		}
+		if pCur.Scheme == version.SchemeSemVer && pCur.Major == 0 {
+			return "in_minor_series_update:" + val
+		}
+		return "in_series_update:" + val
+	}
+	return hint
 }
 
 func resolveLinks(rs *rules.Set, ref version.ParsedRef, dbRule *rules.DatabaseRule, labels map[string]string, targetVer string) rules.RepoLink {

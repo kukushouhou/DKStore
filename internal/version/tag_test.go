@@ -196,3 +196,18 @@ func TestExactTagNeverOverwrittenByUnrelatedVersion(t *testing.T) {
 		t.Fatalf("FormatTagVersionDisplay(latest, 0.8.5) = %q, want latest (0.8.5)", got)
 	}
 }
+
+func TestSameSeriesZeroMajorSemVer(t *testing.T) {
+	if !SameSeries(ParseTag("0.8.5"), ParseTag("0.8.7"), "major") {
+		t.Fatal("expected 0.8.5 and 0.8.7 to be in the same 0.8 series")
+	}
+	if SameSeries(ParseTag("0.8.5"), ParseTag("0.9.0"), "major") {
+		t.Fatal("expected 0.8.5 and 0.9.0 NOT to be in the same series")
+	}
+	if !SameSeries(ParseTag("1.8.5"), ParseTag("1.9.0"), "major") {
+		t.Fatal("expected 1.8.5 and 1.9.0 to be in the same 1.x major series")
+	}
+	if SameSeries(ParseTag("0.9.8"), ParseTag("1.0.0"), "major") {
+		t.Fatal("expected 0.9.8 and 1.0.0 NOT to be in the same series")
+	}
+}

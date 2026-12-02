@@ -33,6 +33,21 @@ func TestNormalizeAndFormat(t *testing.T) {
 	if !strings.Contains(tEn, "1 container update") || !strings.Contains(bEn, "Available Updates") {
 		t.Fatalf("unexpected en notification: %s / %s", tEn, bEn)
 	}
+
+	zhZero := FormatReason(ZhCN, "zero_minor_bump", "", "0.8.5", "0.9.0")
+	enZero := FormatReason(EnUS, "zero_minor_bump", "", "0.8.5", "0.9.0")
+	if !strings.Contains(zhZero, "0.x 阶段跨中版本更新") || strings.Contains(zhZero, "跨大版本") {
+		t.Fatalf("unexpected zh zero_minor_bump: %q", zhZero)
+	}
+	if !strings.Contains(enZero, "0.x minor version upgrade") {
+		t.Fatalf("unexpected en zero_minor_bump: %q", enZero)
+	}
+	if got := FormatHint(ZhCN, "in_minor_series_update:0.8.7"); !strings.Contains(got, "当前中版本内另有小版本更新：0.8.7") {
+		t.Fatalf("unexpected zh in_minor_series_update hint: %q", got)
+	}
+	if got := FormatHint(EnUS, "in_minor_series_update:0.8.7"); !strings.Contains(got, "0.8.7") {
+		t.Fatalf("unexpected en in_minor_series_update hint: %q", got)
+	}
 }
 
 func TestFormatUpdateError_HumanizedPlainLanguage(t *testing.T) {

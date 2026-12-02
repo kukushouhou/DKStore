@@ -370,9 +370,27 @@ func resolveServiceRoleAndLinks(svcName, imageRef, labelsJSON, storedReason stri
 			roleKind = hKind
 		}
 	}
-	if dbName != "" && roleKind == "" {
-		roleKind = "database"
+		if dbName != "" && roleKind == "" {
+			roleKind = "database"
+		}
+		return
+}
+
+func normalizeStoredFindingRisk(isUpd bool, fCat, reasonCode, dbName, fHint, curVer, displayTarget string) (normCat, normReason, normHint string) {
+	normCat = fCat
+	normReason = reasonCode
+	normHint = fHint
+	if !isUpd {
+		return
 	}
+	normReason = classify.NormalizeBumpReason(normReason, curVer, displayTarget)
+	if dbName == "" && normCat == string(classify.CategoryNormal) && normReason == "" {
+		if bump := classify.DetectDisplayBumpReason(curVer, displayTarget); bump != "" {
+			normCat = string(classify.CategoryCaution)
+			normReason = bump
+		}
+	}
+	normHint = classify.NormalizeInSeriesHint(normHint, curVer, displayTarget)
 	return
 }
 
@@ -660,6 +678,7 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 		if isUpd {
 			displayTarget = i18n.FormatTargetVersion(lang, tgtVer)
 		}
+		fCat, reasonCode, fHint = normalizeStoredFindingRisk(isUpd, fCat, reasonCode, dbName, fHint, curVer, displayTarget)
 		reasonText := i18n.FormatReasonWithRole(lang, reasonCode, dbName, roleKind, curVer, displayTarget)
 		hintText := i18n.FormatHint(lang, fHint)
 		localErrMsg := i18n.FormatRegistryError(lang, errKind, errMsg)
@@ -862,6 +881,7 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 		if isUpd {
 			displayTarget = i18n.FormatTargetVersion(lang, tgtVer)
 		}
+		fCat, reasonCode, fHint = normalizeStoredFindingRisk(isUpd, fCat, reasonCode, dbName, fHint, curVer, displayTarget)
 		reasonText := i18n.FormatReasonWithRole(lang, reasonCode, dbName, roleKind, curVer, displayTarget)
 		hintText := i18n.FormatHint(lang, fHint)
 		localErrMsg := i18n.FormatRegistryError(lang, errKind, errMsg)
