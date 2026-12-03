@@ -6,6 +6,20 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+### 新功能
+- **更新策略下载源与源码仓库快捷跳转**：设置页「DKStore 版本更新」卡片「更新策略」中的 `GitHub`、官方镜像源与自定义镜像支持点击在新标签页快速打开对应源码仓库或镜像站点（域名替换模式下直达镜像仓库页），展开「更新设置」面板中的 `github.com/` 前缀同步支持点击前往源码仓库 ([`d288313`](https://github.com/kukushouhou/DKStore/commit/d288313))
+
+### 问题修复
+- **版本更新说明未按 Markdown 渲染修复**：修复设置页「DKStore 版本更新」展开版本说明时直接显示 `###`、`**` 等原始 Markdown 字符的问题，现改为排版清晰的只读 Markdown 文本框，支持标题、列表、行内代码、表格横向滚动及点击提交记录链接跳转 ([`d288313`](https://github.com/kukushouhou/DKStore/commit/d288313))
+
+---
+
+### Features
+- **Quick Links for Update Source & Repository**: `GitHub`, `Official Mirror`, and `Custom Mirror` under `Update Policy` in the `DKStore Version Update` card on the Settings page are now clickable links that open the corresponding repository or mirror site in a new tab (jumping directly to the mirrored repository page in host-replacement mode), alongside a clickable `github.com/` prefix inside the expanded `Update Settings` panel ([`d288313`](https://github.com/kukushouhou/DKStore/commit/d288313))
+
+### Fixes
+- **Release Notes Raw Markdown Display Fix**: Fixed expanded release notes in `DKStore Version Update` displaying raw `###`, `**`, and link syntax as plain text; release notes now render in a formatted read-only Markdown view supporting headings, lists, inline code, horizontally scrollable tables, and clickable commit links ([`d288313`](https://github.com/kukushouhou/DKStore/commit/d288313))
+
 ## [v1.0.0-beta.3] - 2026-12-03
 
 ### 新功能
