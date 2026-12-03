@@ -253,20 +253,20 @@ func TestPullImageStreamWithSizes_ZeroStartAndAccurateManifestTotal(t *testing.T
 	}
 
 	// 2. 小层（10MB）进入 Extracting（90MB 解压流）及完成时：
-	//    总待下载体积必须稳定锁定为 200MB（绝不被 90MB 解压大小污染），且大进度条严禁冲到 80%（10/200 仅约 4%~5%）
+	//    总镜像真实体积稳定锁定为 250MB（50MB 本地已复用 + 200MB 待拉取，绝不被 90MB 解压大小污染），已就绪为 60MB（50MB + 10MB）
 	extractEv := events[8]
 	doneSmallEv := events[9]
-	if extractEv.TotalBytes != 200_000_000 || extractEv.DownloadedBytes != 10_000_000 {
-		t.Fatalf("extracting must not pollute download bytes, got %d / %d", extractEv.DownloadedBytes, extractEv.TotalBytes)
+	if extractEv.TotalBytes != 250_000_000 || extractEv.DownloadedBytes != 60_000_000 {
+		t.Fatalf("extracting must report full image bytes 60MB/250MB without extract-size pollution, got %d / %d", extractEv.DownloadedBytes, extractEv.TotalBytes)
 	}
-	if doneSmallEv.Percent > 10 {
-		t.Fatalf("after 10MB of 200MB completed, percent must stay <=10%%, got %d%%", doneSmallEv.Percent)
+	if doneSmallEv.Percent < 15 || doneSmallEv.Percent > 30 {
+		t.Fatalf("after 60MB of 250MB ready, percent should reflect ~20%%, got %d%%", doneSmallEv.Percent)
 	}
 
-	// 3. 全部层完成后到达 85%
+	// 3. 全部层完成后到达 85%（250MB / 250MB）
 	finalEv := events[len(events)-1]
-	if finalEv.Percent != 85 || finalEv.DownloadedBytes != 200_000_000 || finalEv.TotalBytes != 200_000_000 {
-		t.Fatalf("expected final pull 85%% (200MB/200MB), got pct=%d (%d/%d)", finalEv.Percent, finalEv.DownloadedBytes, finalEv.TotalBytes)
+	if finalEv.Percent != 85 || finalEv.DownloadedBytes != 250_000_000 || finalEv.TotalBytes != 250_000_000 {
+		t.Fatalf("expected final pull 85%% (250MB/250MB), got pct=%d (%d/%d)", finalEv.Percent, finalEv.DownloadedBytes, finalEv.TotalBytes)
 	}
 }
 

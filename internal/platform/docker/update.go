@@ -628,6 +628,7 @@ func (a *Adapter) pullImageStreamOnce(
 			inputs = append(inputs, platform.WeightedLayerInput{
 				Status:    l.status,
 				Cached:    l.cached,
+				SizeBytes: l.sizeBytes,
 				DLCurrent: l.dlCurrent,
 				DLTotal:   l.dlTotal,
 				StagePct:  l.pct,
