@@ -773,10 +773,11 @@ export interface RegistryCred {
 
 export interface LayerProgress {
   id: string
-  status: 'waiting' | 'downloading' | 'extracting' | 'done' | string
+  status: 'waiting' | 'downloading' | 'downloaded' | 'extracting' | 'done' | string
   current: number
   total: number
   percent: number
+  cached?: boolean
 }
 
 export interface PullProgress {

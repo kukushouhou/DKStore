@@ -25,18 +25,14 @@ import { api, type LayerProgress, type OverviewResponse, type UpdateJobItem } fr
 import { useOrderedQueueJobs } from '../hooks/useUpdateQueue'
 import { useI18n } from '../i18n'
 import { useUIStore, type ProgressStyle } from '../store/ui'
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let val = bytes
-  let idx = 0
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024
-    idx++
-  }
-  return `${val.toFixed(idx > 1 ? 1 : 0)} ${units[idx]}`
-}
+import {
+  DOWNLOADED_SLOT_BG,
+  EXTRACT_BAR_COLOR,
+  formatBytes,
+  getExtractTextColor,
+  isLayerDownloaded,
+  resolveJobProgressDisplay,
+} from '../utils/pullProgress'
 
 function extractTagLabel(version?: string, imageRef?: string): string {
   if (version && version.trim()) return version.trim()
@@ -103,45 +99,18 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
     })()
   }
 
-  const formatPhaseText = (job: UpdateJobItem): string => {
-    if (job.status === 'queued') return t.queue.statusQueued
-    if (job.status === 'succeeded') {
-      return job.kind === 'create' ? t.queue.statusCreateSucceeded : t.queue.statusSucceeded
-    }
-    if (job.status === 'failed') {
-      return (
-        job.errorMsg ||
-        job.errorCode ||
-        (job.kind === 'create' ? t.queue.statusCreateFailed : t.queue.statusFailed)
-      )
-    }
-    switch (job.phase || job.progress?.phase) {
-      case 'precheck':
-        return t.home.phasePrecheck
-      case 'pulling':
-        return (job.progress?.totalLayers ?? 0) === 0 && (job.progress?.downloadedBytes ?? 0) === 0
-          ? t.home.phaseFetchingLayers
-          : t.home.phasePulling
-      case 'recreating':
-        return t.home.phaseRecreating
-      case 'verifying':
-        return t.home.phaseVerifying
-      case 'done':
-        return t.home.phaseDone
-      default:
-        return job.progress?.statusText || t.home.updating
-    }
-  }
+  const extractTextColor = getExtractTextColor(token.colorBgContainer)
 
   const formatLayerStatus = (layer: LayerProgress, isDone: boolean): string => {
-    if (isDone) return t.queue.layerDone
+    if (isDone) return layer.cached ? t.queue.layerCached : t.queue.layerDone
+    if (isLayerDownloaded(layer)) return t.queue.layerDownloaded
     switch (layer.status) {
       case 'downloading':
-        return (layer.percent ?? 0) >= 100 ? t.queue.layerDownloaded : t.queue.layerDownloading
+        return t.queue.layerDownloading
       case 'extracting':
         return t.queue.layerExtracting
       case 'done':
-        return t.queue.layerDone
+        return layer.cached ? t.queue.layerCached : t.queue.layerDone
       default:
         return t.queue.layerWaiting
     }
@@ -317,9 +286,8 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
             job.status === 'succeeded'
               ? 100
               : Math.max(0, Math.min(100, job.progress?.percent ?? 0))
-          const phaseText = formatPhaseText(job)
-          const hasBytes =
-            job.status === 'running' && (job.progress?.totalBytes ?? 0) > 0
+          const { isExtractingStage, phaseText, byteText } = resolveJobProgressDisplay(job, t)
+          const hasBytes = job.status === 'running' && Boolean(byteText)
 
           return (
             <Card
@@ -503,10 +471,21 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
               ) : (
                 <Flex align="center" justify="space-between" gap={8}>
                   <Typography.Text
-                    type={job.status === 'succeeded' ? 'success' : 'secondary'}
-                    strong={job.status === 'succeeded'}
+                    type={
+                      job.status === 'succeeded'
+                        ? 'success'
+                        : isExtractingStage
+                          ? undefined
+                          : 'secondary'
+                    }
+                    strong={job.status === 'succeeded' || isExtractingStage}
                     ellipsis={{ tooltip: phaseText }}
-                    style={{ fontSize: token.fontSizeSM, minWidth: 0, flex: 1 }}
+                    style={{
+                      fontSize: token.fontSizeSM,
+                      minWidth: 0,
+                      flex: 1,
+                      color: isExtractingStage ? extractTextColor : undefined,
+                    }}
                   >
                     {phaseText}
                   </Typography.Text>
@@ -520,44 +499,62 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                         flexShrink: 0,
                       }}
                     >
-                      {formatBytes(job.progress.downloadedBytes)} /{' '}
-                      {formatBytes(job.progress.totalBytes)}
+                      {byteText}
                     </Typography.Text>
                   )}
                 </Flex>
               )}
 
-              {/* 第三行：分层细条（默认）或 整体单条 */}
+              {/* 第四行：分层细条（默认：蓝=下载，紫罗兰流光=正在解压，绿=完成）或 整体单条 */}
               {showLayered ? (
                 <Flex align="center" gap={8}>
-                  <Flex align="center" gap={3} style={{ flex: 1, minWidth: 0 }}>
+                  <Flex
+                    align="center"
+                    gap={layers.length > 24 ? 2 : 3}
+                    style={{ flex: 1, minWidth: 0 }}
+                  >
                     {layers.map((layer, idx) => {
                       const isDone = job.status === 'succeeded' || layer.status === 'done'
+                      const isExtracting = !isDone && layer.status === 'extracting'
+                      const isDownloaded = !isDone && !isExtracting && isLayerDownloaded(layer)
+                      const isDownloading = !isDone && !isExtracting && !isDownloaded && layer.status === 'downloading'
                       const stagePct = Math.max(0, Math.min(100, layer.percent ?? 0))
                       const pct = isDone
                         ? 100
-                        : layer.status === 'extracting'
-                          ? 55 + Math.round(0.44 * (layer.percent !== undefined ? stagePct : 50))
-                          : layer.status === 'downloading'
-                            ? Math.round(0.55 * stagePct)
-                            : 0
+                        : isExtracting
+                          ? Math.max(6, stagePct)
+                          : isDownloaded
+                            ? 100
+                            : isDownloading
+                              ? stagePct
+                              : 0
                       const isFailedLayer =
                         job.status === 'failed' &&
                         !isDone &&
                         (hasExtracting
                           ? layer.status === 'extracting'
-                          : layer.status === 'downloading' || pct > 0)
+                          : isDownloading || isDownloaded || pct > 0)
+                      const slotBg =
+                        isExtracting && job.status === 'running'
+                          ? DOWNLOADED_SLOT_BG
+                          : token.colorFillSecondary
                       const fillBg = isDone
                         ? token.colorSuccess
                         : isFailedLayer
                           ? token.colorError
                           : job.status === 'failed'
                             ? token.colorTextQuaternary
-                            : token.colorPrimary
+                            : isExtracting
+                              ? EXTRACT_BAR_COLOR
+                              : token.colorPrimary
+                      const fillOpacity =
+                        !isDone && !isFailedLayer && job.status !== 'failed' && isDownloaded
+                          ? 0.52
+                          : 1
                       const sizeInfo =
-                        layer.total > 0
+                        !isDone && layer.total > 0
                           ? ` · ${formatBytes(layer.current)} / ${formatBytes(layer.total)} (${Math.round(stagePct)}%)`
-                          : stagePct > 0 && !isDone
+                          : stagePct > 0 && !isDone && !isDownloaded
                             ? ` (${Math.round(stagePct)}%)`
                             : ''
                       const tip = `${t.queue.layerIdLabel} ${layer.id || idx + 1}: ${formatLayerStatus(layer, isDone)}${sizeInfo}`
@@ -568,20 +565,26 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                             title={tip}
                             style={{
                               flex: 1,
-                              minWidth: 3,
+                              minWidth: layers.length > 24 ? 2 : 3,
                               height: 8,
                               borderRadius: token.borderRadiusXS,
-                              background: token.colorFillSecondary,
+                              background: slotBg,
                               overflow: 'hidden',
                             }}
                           >
                             <div
+                              className={
+                                isExtracting && job.status === 'running'
+                                  ? 'dk-card-progress-fill'
+                                  : undefined
+                              }
                               style={{
                                 width: `${pct}%`,
                                 height: '100%',
                                 borderRadius: token.borderRadiusXS,
                                 background: fillBg,
-                                transition: 'width 0.22s ease, background-color 0.2s ease',
+                                opacity: fillOpacity,
+                                transition: 'width 0.2s ease, background-color 0.2s ease',
                               }}
                             />
                           </div>
@@ -605,6 +608,9 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                 <Progress
                   size="small"
                   percent={Math.round(unifiedPct)}
+                  strokeColor={
+                    job.status === 'running' && isExtractingStage ? EXTRACT_BAR_COLOR : undefined
+                  }
                   status={
                     job.status === 'failed'
                       ? 'exception'

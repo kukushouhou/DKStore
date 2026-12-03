@@ -49,18 +49,11 @@ import ProjectUpdateModal from './ProjectUpdateModal'
 import StoppedUpdateModal from './StoppedUpdateModal'
 import VersionPickerModal from './VersionPickerModal'
 import { unwrapConcreteVersion } from './versionUtils'
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let val = bytes
-  let idx = 0
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024
-    idx++
-  }
-  return `${val.toFixed(idx > 1 ? 1 : 0)} ${units[idx]}`
-}
+import {
+  EXTRACT_BAR_COLOR,
+  getExtractTextColor,
+  resolveJobProgressDisplay,
+} from '../utils/pullProgress'
 
 function extractJobStructuredError(
   job: UpdateJobItem,
@@ -253,39 +246,6 @@ export default function AppCard({
     }
     return list
   }, [app.key, app.services, lastFinishedJobs, updateQueueJobs])
-
-  const formatPhaseText = useCallback(
-    (job: UpdateJobItem): string => {
-      if (job.status === 'queued') return t.queue.statusQueued
-      switch (job.phase || job.progress?.phase) {
-        case 'precheck':
-          return t.home.phasePrecheck
-        case 'pulling':
-          return (job.progress?.totalLayers ?? 0) === 0 &&
-            (job.progress?.downloadedBytes ?? 0) === 0
-            ? t.home.phaseFetchingLayers
-            : t.home.phasePulling
-        case 'recreating':
-          return t.home.phaseRecreating
-        case 'verifying':
-          return t.home.phaseVerifying
-        case 'done':
-          return t.home.phaseDone
-        default:
-          return job.progress?.statusText || job.phase || t.home.updating
-      }
-    },
-    [
-      t.home.phaseDone,
-      t.home.phaseFetchingLayers,
-      t.home.phasePrecheck,
-      t.home.phasePulling,
-      t.home.phaseRecreating,
-      t.home.phaseVerifying,
-      t.home.updating,
-      t.queue.statusQueued,
-    ],
-  )
 
   const isSvcNotRunning = (svc: ServiceItem | null | undefined): boolean =>
     Boolean(svc?.state && svc.state.trim() && svc.state !== 'running')
@@ -664,32 +624,39 @@ export default function AppCard({
     return Math.max(0, Math.min(100, Math.round(sum / activeJobsForApp.length)))
   }, [activeJobsForApp])
 
-  const activeStatusLine = useMemo(() => {
-    if (!activePrimaryJob) return t.home.phasePrecheck
+  const extractTextColor = getExtractTextColor(token.colorBgContainer)
+
+  const activeProgressInfo = useMemo(() => {
+    if (!activePrimaryJob) {
+      return { isExtractingStage: false, statusLine: t.home.phasePrecheck }
+    }
     const svcPrefix =
       activeJobsForApp.length > 1 &&
       activePrimaryJob.serviceName &&
       activePrimaryJob.serviceName !== 'main'
         ? `${activePrimaryJob.serviceName}: `
         : ''
-    const phase = formatPhaseText(activePrimaryJob)
+    const { isExtractingStage, phaseText, byteText } = resolveJobProgressDisplay(
+      activePrimaryJob,
+      t,
+    )
+    if (byteText) {
+      return { isExtractingStage, statusLine: `${svcPrefix}${phaseText} · ${byteText}` }
+    }
     const prog = activePrimaryJob.progress
-    if ((prog?.totalBytes ?? 0) > 0) {
-      return `${svcPrefix}${phase} · ${formatBytes(prog.downloadedBytes ?? 0)} / ${formatBytes(prog.totalBytes ?? 0)}`
+    if (!isExtractingStage && (prog?.totalLayers ?? 0) > 0) {
+      return {
+        isExtractingStage,
+        statusLine: `${svcPrefix}${phaseText} · ${t.home.layerStat
+          .replace('{done}', String(prog.completedLayers ?? 0))
+          .replace('{total}', String(prog.totalLayers ?? 0))}`,
+      }
     }
-    if ((prog?.totalLayers ?? 0) > 0) {
-      return `${svcPrefix}${phase} · ${t.home.layerStat
-        .replace('{done}', String(prog.completedLayers ?? 0))
-        .replace('{total}', String(prog.totalLayers ?? 0))}`
-    }
-    return `${svcPrefix}${phase}`
-  }, [
-    activeJobsForApp.length,
-    activePrimaryJob,
-    formatPhaseText,
-    t.home.layerStat,
-    t.home.phasePrecheck,
-  ])
+    return { isExtractingStage, statusLine: `${svcPrefix}${phaseText}` }
+  }, [activeJobsForApp.length, activePrimaryJob, t])
+
+  const activeStatusLine = activeProgressInfo.statusLine
+  const activeExtracting = activeProgressInfo.isExtractingStage
 
   const displayTargetVer = activePrimaryJob?.targetVersion || tgtVer
 
@@ -1103,9 +1070,16 @@ export default function AppCard({
           >
             <Flex align="center" justify="space-between" gap={8} style={{ lineHeight: '16px' }}>
               <Typography.Text
-                type="secondary"
+                type={activeExtracting ? undefined : 'secondary'}
+                strong={activeExtracting}
                 ellipsis={{ tooltip: activeStatusLine }}
-                style={{ fontSize: token.fontSizeSM, lineHeight: '16px', flex: 1, minWidth: 0 }}
+                style={{
+                  fontSize: token.fontSizeSM,
+                  lineHeight: '16px',
+                  flex: 1,
+                  minWidth: 0,
+                  color: activeExtracting ? extractTextColor : undefined,
+                }}
               >
                 {activeStatusLine}
               </Typography.Text>
@@ -1148,10 +1122,10 @@ export default function AppCard({
                   width: `${activeProgressPercent}%`,
                   height: '100%',
                   borderRadius: 999,
-                  background: token.colorPrimary,
+                  background: activeExtracting ? EXTRACT_BAR_COLOR : token.colorPrimary,
                   position: 'relative',
                   overflow: 'hidden',
-                  transition: 'width 0.24s ease',
+                  transition: 'width 0.24s ease, background-color 0.2s ease',
                 }}
               />
             </div>

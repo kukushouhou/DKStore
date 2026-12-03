@@ -147,6 +147,11 @@ html[data-theme='dark'] .dk-setup-right {
   }
 }
 
+.dk-card-progress-fill {
+  position: relative;
+  overflow: hidden;
+}
+
 .dk-card-progress-fill::after {
   content: '';
   position: absolute;
@@ -154,10 +159,10 @@ html[data-theme='dark'] .dk-setup-right {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.38) 50%,
+    rgba(255, 255, 255, 0.44) 50%,
     transparent 100%
   );
-  animation: dk-progress-shimmer 1.6s ease-in-out infinite;
+  animation: dk-progress-shimmer 1.35s ease-in-out infinite;
 }
 
 /* 版本列表行：仅在鼠标悬停或键盘聚焦该行时，紧跟版本标签后面显现「忽略 / 取消忽略」按钮 */

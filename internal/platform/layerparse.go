@@ -48,43 +48,68 @@ func LookupLayerSize(sizes map[string]int64, layerID string) int64 {
 
 // WeightedLayerInput 描述单层用于计算整体拉取百分比与真实下载流量的输入状态。
 type WeightedLayerInput struct {
-	Status    string // waiting | downloading | extracting | done
+	Status    string // waiting | downloading | downloaded | extracting | done
 	Cached    bool   // true 表示本地 Already exists，无需网络下载
 	DLCurrent int64  // 已下载压缩字节数
 	DLTotal   int64  // 该层真实压缩总字节数（来自 Manifest 预读或 Downloading 事件）
 	StagePct  int    // 当前阶段（下载或解压）0..100 进度
 }
 
+// CollectUnseenLayerInputs 将 Manifest 预读字典中尚未在实时流中露面的镜像层（按 12 位短 ID 去重匹配）补充为 waiting 输入项，
+// 防止前几个小层或缓存层先到达时总字节数与整体百分比提前冲顶。
+func CollectUnseenLayerInputs(layerSizes map[string]int64, seenIDs []string) []WeightedLayerInput {
+	if len(layerSizes) == 0 {
+		return nil
+	}
+	var extra []WeightedLayerInput
+	for k, sz := range layerSizes {
+		if len(k) != 12 || sz <= 0 {
+			continue
+		}
+		matched := false
+		for _, sid := range seenIDs {
+			clean := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(sid, "sha256:")))
+			if clean != "" && (strings.HasPrefix(clean, k) || strings.HasPrefix(k, clean)) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			extra = append(extra, WeightedLayerInput{
+				Status:  "waiting",
+				DLTotal: sz,
+			})
+		}
+	}
+	return extra
+}
+
 // ComputeWeightedPullProgress 按全量待拉取镜像层的真实体积加权计算下载字节数与整体百分比（0%..85%）：
 //   - 未产生任何实际下载/解压进度前严格返回 0%（消除硬编码 5%/10% 假起步）；
+//   - 若当前仅见到本地缓存层（Already exists），流中途保持 0%，避免后续待拉取层尚未露面时提前锁死 85%；
 //   - 每层内下载占 70% 权重、解压占 30% 权重；本地已缓存层（Already exists）不计入待下载体积；
-//   - 若个别场景未能预读到等待层大小，对未知大小的等待层按已知层平均体积估算权重，绝不按 0 B 漏算导致提前冲顶。
+//   - 若个别场景未能预读到等待层大小，对未知大小的等待层按已知层平均体积估算权重，绝不按 0 B 漏算导致提前冲顶，
+//     且在尚有未下载完的未知体积层时 totalBytes 返回 0（仅返回实际已下载字节数），杜绝外部拼出 "X MB / X MB" 假封顶。
 func ComputeWeightedPullProgress(items []WeightedLayerInput) (downloadedBytes, totalBytes int64, pullPercent int) {
 	if len(items) == 0 {
 		return 0, 0, 0
 	}
 
 	var pullItems []WeightedLayerInput
-	allDone := true
 	for _, it := range items {
-		if it.Status != "done" {
-			allDone = false
-		}
 		if !it.Cached {
 			pullItems = append(pullItems, it)
 		}
 	}
 
-	// 若全部层均为本地缓存（Already exists），仅在全部确认完成后进入 85%
+	// 流中途若仅收到本地缓存层（尚未见到任何需下载层），严格保持 0%，由流结束汇总事件推进至 85%
 	if len(pullItems) == 0 {
-		if allDone {
-			return 0, 0, 85
-		}
 		return 0, 0, 0
 	}
 
 	anyActive := false
 	allPullDone := true
+	hasUnknownPending := false
 	var knownSizeSum int64
 	knownSizeCount := 0
 	var dlCurSum int64
@@ -94,16 +119,18 @@ func ComputeWeightedPullProgress(items []WeightedLayerInput) (downloadedBytes, t
 			allPullDone = false
 		}
 		cur := it.DLCurrent
-		if (it.Status == "done" || it.Status == "extracting") && it.DLTotal > cur {
+		if (it.Status == "done" || it.Status == "extracting" || it.Status == "downloaded") && it.DLTotal > cur {
 			cur = it.DLTotal
 		}
-		if cur > 0 || it.Status == "downloading" || it.Status == "extracting" || it.Status == "done" {
+		if cur > 0 || it.Status == "downloading" || it.Status == "downloaded" || it.Status == "extracting" || it.Status == "done" {
 			anyActive = true
 		}
 		dlCurSum += cur
 		if it.DLTotal > 0 {
 			knownSizeSum += it.DLTotal
 			knownSizeCount++
+		} else if it.Status == "waiting" || it.Status == "downloading" {
+			hasUnknownPending = true
 		}
 	}
 
@@ -112,9 +139,13 @@ func ComputeWeightedPullProgress(items []WeightedLayerInput) (downloadedBytes, t
 	}
 
 	downloadedBytes = dlCurSum
-	totalBytes = knownSizeSum
-	if downloadedBytes > totalBytes {
-		totalBytes = downloadedBytes
+	if hasUnknownPending {
+		totalBytes = 0
+	} else {
+		totalBytes = knownSizeSum
+		if downloadedBytes > totalBytes {
+			totalBytes = downloadedBytes
+		}
 	}
 
 	if allPullDone {
@@ -145,6 +176,8 @@ func ComputeWeightedPullProgress(items []WeightedLayerInput) (downloadedBytes, t
 			frac = 1.0
 		case "extracting":
 			frac = 0.70 + 0.30*(sp/100.0)
+		case "downloaded":
+			frac = 0.70
 		case "downloading":
 			frac = 0.70 * (sp / 100.0)
 		default:
@@ -265,6 +298,7 @@ func (p *ComposeStreamParser) Snapshot(rawChunk string) PullProgress {
 			StagePct:  lp.Percent,
 		})
 	}
+	inputs = append(inputs, CollectUnseenLayerInputs(p.layerSizes, p.order)...)
 
 	downloadedBytes, totalBytes, pct := ComputeWeightedPullProgress(inputs)
 	if p.phase == "recreating" {
@@ -357,7 +391,7 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 	case strings.HasPrefix(rl, "downloading"):
 		status = "downloading"
 	case strings.HasPrefix(rl, "verifying checksum"), strings.HasPrefix(rl, "download complete"):
-		status = "downloading"
+		status = "downloaded"
 	case strings.HasPrefix(rl, "extracting"):
 		status = "extracting"
 	case strings.HasPrefix(rl, "already exists"):
@@ -392,7 +426,7 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 			lp.Percent = 0
 		}
 	case "downloading":
-		if lp.Status != "done" && lp.Status != "extracting" {
+		if lp.Status != "done" && lp.Status != "extracting" && lp.Status != "downloaded" {
 			lp.Status = "downloading"
 			if hasBytes {
 				if tot > mt.dlTotal {
@@ -404,13 +438,7 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 				lp.Total = mt.dlTotal
 				lp.Current = mt.dlCurrent
 			}
-			if strings.HasPrefix(rl, "verifying checksum") || strings.HasPrefix(rl, "download complete") {
-				if mt.dlTotal > 0 {
-					mt.dlCurrent = mt.dlTotal
-					lp.Current = mt.dlTotal
-				}
-				lp.Percent = 100
-			} else if mt.dlTotal > 0 {
+			if mt.dlTotal > 0 {
 				pct := int(mt.dlCurrent * 100 / mt.dlTotal)
 				if pct > 99 {
 					pct = 99
@@ -419,6 +447,16 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 					lp.Percent = pct
 				}
 			}
+		}
+	case "downloaded":
+		if lp.Status != "done" && lp.Status != "extracting" {
+			lp.Status = "downloaded"
+			if mt.dlTotal > 0 {
+				mt.dlCurrent = mt.dlTotal
+				lp.Total = mt.dlTotal
+				lp.Current = mt.dlTotal
+			}
+			lp.Percent = 100
 		}
 	case "extracting":
 		if lp.Status != "done" {
@@ -436,13 +474,16 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 				}
 				lp.Percent = pct
 			} else if prevStatus != "extracting" {
-				lp.Percent = 50
+				lp.Current = 0
+				lp.Total = 0
+				lp.Percent = 0
 			}
 		}
 	case "done":
 		lp.Status = "done"
 		if isCached {
 			mt.cached = true
+			lp.Cached = true
 			mt.dlCurrent = 0
 			mt.dlTotal = 0
 			lp.Current = 0

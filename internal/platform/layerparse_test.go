@@ -17,7 +17,7 @@ func TestComposeStreamParser_LayerProgressAndRawANSIPreservation(t *testing.T) {
 	if p1.TotalLayers != 2 || p1.CompletedLayers != 1 {
 		t.Fatalf("expected 1/2 layers completed, got %+v", p1)
 	}
-	if len(p1.Layers) != 2 || p1.Layers[0].ID != "6f837d52a1b9" || p1.Layers[0].Status != "waiting" || p1.Layers[1].Status != "done" {
+	if len(p1.Layers) != 2 || p1.Layers[0].ID != "6f837d52a1b9" || p1.Layers[0].Status != "waiting" || p1.Layers[1].Status != "done" || !p1.Layers[1].Cached {
 		t.Fatalf("unexpected layers slice: %+v", p1.Layers)
 	}
 	// 待下载层仍处于 waiting（0 字节），整体百分比必须保持在真实 0%，禁止硬编码假起步
@@ -40,7 +40,20 @@ func TestComposeStreamParser_LayerProgressAndRawANSIPreservation(t *testing.T) {
 		t.Fatalf("expected downloading percent between 1 and 84, got %d", p2.Percent)
 	}
 
-	// 3. 解压 → 完成 → 容器重建
+	// 3. Download complete → Extracting（无字节首帧不闪跳 50% 且清空残留压缩包大小）→ 带字节解压 → Pull complete → 容器重建
+	pDlDone := parser.Feed("  6f837d52a1b9 Download complete\r\n")
+	if pDlDone.Layers[0].Status != "downloaded" || pDlDone.Layers[0].Percent != 100 {
+		t.Fatalf("expected downloaded 100%%, got %+v", pDlDone.Layers[0])
+	}
+	pExInit := parser.Feed("  6f837d52a1b9 Extracting\r\n")
+	if pExInit.Layers[0].Status != "extracting" || pExInit.Layers[0].Percent != 0 || pExInit.Layers[0].Total != 0 {
+		t.Fatalf("expected initial extracting 0%% with cleared total, got %+v", pExInit.Layers[0])
+	}
+	pExMid := parser.Feed("\r\x1b[2K  6f837d52a1b9 Extracting 13.50MB/34.73MB\r")
+	if pExMid.Layers[0].Status != "extracting" || pExMid.Layers[0].Percent != 38 || pExMid.Layers[0].Total <= 30_000_000 {
+		t.Fatalf("expected extracting 38%% with extracted total, got %+v", pExMid.Layers[0])
+	}
+
 	p3 := parser.Feed("  \x1b[32m✔\x1b[0m 6f837d52a1b9 Pull complete\r\n")
 	if p3.CompletedLayers != 2 || p3.Percent != 85 {
 		t.Fatalf("expected 2/2 done at 85%%, got completed=%d pct=%d", p3.CompletedLayers, p3.Percent)
@@ -80,9 +93,21 @@ func TestComputeWeightedPullProgress_ManyWaitingLayersNeverJumpEarly(t *testing.
 			noSizes[i] = WeightedLayerInput{Status: "waiting", DLTotal: 0, StagePct: 0}
 		}
 	}
-	_, _, fallbackPct := ComputeWeightedPullProgress(noSizes)
+	fallbackDL, fallbackTot, fallbackPct := ComputeWeightedPullProgress(noSizes)
+	if fallbackDL != 2_400_000 || fallbackTot != 0 {
+		t.Fatalf("expected downloaded=2400000 and totalBytes=0 while unknown waiting layers remain, got %d / %d", fallbackDL, fallbackTot)
+	}
 	if fallbackPct > 20 {
 		t.Fatalf("expected fallback percent <= 20%% with 18/21 layers waiting, got %d%%", fallbackPct)
+	}
+
+	// 3) 流开局仅到达前几层 Already exists（后续新层尚未吐出 Pulling fs layer）时，严禁提前跳至 85%
+	onlyCached := []WeightedLayerInput{
+		{Status: "done", Cached: true, StagePct: 100},
+		{Status: "done", Cached: true, StagePct: 100},
+	}
+	if _, _, cachedPct := ComputeWeightedPullProgress(onlyCached); cachedPct != 0 {
+		t.Fatalf("expected 0%% when only cached layers seen mid-stream, got %d%%", cachedPct)
 	}
 }
 

@@ -525,12 +525,35 @@ func (a *Adapter) pullImageStreamOnce(
 						ls.pct = p
 						logChunk = fmt.Sprintf("\r\x1b[2K\x1b[36m%s\x1b[0m: Extracting %s / %s (%d%%)", ev.ID, formatBytesShort(ev.ProgressDetail.Current), formatBytesShort(ev.ProgressDetail.Total), p)
 						prevWasOverwrite = true
-					} else if prevSt != "extracting" || ls.pct < 50 {
-						ls.pct = 50
+					} else if prevSt != "extracting" {
+						ls.current = 0
+						ls.total = 0
+						ls.pct = 0
 					}
 				}
-			case strings.Contains(stLower, "downloading") || strings.Contains(stLower, "verifying") || strings.Contains(stLower, "download complete"):
+			case strings.Contains(stLower, "download complete") || strings.Contains(stLower, "verifying"):
 				if !ls.done && ls.status != "extracting" {
+					ls.status = "downloaded"
+					if ev.ProgressDetail.Total > ls.dlTotal {
+						ls.dlTotal = ev.ProgressDetail.Total
+					}
+					if ls.dlTotal > 0 {
+						ls.dlCurrent = ls.dlTotal
+						ls.total = ls.dlTotal
+						ls.current = ls.dlTotal
+					}
+					ls.pct = 100
+					if ls.lastRawSt != ev.Status {
+						prefix := ""
+						if prevWasOverwrite {
+							prefix = "\r\x1b[2K"
+							prevWasOverwrite = false
+						}
+						logChunk = fmt.Sprintf("%s\x1b[36m%s\x1b[0m: %s\r\n", prefix, ev.ID, ev.Status)
+					}
+				}
+			case strings.Contains(stLower, "downloading"):
+				if !ls.done && ls.status != "extracting" && ls.status != "downloaded" {
 					ls.status = "downloading"
 					if ev.ProgressDetail.Total > ls.dlTotal {
 						ls.dlTotal = ev.ProgressDetail.Total
@@ -540,21 +563,7 @@ func (a *Adapter) pullImageStreamOnce(
 					}
 					ls.total = ls.dlTotal
 					ls.current = ls.dlCurrent
-					if strings.Contains(stLower, "download complete") || strings.Contains(stLower, "verifying") {
-						if ls.dlTotal > 0 {
-							ls.dlCurrent = ls.dlTotal
-							ls.current = ls.dlTotal
-						}
-						ls.pct = 100
-						if ls.lastRawSt != ev.Status {
-							prefix := ""
-							if prevWasOverwrite {
-								prefix = "\r\x1b[2K"
-								prevWasOverwrite = false
-							}
-							logChunk = fmt.Sprintf("%s\x1b[36m%s\x1b[0m: %s\r\n", prefix, ev.ID, ev.Status)
-						}
-					} else if ls.dlTotal > 0 {
+					if ls.dlTotal > 0 {
 						p := int(ls.dlCurrent * 100 / ls.dlTotal)
 						if p > 99 {
 							p = 99
@@ -605,6 +614,7 @@ func (a *Adapter) pullImageStreamOnce(
 				Current: l.current,
 				Total:   l.total,
 				Percent: l.pct,
+				Cached:  l.cached,
 			})
 			inputs = append(inputs, platform.WeightedLayerInput{
 				Status:    l.status,
@@ -614,8 +624,12 @@ func (a *Adapter) pullImageStreamOnce(
 				StagePct:  l.pct,
 			})
 		}
+		inputs = append(inputs, platform.CollectUnseenLayerInputs(layerSizes, *layerOrder)...)
 
 		downloadedBytes, totalBytes, pct := platform.ComputeWeightedPullProgress(inputs)
+		if strings.HasPrefix(ev.Status, "Status:") && totalLayers > 0 && completedLayers == totalLayers {
+			pct = 85
+		}
 		emit(platform.PullProgress{
 			Phase:           "pulling",
 			StatusText:      ev.Status,

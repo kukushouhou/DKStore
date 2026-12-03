@@ -64,7 +64,8 @@ function isSameLayers(a?: LayerProgress[], b?: LayerProgress[]): boolean {
       la.status !== lb.status ||
       la.percent !== lb.percent ||
       la.current !== lb.current ||
-      la.total !== lb.total
+      la.total !== lb.total ||
+      Boolean(la.cached) !== Boolean(lb.cached)
     ) {
       return false
     }

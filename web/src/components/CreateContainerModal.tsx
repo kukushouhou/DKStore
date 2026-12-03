@@ -55,6 +55,11 @@ import {
   type EditableServiceConfig,
 } from './configSync'
 import HostCard from './HostCard'
+import {
+  EXTRACT_BAR_COLOR,
+  getExtractTextColor,
+  resolveJobProgressDisplay,
+} from '../utils/pullProgress'
 
 type SourceKind = 'image' | 'docker_run' | 'compose'
 type RunMode = 'compose' | 'standalone'
@@ -121,18 +126,6 @@ function formatStarCount(stars: number): string {
     return `${(stars / 1000).toFixed(stars >= 10000 ? 1 : 1)}k`
   }
   return String(stars)
-}
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let val = bytes
-  let idx = 0
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024
-    idx++
-  }
-  return `${val.toFixed(idx > 1 ? 1 : 0)} ${units[idx]}`
 }
 
 export default function CreateContainerModal() {
@@ -923,10 +916,12 @@ function CreateContainerModalBody({
       )
     }
 
-    const totalBytes = liveJob?.progress?.totalBytes ?? 0
-    const downloadedBytes = liveJob?.progress?.downloadedBytes ?? 0
     const totalLayers = liveJob?.progress?.totalLayers ?? 0
     const completedLayers = liveJob?.progress?.completedLayers ?? 0
+    const progInfo = liveJob
+      ? resolveJobProgressDisplay(liveJob, t)
+      : { isExtractingStage: false, phaseText: '', byteText: '' }
+    const extractTextColor = getExtractTextColor(token.colorBgContainer)
 
     return (
       <Flex vertical gap={16} style={{ paddingTop: 4 }}>
@@ -970,29 +965,33 @@ function CreateContainerModalBody({
 
           <Progress
             percent={pct}
+            strokeColor={
+              status === 'running' && progInfo.isExtractingStage ? EXTRACT_BAR_COLOR : undefined
+            }
             status={
               status === 'failed' ? 'exception' : status === 'succeeded' ? 'success' : 'active'
             }
             size="small"
           />
 
-          {status === 'running' && (totalLayers > 0 || totalBytes > 0) && (
+          {status === 'running' && (totalLayers > 0 || Boolean(progInfo.byteText)) && (
             <Typography.Text
-              type="secondary"
+              type={progInfo.isExtractingStage ? undefined : 'secondary'}
+              strong={progInfo.isExtractingStage}
               style={{
                 fontSize: 12,
                 display: 'block',
                 marginTop: 4,
                 fontVariantNumeric: 'tabular-nums',
+                color: progInfo.isExtractingStage ? extractTextColor : undefined,
               }}
             >
+              {progInfo.phaseText}
+              {progInfo.byteText ? ` · ${progInfo.byteText}` : ''}
               {totalLayers > 0
-                ? t.home.layerStat
+                ? ` (${t.home.layerStat
                     .replace('{done}', String(completedLayers))
-                    .replace('{total}', String(totalLayers))
-                : ''}
-              {totalBytes > 0
-                ? ` (${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)})`
+                    .replace('{total}', String(totalLayers))})`
                 : ''}
             </Typography.Text>
           )}
