@@ -136,12 +136,13 @@ type HostMetricsAdapter interface {
 
 // LayerProgress 描述单个镜像层的实时下载/解压状态与进度（附录 E.1）。
 type LayerProgress struct {
-	ID      string `json:"id"`
-	Status  string `json:"status"`           // waiting | downloading | downloaded | extracting | done
-	Current int64  `json:"current"`
-	Total   int64  `json:"total"`
-	Percent int    `json:"percent"`          // 0-100
-	Cached  bool   `json:"cached,omitempty"` // true 表示本地已存在直接复用
+	ID        string `json:"id"`
+	Status    string `json:"status"`              // waiting | downloading | downloaded | extracting | done
+	Current   int64  `json:"current"`
+	Total     int64  `json:"total"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"` // 该层固有压缩包大小（含本地复用层，供前端稳定分档分配格宽）
+	Percent   int    `json:"percent"`             // 0-100
+	Cached    bool   `json:"cached,omitempty"`    // true 表示本地已存在直接复用
 }
 
 // PullProgress 描述更新执行中的实时进度（分层下载字节数/总字节数/百分比、逐层详情与原始终端流，立项文档 §7.3 / 附录 E）。

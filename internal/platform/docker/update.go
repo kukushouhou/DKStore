@@ -263,9 +263,10 @@ func (a *Adapter) UpdateService(
 
 type layerStat struct {
 	id         string
-	status     string // waiting | downloading | extracting | done
+	status     string // waiting | downloading | downloaded | extracting | done
 	lastRawSt  string
 	cached     bool  // 本地已缓存层（Already exists），无需网络下载
+	sizeBytes  int64 // 固有压缩包大小（含本地缓存层，供前端分档分配格宽）
 	dlCurrent  int64 // 已下载压缩字节数
 	dlTotal    int64 // 真实压缩总体积（来自 Manifest 预读或 Downloading 事件）
 	current    int64 // 单层当前阶段展示字节数
@@ -457,10 +458,11 @@ func (a *Adapter) pullImageStreamOnce(
 			if !ok {
 				knownSz := platform.LookupLayerSize(layerSizes, ev.ID)
 				ls = &layerStat{
-					id:      ev.ID,
-					status:  "waiting",
-					dlTotal: knownSz,
-					total:   knownSz,
+					id:        ev.ID,
+					status:    "waiting",
+					sizeBytes: knownSz,
+					dlTotal:   knownSz,
+					total:     knownSz,
 				}
 				layers[ev.ID] = ls
 				*layerOrder = append(*layerOrder, ev.ID)
@@ -537,6 +539,9 @@ func (a *Adapter) pullImageStreamOnce(
 					if ev.ProgressDetail.Total > ls.dlTotal {
 						ls.dlTotal = ev.ProgressDetail.Total
 					}
+					if ls.dlTotal > ls.sizeBytes {
+						ls.sizeBytes = ls.dlTotal
+					}
 					if ls.dlTotal > 0 {
 						ls.dlCurrent = ls.dlTotal
 						ls.total = ls.dlTotal
@@ -557,6 +562,9 @@ func (a *Adapter) pullImageStreamOnce(
 					ls.status = "downloading"
 					if ev.ProgressDetail.Total > ls.dlTotal {
 						ls.dlTotal = ev.ProgressDetail.Total
+					}
+					if ls.dlTotal > ls.sizeBytes {
+						ls.sizeBytes = ls.dlTotal
 					}
 					if ev.ProgressDetail.Current > ls.dlCurrent {
 						ls.dlCurrent = ev.ProgressDetail.Current
@@ -609,12 +617,13 @@ func (a *Adapter) pullImageStreamOnce(
 				completedLayers++
 			}
 			layersOut = append(layersOut, platform.LayerProgress{
-				ID:      l.id,
-				Status:  l.status,
-				Current: l.current,
-				Total:   l.total,
-				Percent: l.pct,
-				Cached:  l.cached,
+				ID:        l.id,
+				Status:    l.status,
+				Current:   l.current,
+				Total:     l.total,
+				SizeBytes: l.sizeBytes,
+				Percent:   l.pct,
+				Cached:    l.cached,
 			})
 			inputs = append(inputs, platform.WeightedLayerInput{
 				Status:    l.status,

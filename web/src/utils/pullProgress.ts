@@ -47,6 +47,25 @@ export function isLayerDownloaded(layer: LayerProgress): boolean {
 }
 
 /**
+ * 按分包原始体积映射为温和的四档宽度权重（样式一：主次分明，小的不碎、大的不独霸整行）：
+ * < 1 MB -> 1 份，1~15 MB -> 2 份，15~50 MB -> 3 份，>= 50 MB -> 4 份
+ */
+export function getLayerTierFlex(layer: LayerProgress): number {
+  const bytes =
+    (layer.sizeBytes ?? 0) > 0
+      ? (layer.sizeBytes ?? 0)
+      : layer.status !== 'extracting'
+        ? layer.total
+        : 0
+  if (bytes <= 0) return 1
+  const mb = bytes / (1024 * 1024)
+  if (mb < 1) return 1
+  if (mb < 15) return 2
+  if (mb < 50) return 3
+  return 4
+}
+
+/**
  * 判断任务是否已全部完成网络下载、进入纯本地解压阶段：
  * 要求所有分包均处于 done / extracting / downloaded（无 waiting 或未满 100% 的 downloading），且仍有未 done 的分包。
  */

@@ -46,8 +46,8 @@ func TestComposeStreamParser_LayerProgressAndRawANSIPreservation(t *testing.T) {
 		t.Fatalf("expected downloaded 100%%, got %+v", pDlDone.Layers[0])
 	}
 	pExInit := parser.Feed("  6f837d52a1b9 Extracting\r\n")
-	if pExInit.Layers[0].Status != "extracting" || pExInit.Layers[0].Percent != 0 || pExInit.Layers[0].Total != 0 {
-		t.Fatalf("expected initial extracting 0%% with cleared total, got %+v", pExInit.Layers[0])
+	if pExInit.Layers[0].Status != "extracting" || pExInit.Layers[0].Percent != 0 || pExInit.Layers[0].Total != 0 || pExInit.Layers[0].SizeBytes != 30_000_000 {
+		t.Fatalf("expected initial extracting 0%% with cleared total and preserved SizeBytes=30000000, got %+v", pExInit.Layers[0])
 	}
 	pExMid := parser.Feed("\r\x1b[2K  6f837d52a1b9 Extracting 13.50MB/34.73MB\r")
 	if pExMid.Layers[0].Status != "extracting" || pExMid.Layers[0].Percent != 38 || pExMid.Layers[0].Total <= 30_000_000 {

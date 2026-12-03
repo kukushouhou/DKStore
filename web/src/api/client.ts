@@ -776,6 +776,7 @@ export interface LayerProgress {
   status: 'waiting' | 'downloading' | 'downloaded' | 'extracting' | 'done' | string
   current: number
   total: number
+  sizeBytes?: number
   percent: number
   cached?: boolean
 }

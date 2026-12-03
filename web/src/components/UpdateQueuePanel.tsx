@@ -30,6 +30,7 @@ import {
   EXTRACT_BAR_COLOR,
   formatBytes,
   getExtractTextColor,
+  getLayerTierFlex,
   isLayerDownloaded,
   resolveJobProgressDisplay,
 } from '../utils/pullProgress'
@@ -551,12 +552,15 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                         !isDone && !isFailedLayer && job.status !== 'failed' && isDownloaded
                           ? 0.52
                           : 1
+                      const tierFlex = getLayerTierFlex(layer)
                       const sizeInfo =
                         !isDone && layer.total > 0
                           ? ` · ${formatBytes(layer.current)} / ${formatBytes(layer.total)} (${Math.round(stagePct)}%)`
-                          : stagePct > 0 && !isDone && !isDownloaded
-                            ? ` (${Math.round(stagePct)}%)`
-                            : ''
+                          : isDone && (layer.sizeBytes ?? 0) > 0
+                            ? ` · ${formatBytes(layer.sizeBytes ?? 0)}`
+                            : stagePct > 0 && !isDone && !isDownloaded
+                              ? ` (${Math.round(stagePct)}%)`
+                              : ''
                       const tip = `${t.queue.layerIdLabel} ${layer.id || idx + 1}: ${formatLayerStatus(layer, isDone)}${sizeInfo}`
 
                       return (
@@ -564,8 +568,8 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                           <div
                             title={tip}
                             style={{
-                              flex: 1,
-                              minWidth: layers.length > 24 ? 2 : 3,
+                              flex: `${tierFlex} 1 0%`,
+                              minWidth: layers.length > 24 ? 3 : 4,
                               height: 8,
                               borderRadius: token.borderRadiusXS,
                               background: slotBg,

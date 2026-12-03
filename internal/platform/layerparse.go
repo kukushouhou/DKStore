@@ -406,7 +406,7 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 	lp, exists := p.layers[id]
 	if !exists {
 		knownSz := LookupLayerSize(p.layerSizes, id)
-		lp = &LayerProgress{ID: id, Status: "waiting", Total: knownSz}
+		lp = &LayerProgress{ID: id, Status: "waiting", Total: knownSz, SizeBytes: knownSz}
 		p.layers[id] = lp
 		p.meta[id] = &composeLayerMeta{dlTotal: knownSz}
 		p.order = append(p.order, id)
@@ -432,6 +432,9 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 				if tot > mt.dlTotal {
 					mt.dlTotal = tot
 				}
+				if mt.dlTotal > lp.SizeBytes {
+					lp.SizeBytes = mt.dlTotal
+				}
 				if cur > mt.dlCurrent {
 					mt.dlCurrent = cur
 				}
@@ -451,6 +454,9 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 	case "downloaded":
 		if lp.Status != "done" && lp.Status != "extracting" {
 			lp.Status = "downloaded"
+			if mt.dlTotal > lp.SizeBytes {
+				lp.SizeBytes = mt.dlTotal
+			}
 			if mt.dlTotal > 0 {
 				mt.dlCurrent = mt.dlTotal
 				lp.Total = mt.dlTotal
