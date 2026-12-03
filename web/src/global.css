@@ -422,3 +422,163 @@ html[data-theme='dark'] .dk-setup-right {
     padding-right: 24px;
   }
 }
+
+/* 设置页 DKStore 版本更新：只读 Markdown 更新说明排版 */
+.dk-md-notes {
+  padding: 10px 14px;
+  background: var(--dk-md-bg);
+  border: 1px solid var(--dk-md-border);
+  color: var(--dk-md-text);
+  line-height: 1.65;
+  overflow-y: auto;
+  word-break: break-word;
+}
+
+.dk-md-notes > :first-child {
+  margin-top: 0;
+}
+
+.dk-md-notes > :last-child {
+  margin-bottom: 0;
+}
+
+.dk-md-notes .dk-md-h2,
+.dk-md-notes .dk-md-h3 {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 10px 0 6px;
+  color: var(--dk-md-text);
+}
+
+.dk-md-notes .dk-md-h4 {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 8px 0 4px;
+  color: var(--dk-md-text);
+}
+
+.dk-md-notes .dk-md-p {
+  margin: 4px 0 6px;
+}
+
+.dk-md-notes .dk-md-ul,
+.dk-md-notes .dk-md-ol {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+}
+
+.dk-md-notes .dk-md-ul {
+  list-style: disc;
+}
+
+.dk-md-notes .dk-md-ul .dk-md-ul {
+  list-style: circle;
+  margin: 3px 0;
+}
+
+.dk-md-notes .dk-md-ol {
+  list-style: decimal;
+}
+
+.dk-md-notes li {
+  margin: 4px 0;
+  line-height: 1.65;
+}
+
+.dk-md-notes a {
+  color: var(--dk-md-link);
+  text-decoration: none;
+}
+
+.dk-md-notes a:hover {
+  color: var(--dk-md-link-hover);
+  text-decoration: underline;
+}
+
+.dk-md-notes .dk-md-code {
+  font-family: var(--dk-md-font-code, monospace);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--dk-md-code-bg);
+  overflow-wrap: anywhere;
+}
+
+.dk-md-notes a .dk-md-code {
+  color: inherit;
+}
+
+.dk-md-notes .dk-md-pre {
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--dk-md-code-bg);
+  border: 1px solid var(--dk-md-border);
+  overflow-x: auto;
+  font-family: var(--dk-md-font-code, monospace);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.dk-md-notes .dk-md-pre code {
+  white-space: pre;
+  word-break: normal;
+}
+
+.dk-md-notes .dk-md-quote {
+  margin: 6px 0 8px;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--dk-md-border);
+  color: var(--dk-md-text-sec);
+}
+
+.dk-md-notes .dk-md-hr {
+  border: 0;
+  border-top: 1px solid var(--dk-md-border);
+  margin: 10px 0;
+}
+
+.dk-md-notes .dk-md-sub {
+  font-size: 12px;
+}
+
+.dk-md-notes .dk-md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 6px 0 8px;
+  border: 1px solid var(--dk-md-border);
+  border-radius: 6px;
+}
+
+.dk-md-notes table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.dk-md-notes th,
+.dk-md-notes td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--dk-md-border);
+  border-right: 1px solid var(--dk-md-border);
+  vertical-align: top;
+  line-height: 1.5;
+}
+
+.dk-md-notes th:last-child,
+.dk-md-notes td:last-child {
+  border-right: 0;
+}
+
+.dk-md-notes tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.dk-md-notes th {
+  background: var(--dk-md-code-bg);
+  font-weight: 600;
+  white-space: nowrap;
+}

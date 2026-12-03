@@ -605,3 +605,26 @@ func TestPrereleaseIsolationAndBetaGraduation(t *testing.T) {
 		t.Fatalf("graduated v1.0.0 must ignore next cycle v1.1.0-beta.1: %+v preHits=%d", st4, atomic.LoadInt32(&preHits))
 	}
 }
+
+func TestSelectLocalizedNotesBilingualFallback(t *testing.T) {
+	bilingual := "<sub><strong>安装包选型</strong></sub>\n\n### 问题修复\n- **修复项**：详情 (`fcc13e5`)\n\n---\n\n<sub><strong>Package Selection</strong></sub>\n\n### Fixes\n- **Fix Item**: details (`fcc13e5`)"
+	rel := &resolvedRelease{
+		TagName:       "v1.0.0-beta.2",
+		NotesFallback: bilingual,
+	}
+	gotZh := selectLocalizedNotes(rel, i18n.ZhCN)
+	if !strings.Contains(gotZh, "### 问题修复") || strings.Contains(gotZh, "### Fixes") {
+		t.Fatalf("expected Chinese half only, got: %q", gotZh)
+	}
+	gotEn := selectLocalizedNotes(rel, i18n.EnUS)
+	if !strings.Contains(gotEn, "### Fixes") || strings.Contains(gotEn, "### 问题修复") {
+		t.Fatalf("expected English half only, got: %q", gotEn)
+	}
+
+	// 单语种内含普通分割线时应完整保留
+	monoWithHr := "### Changes\n- Part A\n\n---\n\n### Notes\n- Part B"
+	relMono := &resolvedRelease{TagName: "v1.0.0", NotesFallback: monoWithHr}
+	if got := selectLocalizedNotes(relMono, i18n.EnUS); got != monoWithHr {
+		t.Fatalf("expected full mono notes preserved, got: %q", got)
+	}
+}

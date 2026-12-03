@@ -320,7 +320,21 @@ export default function SelfUpdateSourceFields({
             style={{ marginBottom: 14 }}
           >
             <Space.Compact style={{ width: '100%' }}>
-              <Space.Addon style={{ fontFamily: token.fontFamilyCode }}>github.com/</Space.Addon>
+              <Space.Addon style={{ fontFamily: token.fontFamilyCode }}>
+                <Tooltip
+                  title={`https://github.com/${cleanRepo}`}
+                  styles={{ root: { maxWidth: 'none' }, container: { whiteSpace: 'nowrap' } }}
+                >
+                  <Typography.Link
+                    href={`https://github.com/${cleanRepo}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ fontFamily: token.fontFamilyCode }}
+                  >
+                    github.com/
+                  </Typography.Link>
+                </Tooltip>
+              </Space.Addon>
               <Input
                 spellCheck={false}
                 value={value.repo}
@@ -384,7 +398,21 @@ export default function SelfUpdateSourceFields({
               {t.selfUpdate.repoLabel}
             </Typography.Text>
             <Space.Compact style={{ width: '100%', maxWidth: 580 }}>
-              <Space.Addon style={{ fontFamily: token.fontFamilyCode }}>github.com/</Space.Addon>
+              <Space.Addon style={{ fontFamily: token.fontFamilyCode }}>
+                <Tooltip
+                  title={`https://github.com/${cleanRepo}`}
+                  styles={{ root: { maxWidth: 'none' }, container: { whiteSpace: 'nowrap' } }}
+                >
+                  <Typography.Link
+                    href={`https://github.com/${cleanRepo}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ fontFamily: token.fontFamilyCode }}
+                  >
+                    github.com/
+                  </Typography.Link>
+                </Tooltip>
+              </Space.Addon>
               <Input
                 spellCheck={false}
                 value={value.repo}

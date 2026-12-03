@@ -852,6 +852,48 @@ export interface SelfUpdateConfig {
   customMode: 'prefix' | 'host'
 }
 
+export function normalizeHttpBaseUrl(raw: string): string {
+  const s = raw.trim()
+  if (!s) return ''
+  const withProto = s.includes('://') ? s : `https://${s}`
+  try {
+    const u = new URL(withProto)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.host) {
+      return ''
+    }
+    const cleanPath = u.pathname.replace(/\/+$/, '')
+    return `${u.protocol}//${u.host}${cleanPath}`
+  } catch {
+    return ''
+  }
+}
+
+export function resolveSelfUpdateChannelUrl(params: {
+  channel: 'github' | 'mirror' | 'custom'
+  repo: string
+  defaultRepo: string
+  officialMirror: string
+  customHost: string
+  customMode: 'prefix' | 'host'
+}): string {
+  const cleanRepo = params.repo.trim().replace(/^\/+|\/+$/g, '') || params.defaultRepo
+  const isOfficial = cleanRepo.toLowerCase() === params.defaultRepo.toLowerCase()
+  const mirrorRoot = normalizeHttpBaseUrl(params.officialMirror)
+  const effectiveChannel =
+    (!mirrorRoot || !isOfficial) && params.channel === 'mirror' ? 'github' : params.channel
+
+  if (effectiveChannel === 'mirror' && mirrorRoot) {
+    return mirrorRoot
+  }
+  if (effectiveChannel === 'custom') {
+    const hostRoot = normalizeHttpBaseUrl(params.customHost)
+    if (hostRoot) {
+      return params.customMode === 'host' ? `${hostRoot}/${cleanRepo}` : hostRoot
+    }
+  }
+  return `https://github.com/${cleanRepo}`
+}
+
 export interface SelfUpdateJob {
   state: 'idle' | 'running' | 'restarting' | 'succeeded' | 'failed'
   phase: string

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/kukushouhou/DKStore/internal/hostauth"
 	"github.com/kukushouhou/DKStore/internal/i18n"
@@ -587,11 +588,7 @@ func (s *Service) CheckStatus(ctx context.Context, lang i18n.Lang, bypassCache b
 		} else {
 			releaseURL = "https://github.com/" + cfg.Repo + "/releases/tag/" + rel.TagName
 		}
-		if lang == i18n.EnUS {
-			notes = firstNonEmpty(rel.NotesEn, rel.NotesFallback, rel.NotesZh)
-		} else {
-			notes = firstNonEmpty(rel.NotesZh, rel.NotesFallback, rel.NotesEn)
-		}
+		notes = selectLocalizedNotes(rel, lang)
 		assetName = rel.AssetName
 		assetSize = rel.AssetSize
 
@@ -1567,6 +1564,44 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func selectLocalizedNotes(rel *resolvedRelease, lang i18n.Lang) string {
+	if rel == nil {
+		return ""
+	}
+	fbZh, fbEn := splitBilingualNotes(rel.NotesFallback)
+	if lang == i18n.EnUS {
+		return firstNonEmpty(rel.NotesEn, fbEn, rel.NotesZh, fbZh)
+	}
+	return firstNonEmpty(rel.NotesZh, fbZh, rel.NotesEn, fbEn)
+}
+
+// splitBilingualNotes 在回退读取 GitHub Release 原文（包含中英双语段落并以 \n---\n 分隔）时，
+// 按中文在前、英文在后的结构拆分为对应语种段落；若为单语种普通分割线则完整保留原文。
+func splitBilingualNotes(raw string) (string, string) {
+	norm := strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
+	if norm == "" {
+		return "", ""
+	}
+	parts := strings.SplitN(norm, "\n---\n", 2)
+	if len(parts) == 2 {
+		left := strings.TrimSpace(parts[0])
+		right := strings.TrimSpace(parts[1])
+		if left != "" && right != "" && containsHan(left) && !containsHan(right) {
+			return left, right
+		}
+	}
+	return norm, norm
+}
+
+func containsHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
 }
 
 func firstErr(errs ...error) error {

@@ -34,11 +34,13 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   api,
+  resolveSelfUpdateChannelUrl,
   showApiError,
   type RegistryCred,
   type SelfUpdateConfig,
   type SelfUpdateJob,
 } from '../api/client'
+import MarkdownNotes from '../components/MarkdownNotes'
 import NotificationChannelsCard from '../components/NotificationChannelsCard'
 import SelfUpdateSourceFields from '../components/SelfUpdateSourceFields'
 import { useI18n } from '../i18n'
@@ -435,6 +437,14 @@ export default function SettingsPage() {
       : effectiveSavedChannel === 'custom'
         ? t.selfUpdate.optCustom
         : t.selfUpdate.optGitHub
+  const savedChannelHref = resolveSelfUpdateChannelUrl({
+    channel: effectiveSavedChannel,
+    repo: savedSuCfg.repo || defaultRepoName,
+    defaultRepo: defaultRepoName,
+    officialMirror: selfUpdateQuery.data?.officialMirror || '',
+    customHost: savedSuCfg.customHost || '',
+    customMode: savedSuCfg.customMode === 'host' ? 'host' : 'prefix',
+  })
 
   const renderNotesLink = (isCurrentVer = false) => {
     if (selfUpdateQuery.data?.releaseNotes) {
@@ -769,11 +779,24 @@ export default function SettingsPage() {
                         style={{
                           fontSize: token.fontSizeSM,
                           color: token.colorTextSecondary,
-                          marginLeft: 6,
+                          margin: '0 4px 0 6px',
                         }}
                       >
-                        · {savedChannelLabel}
+                        ·
                       </span>
+                      <Tooltip
+                        title={savedChannelHref}
+                        styles={{ root: { maxWidth: 'none' }, container: { whiteSpace: 'nowrap' } }}
+                      >
+                        <Typography.Link
+                          href={savedChannelHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          style={{ fontSize: token.fontSizeSM, whiteSpace: 'nowrap' }}
+                        >
+                          {savedChannelLabel} ↗
+                        </Typography.Link>
+                      </Tooltip>
                     </div>
                   </div>
                 </div>
@@ -799,20 +822,7 @@ export default function SettingsPage() {
               )}
 
               {showNotes && selfUpdateQuery.data?.releaseNotes && !isCheckingSu && (
-                <div
-                  style={{
-                    padding: '10px 14px',
-                    borderRadius: token.borderRadius,
-                    background: token.colorFillAlter,
-                    border: `1px solid ${token.colorBorderSecondary}`,
-                    fontSize: token.fontSizeSM,
-                    whiteSpace: 'pre-wrap',
-                    maxHeight: 220,
-                    overflowY: 'auto',
-                  }}
-                >
-                  {selfUpdateQuery.data.releaseNotes}
-                </div>
+                <MarkdownNotes content={selfUpdateQuery.data.releaseNotes} maxHeight={240} />
               )}
 
               {showSuSettings && (
