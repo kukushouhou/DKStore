@@ -694,7 +694,7 @@ func TestOverviewAndGetApp_NormalizesLegacyZeroMinorReasonAndContradictoryHint(t
 		t.Fatalf("expected 1 caution card, got %d", len(ov.Caution))
 	}
 	c := ov.Caution[0]
-	if c.Services[0].Reason != "zero_minor_bump" || !strings.Contains(c.ReasonText, "早期阶段跨中版本更新可能包含较大变动") || strings.Contains(c.ReasonText, "0.8.5") || strings.Contains(c.ReasonText, "跨大版本") {
+	if c.Services[0].Reason != "zero_minor_bump" || !strings.Contains(c.ReasonText, "早期阶段跨中版本更新可能有较大变动") || strings.Contains(c.ReasonText, "0.8.5") || strings.Contains(c.ReasonText, "跨大版本") {
 		t.Fatalf("expected normalized zero_minor_bump reasonText without inline versions, got reason=%q text=%q", c.Services[0].Reason, c.ReasonText)
 	}
 	if c.Services[0].Hint != "" {

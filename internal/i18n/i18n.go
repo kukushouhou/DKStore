@@ -64,14 +64,14 @@ func FormatReasonWithRole(lang Lang, reason, dbName, roleKind, _, _ string) stri
 	switch reason {
 	case "major_bump":
 		if lang == EnUS {
-			return "Major version upgrades may include breaking changes. Please check the release notes before updating."
+			return "Major version upgrades may include breaking changes; please check the release notes."
 		}
-		return "跨大版本升级可能包含不兼容改动，建议先查看新版更新说明。"
+		return "跨大版本升级可能包含不兼容改动，建议先查看更新说明。"
 	case "zero_minor_bump":
 		if lang == EnUS {
-			return "Early-stage minor version upgrades may include breaking changes. Please check the release notes before updating."
+			return "Early-stage minor upgrades may include breaking changes; please check the release notes."
 		}
-		return "早期阶段跨中版本更新可能包含较大变动，建议先查看新版更新说明。"
+		return "早期阶段跨中版本更新可能有较大变动，建议先查看更新说明。"
 	case "database", "database_suspected":
 		switch roleKind {
 		case "mq":
