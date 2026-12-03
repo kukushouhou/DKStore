@@ -622,15 +622,16 @@ export default function HomePage() {
       )
     }
     return (
-      <Row gutter={[16, 16]} align="top">
+      <Row gutter={[16, 16]} align="stretch">
         {items.map((item) => (
           <Col
             key={`${item.group}-${item.key}`}
             xs={24}
             md={12}
             lg={8}
+            style={{ display: 'flex' }}
           >
-            <div style={{ width: '100%' }}>
+            <div style={{ width: '100%', display: 'flex', flexDirection: 'column' }}>
               <AppCard
                 app={item}
                 isChecking={isCardChecking(item)}

@@ -9,6 +9,7 @@ import {
   Flex,
   Modal,
   Popconfirm,
+  Popover,
   Space,
   Tag,
   Tooltip,
@@ -660,6 +661,114 @@ export default function AppCard({
 
   const displayTargetVer = activePrimaryJob?.targetVersion || tgtVer
 
+  const inlineBadgesNode = (() => {
+    const items: { key: string; isActiveUserTag?: boolean; node: React.ReactNode }[] = []
+
+    if (!isChecking) {
+      const roleNode = renderRoleBadge()
+      if (roleNode) {
+        items.push({ key: 'role', node: roleNode })
+      }
+      const notRunNode = renderNotRunningBadge()
+      if (notRunNode) {
+        items.push({ key: 'not-running', node: notRunNode })
+      }
+    }
+
+    if (app.hostStatus === 'offline') {
+      items.push({
+        key: 'offline',
+        node: (
+          <Tag variant="filled" color="error" style={{ margin: 0, flexShrink: 0 }}>
+            {t.home.tagOffline}
+          </Tag>
+        ),
+      })
+    }
+
+    for (const tg of userTags) {
+      const active = activeTag === tg
+      items.push({
+        key: `tag:${tg}`,
+        isActiveUserTag: active,
+        node: (
+          <Tag
+            variant={active ? 'solid' : 'filled'}
+            color={active ? 'blue' : pickUserTagColor(tg)}
+            title={tg}
+            onClick={onTagClick ? () => onTagClick(tg) : undefined}
+            style={{
+              margin: 0,
+              flexShrink: 0,
+              maxWidth: 110,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              cursor: onTagClick ? 'pointer' : 'default',
+              userSelect: 'none',
+            }}
+          >
+            {tg}
+          </Tag>
+        ),
+      })
+    }
+
+    if (items.length === 0) return null
+
+    const MAX_VISIBLE = 2
+    let ordered = items
+    if (items.length > MAX_VISIBLE) {
+      const activeIdx = items.findIndex((it) => it.isActiveUserTag)
+      if (activeIdx >= MAX_VISIBLE) {
+        const picked = items[activeIdx]
+        const without = items.filter((_, idx) => idx !== activeIdx)
+        ordered = [without[0], picked, ...without.slice(1)]
+      }
+    }
+
+    const visible = ordered.slice(0, MAX_VISIBLE)
+    const hidden = ordered.slice(MAX_VISIBLE)
+
+    return (
+      <Flex align="center" gap={6} style={{ flexShrink: 0 }}>
+        {visible.map((it) => (
+          <span key={it.key} style={{ display: 'inline-flex', flexShrink: 0 }}>
+            {it.node}
+          </span>
+        ))}
+        {hidden.length > 0 && (
+          <Popover
+            placement="topRight"
+            trigger={['hover', 'click']}
+            styles={{ container: { padding: '8px 10px' } }}
+            content={
+              <Flex wrap="wrap" gap={6} style={{ maxWidth: 240 }}>
+                {hidden.map((it) => (
+                  <span key={it.key} style={{ display: 'inline-flex' }}>
+                    {it.node}
+                  </span>
+                ))}
+              </Flex>
+            }
+          >
+            <Tag
+              variant="filled"
+              style={{
+                margin: 0,
+                flexShrink: 0,
+                cursor: 'pointer',
+                userSelect: 'none',
+              }}
+            >
+              +{hidden.length}
+            </Tag>
+          </Popover>
+        )}
+      </Flex>
+    )
+  })()
+
   return (
     <>
       <Card
@@ -667,15 +776,20 @@ export default function AppCard({
         styles={{
           body: {
             padding: '16px 18px',
+            flex: 1,
             display: 'flex',
             flexDirection: 'column',
           },
         }}
         style={{
+          width: '100%',
+          height: '100%',
+          display: 'flex',
+          flexDirection: 'column',
           borderColor: isCaution && !isChecking ? token.colorWarningBorder : undefined,
         }}
       >
-        {/* 上半区：图标名称副标题 + 独立标签行 */}
+        {/* 上半区：图标名称副标题与右上角快捷入口（保持原样） */}
         <div>
           <Flex align="flex-start" justify="space-between" gap={8}>
             <Flex align="center" gap={12} style={{ minWidth: 0, flex: 1 }}>
@@ -745,178 +859,50 @@ export default function AppCard({
               </Tooltip>
             )}
           </Flex>
-
-          {((!isChecking && (Boolean(renderNotRunningBadge()) || Boolean(renderRoleBadge()))) ||
-            app.hostStatus === 'offline' ||
-            userTags.length > 0) && (
-            <Flex wrap="wrap" gap={6} style={{ marginTop: 10 }}>
-              {!isChecking && renderNotRunningBadge()}
-              {!isChecking && renderRoleBadge()}
-              {app.hostStatus === 'offline' && (
-                <Tag variant="filled" color="error" style={{ margin: 0, flexShrink: 0 }}>
-                  {t.home.tagOffline}
-                </Tag>
-              )}
-              {userTags.map((tg) => {
-                const active = activeTag === tg
-                return (
-                  <Tag
-                    key={tg}
-                    variant={active ? 'solid' : 'filled'}
-                    color={active ? 'blue' : pickUserTagColor(tg)}
-                    onClick={onTagClick ? () => onTagClick(tg) : undefined}
-                    style={{
-                      margin: 0,
-                      cursor: onTagClick ? 'pointer' : 'default',
-                      userSelect: 'none',
-                    }}
-                  >
-                    {tg}
-                  </Tag>
-                )
-              })}
-            </Flex>
-          )}
         </div>
 
-        {/* 中部版本状态行（紧接标题区下方，保证同行卡片版本号严格水平对称） */}
-        <div style={{ marginTop: 14, minHeight: 24, display: 'flex', alignItems: 'center' }}>
+        {/* 中部版本状态行（左侧版本变化，右侧对齐角色/状态/自定义标签，保证全站卡片单行等高） */}
+        <Flex
+          align="center"
+          justify="space-between"
+          gap={8}
+          style={{ marginTop: 14, minHeight: 26, width: '100%', minWidth: 0 }}
+        >
           {isChecking ? (
-            <Tag
-              icon={<SyncOutlined spin />}
-              color="processing"
-              variant="filled"
-              style={{ margin: 0, padding: '2px 10px', fontSize: token.fontSizeSM }}
-            >
-              {t.home.checkingCard}
-            </Tag>
+            <>
+              <Tag
+                icon={<SyncOutlined spin />}
+                color="processing"
+                variant="filled"
+                style={{ margin: 0, padding: '2px 10px', fontSize: token.fontSizeSM }}
+              >
+                {t.home.checkingCard}
+              </Tag>
+              {inlineBadgesNode}
+            </>
           ) : isNoUpdate ? (
             updatingNow && activePrimaryJob?.targetVersion ? (
-              <Space size={6} wrap align="center">
-                <Tag
-                  style={{
-                    margin: 0,
-                    fontFamily: token.fontFamilyCode,
-                    fontSize: token.fontSizeSM,
-                    padding: '2px 8px',
-                  }}
-                >
-                  {curVer}
-                </Tag>
-                <ArrowRightOutlined style={{ fontSize: 11, color: token.colorTextTertiary }} />
-                <Button
-                  size="small"
-                  type="primary"
-                  ghost
-                  style={{
-                    fontFamily: token.fontFamilyCode,
-                    fontWeight: 600,
-                    pointerEvents: 'none',
-                  }}
-                >
-                  {activePrimaryJob.targetVersion}
-                </Button>
-              </Space>
-            ) : (
-              <Flex align="center" justify="space-between" gap={8} style={{ width: '100%' }}>
-                <Tag
-                  style={{
-                    margin: 0,
-                    fontFamily: token.fontFamilyCode,
-                    fontSize: token.fontSizeSM,
-                    padding: '2px 8px',
-                    maxWidth: '65%',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {curVer}
-                </Tag>
-
-                {app.source === 'vendor_managed' ? (
-                  <Typography.Text
-                    type="secondary"
-                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                  >
-                    {t.home.tagVendor}
-                  </Typography.Text>
-                ) : effPolicyMode === 'forever' ? (
-                  <Typography.Text
-                    type="secondary"
-                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                  >
-                    {t.home.pausedReminderStatus}
-                  </Typography.Text>
-                ) : primaryService?.kind === 'check_failed' ? (
-                  <Typography.Text
-                    type="warning"
-                    strong
-                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                  >
-                    {primaryService.errorKind === 'not_found'
-                      ? t.home.repoNotFoundStatus
-                      : t.home.checkFailedStatus}
-                  </Typography.Text>
-                ) : primaryService?.kind === 'uncomparable' ? (
-                  <Typography.Text
-                    type="secondary"
-                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                  >
-                    {t.home.localImageStatus}
-                  </Typography.Text>
-                ) : effIgnoredCount > 0 ? (
-                  <Typography.Link
-                    type="secondary"
-                    onClick={() => {
-                      if (primaryService) {
-                        setPickerInitialTab('version')
-                        setPickerSvc(primaryService)
-                      }
-                    }}
-                    style={{
-                      fontSize: token.fontSizeSM,
-                      flexShrink: 0,
-                      textDecoration: 'underline dashed',
-                      textUnderlineOffset: 3,
-                    }}
-                  >
-                    {t.home.ignoredCountStatus.replace('{count}', String(effIgnoredCount))}
-                  </Typography.Link>
-                ) : effPolicyMode === 'prefix' && effIgnorePrefix ? (
-                  <Typography.Text
-                    type="secondary"
-                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                  >
-                    {t.home.latestInPrefix.replace('{prefix}', effIgnorePrefix)}
-                  </Typography.Text>
-                ) : (
-                  <Typography.Text
-                    type="success"
-                    strong
-                    style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
-                  >
-                    {t.home.upToDateStatus}
-                  </Typography.Text>
-                )}
-              </Flex>
-            )
-          ) : (
-            <Space size={6} wrap align="center">
-              <Tag
-                style={{
-                  margin: 0,
-                  fontFamily: token.fontFamilyCode,
-                  fontSize: token.fontSizeSM,
-                  padding: '2px 8px',
-                }}
-              >
-                {curVer}
-              </Tag>
-
-              <ArrowRightOutlined style={{ fontSize: 11, color: token.colorTextTertiary }} />
-
-              <ConfigProvider theme={cautionBtnTheme}>
-                {updatingNow ? (
+              <>
+                <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
+                  <Tooltip title={curVer}>
+                    <Tag
+                      style={{
+                        margin: 0,
+                        fontFamily: token.fontFamilyCode,
+                        fontSize: token.fontSizeSM,
+                        padding: '2px 8px',
+                        maxWidth: inlineBadgesNode ? '44%' : '52%',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {curVer}
+                    </Tag>
+                  </Tooltip>
+                  <ArrowRightOutlined
+                    style={{ fontSize: 11, color: token.colorTextTertiary, flexShrink: 0 }}
+                  />
                   <Button
                     size="small"
                     type="primary"
@@ -925,16 +911,86 @@ export default function AppCard({
                       fontFamily: token.fontFamilyCode,
                       fontWeight: 600,
                       pointerEvents: 'none',
+                      minWidth: 0,
+                      overflow: 'hidden',
                     }}
                   >
-                    {displayTargetVer}
+                    <span
+                      style={{
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {activePrimaryJob.targetVersion}
+                    </span>
                   </Button>
-                ) : (
-                  <Tooltip title={t.home.pickOtherVersionTip}>
-                    <Button
-                      size="small"
-                      type="primary"
-                      ghost
+                </Flex>
+                {inlineBadgesNode}
+              </>
+            ) : (
+              <>
+                <Tooltip title={curVer}>
+                  <Tag
+                    style={{
+                      margin: 0,
+                      fontFamily: token.fontFamilyCode,
+                      fontSize: token.fontSizeSM,
+                      padding: '2px 8px',
+                      maxWidth: inlineBadgesNode ? '46%' : '65%',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {curVer}
+                  </Tag>
+                </Tooltip>
+
+                <Flex
+                  align="center"
+                  gap={6}
+                  style={{
+                    minWidth: 0,
+                    flexShrink: 0,
+                    maxWidth: inlineBadgesNode ? '72%' : undefined,
+                  }}
+                >
+                  {inlineBadgesNode}
+                  {app.source === 'vendor_managed' ? (
+                    <Typography.Text
+                      type="secondary"
+                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                    >
+                      {t.home.tagVendor}
+                    </Typography.Text>
+                  ) : effPolicyMode === 'forever' ? (
+                    <Typography.Text
+                      type="secondary"
+                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                    >
+                      {t.home.pausedReminderStatus}
+                    </Typography.Text>
+                  ) : primaryService?.kind === 'check_failed' ? (
+                    <Typography.Text
+                      type="warning"
+                      strong
+                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                    >
+                      {primaryService.errorKind === 'not_found'
+                        ? t.home.repoNotFoundStatus
+                        : t.home.checkFailedStatus}
+                    </Typography.Text>
+                  ) : primaryService?.kind === 'uncomparable' ? (
+                    <Typography.Text
+                      type="secondary"
+                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                    >
+                      {t.home.localImageStatus}
+                    </Typography.Text>
+                  ) : effIgnoredCount > 0 ? (
+                    <Typography.Link
+                      type="secondary"
                       onClick={() => {
                         if (primaryService) {
                           setPickerInitialTab('version')
@@ -942,18 +998,129 @@ export default function AppCard({
                         }
                       }}
                       style={{
-                        fontFamily: token.fontFamilyCode,
-                        fontWeight: 600,
+                        fontSize: token.fontSizeSM,
+                        flexShrink: 0,
+                        textDecoration: 'underline dashed',
+                        textUnderlineOffset: 3,
                       }}
                     >
-                      {tgtVer} <DownOutlined style={{ fontSize: 10 }} />
+                      {t.home.ignoredCountStatus.replace('{count}', String(effIgnoredCount))}
+                    </Typography.Link>
+                  ) : effPolicyMode === 'prefix' && effIgnorePrefix ? (
+                    <Typography.Text
+                      type="secondary"
+                      ellipsis={{
+                        tooltip: t.home.latestInPrefix.replace('{prefix}', effIgnorePrefix),
+                      }}
+                      style={{ fontSize: token.fontSizeSM }}
+                    >
+                      {t.home.latestInPrefix.replace('{prefix}', effIgnorePrefix)}
+                    </Typography.Text>
+                  ) : (
+                    <Typography.Text
+                      type="success"
+                      strong
+                      style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}
+                    >
+                      {t.home.upToDateStatus}
+                    </Typography.Text>
+                  )}
+                </Flex>
+              </>
+            )
+          ) : (
+            <>
+              <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
+                <Tooltip title={curVer}>
+                  <Tag
+                    style={{
+                      margin: 0,
+                      fontFamily: token.fontFamilyCode,
+                      fontSize: token.fontSizeSM,
+                      padding: '2px 8px',
+                      maxWidth: inlineBadgesNode ? '44%' : '52%',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {curVer}
+                  </Tag>
+                </Tooltip>
+
+                <ArrowRightOutlined
+                  style={{ fontSize: 11, color: token.colorTextTertiary, flexShrink: 0 }}
+                />
+
+                <ConfigProvider theme={cautionBtnTheme}>
+                  {updatingNow ? (
+                    <Button
+                      size="small"
+                      type="primary"
+                      ghost
+                      style={{
+                        fontFamily: token.fontFamilyCode,
+                        fontWeight: 600,
+                        pointerEvents: 'none',
+                        minWidth: 0,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <span
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {displayTargetVer}
+                      </span>
                     </Button>
-                  </Tooltip>
-                )}
-              </ConfigProvider>
-            </Space>
+                  ) : (
+                    <Tooltip
+                      title={
+                        tgtVer.length > 18
+                          ? `${tgtVer} · ${t.home.pickOtherVersionTip}`
+                          : t.home.pickOtherVersionTip
+                      }
+                    >
+                      <Button
+                        size="small"
+                        type="primary"
+                        ghost
+                        onClick={() => {
+                          if (primaryService) {
+                            setPickerInitialTab('version')
+                            setPickerSvc(primaryService)
+                          }
+                        }}
+                        style={{
+                          fontFamily: token.fontFamilyCode,
+                          fontWeight: 600,
+                          minWidth: 0,
+                          gap: 4,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <span
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {tgtVer}
+                        </span>
+                        <DownOutlined style={{ fontSize: 10, flexShrink: 0 }} />
+                      </Button>
+                    </Tooltip>
+                  )}
+                </ConfigProvider>
+              </Flex>
+              {inlineBadgesNode}
+            </>
           )}
-        </div>
+        </Flex>
 
         {!updatingNow &&
           failedJobsForApp.map((job) => {
@@ -1054,12 +1221,13 @@ export default function AppCard({
             )
           })}
 
-        {/* 底部固定高度区（37px）：常规操作栏 / 更新中原位实时进度栏（确保更新前后卡片零增高） */}
+        <div style={{ flex: 1, minHeight: 14 }} />
+
+        {/* 底部固定高度区（37px）：常规操作栏 / 更新中原位实时进度栏（确保更新前后卡片零增高且同行底栏齐平） */}
         {updatingNow ? (
           <div
             style={{
               height: 37,
-              marginTop: 14,
               paddingTop: 8,
               borderTop: `1px solid ${token.colorSplit}`,
               boxSizing: 'border-box',
@@ -1137,7 +1305,6 @@ export default function AppCard({
             gap={8}
             style={{
               height: 37,
-              marginTop: 14,
               paddingTop: 12,
               borderTop: `1px solid ${token.colorSplit}`,
               boxSizing: 'border-box',
