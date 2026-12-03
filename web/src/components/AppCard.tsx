@@ -9,7 +9,6 @@ import {
   Flex,
   Modal,
   Popconfirm,
-  Popover,
   Space,
   Tag,
   Tooltip,
@@ -661,8 +660,8 @@ export default function AppCard({
 
   const displayTargetVer = activePrimaryJob?.targetVersion || tgtVer
 
-  const inlineBadgesNode = (() => {
-    const items: { key: string; isActiveUserTag?: boolean; node: React.ReactNode }[] = []
+  const systemBadgesNode = (() => {
+    const items: { key: string; node: React.ReactNode }[] = []
 
     if (!isChecking) {
       const roleNode = renderRoleBadge()
@@ -686,85 +685,15 @@ export default function AppCard({
       })
     }
 
-    for (const tg of userTags) {
-      const active = activeTag === tg
-      items.push({
-        key: `tag:${tg}`,
-        isActiveUserTag: active,
-        node: (
-          <Tag
-            variant={active ? 'solid' : 'filled'}
-            color={active ? 'blue' : pickUserTagColor(tg)}
-            title={tg}
-            onClick={onTagClick ? () => onTagClick(tg) : undefined}
-            style={{
-              margin: 0,
-              flexShrink: 0,
-              maxWidth: 110,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              cursor: onTagClick ? 'pointer' : 'default',
-              userSelect: 'none',
-            }}
-          >
-            {tg}
-          </Tag>
-        ),
-      })
-    }
-
     if (items.length === 0) return null
-
-    const MAX_VISIBLE = 2
-    let ordered = items
-    if (items.length > MAX_VISIBLE) {
-      const activeIdx = items.findIndex((it) => it.isActiveUserTag)
-      if (activeIdx >= MAX_VISIBLE) {
-        const picked = items[activeIdx]
-        const without = items.filter((_, idx) => idx !== activeIdx)
-        ordered = [without[0], picked, ...without.slice(1)]
-      }
-    }
-
-    const visible = ordered.slice(0, MAX_VISIBLE)
-    const hidden = ordered.slice(MAX_VISIBLE)
 
     return (
       <Flex align="center" gap={6} style={{ flexShrink: 0 }}>
-        {visible.map((it) => (
+        {items.map((it) => (
           <span key={it.key} style={{ display: 'inline-flex', flexShrink: 0 }}>
             {it.node}
           </span>
         ))}
-        {hidden.length > 0 && (
-          <Popover
-            placement="topRight"
-            trigger={['hover', 'click']}
-            styles={{ container: { padding: '8px 10px' } }}
-            content={
-              <Flex wrap="wrap" gap={6} style={{ maxWidth: 240 }}>
-                {hidden.map((it) => (
-                  <span key={it.key} style={{ display: 'inline-flex' }}>
-                    {it.node}
-                  </span>
-                ))}
-              </Flex>
-            }
-          >
-            <Tag
-              variant="filled"
-              style={{
-                margin: 0,
-                flexShrink: 0,
-                cursor: 'pointer',
-                userSelect: 'none',
-              }}
-            >
-              +{hidden.length}
-            </Tag>
-          </Popover>
-        )}
       </Flex>
     )
   })()
@@ -861,10 +790,11 @@ export default function AppCard({
           </Flex>
         </div>
 
-        {/* 中部版本状态行（左侧版本变化，右侧对齐角色/状态/自定义标签，保证全站卡片单行等高） */}
+        {/* 中部版本状态行（左侧完整版本号，右侧仅对齐角色/运行状态标识） */}
         <Flex
           align="center"
           justify="space-between"
+          wrap="wrap"
           gap={8}
           style={{ marginTop: 14, minHeight: 26, width: '100%', minWidth: 0 }}
         >
@@ -878,30 +808,24 @@ export default function AppCard({
               >
                 {t.home.checkingCard}
               </Tag>
-              {inlineBadgesNode}
+              {systemBadgesNode}
             </>
           ) : isNoUpdate ? (
             updatingNow && activePrimaryJob?.targetVersion ? (
               <>
-                <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
-                  <Tooltip title={curVer}>
-                    <Tag
-                      style={{
-                        margin: 0,
-                        fontFamily: token.fontFamilyCode,
-                        fontSize: token.fontSizeSM,
-                        padding: '2px 8px',
-                        maxWidth: inlineBadgesNode ? '44%' : '52%',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {curVer}
-                    </Tag>
-                  </Tooltip>
+                <Space size={6} wrap align="center">
+                  <Tag
+                    style={{
+                      margin: 0,
+                      fontFamily: token.fontFamilyCode,
+                      fontSize: token.fontSizeSM,
+                      padding: '2px 8px',
+                    }}
+                  >
+                    {curVer}
+                  </Tag>
                   <ArrowRightOutlined
-                    style={{ fontSize: 11, color: token.colorTextTertiary, flexShrink: 0 }}
+                    style={{ fontSize: 11, color: token.colorTextTertiary }}
                   />
                   <Button
                     size="small"
@@ -911,25 +835,15 @@ export default function AppCard({
                       fontFamily: token.fontFamilyCode,
                       fontWeight: 600,
                       pointerEvents: 'none',
-                      minWidth: 0,
-                      overflow: 'hidden',
                     }}
                   >
-                    <span
-                      style={{
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {activePrimaryJob.targetVersion}
-                    </span>
+                    {activePrimaryJob.targetVersion}
                   </Button>
-                </Flex>
-                {inlineBadgesNode}
+                </Space>
+                {systemBadgesNode}
               </>
             ) : (
-              <>
+              <Flex align="center" justify="space-between" gap={8} style={{ width: '100%', minWidth: 0 }}>
                 <Tooltip title={curVer}>
                   <Tag
                     style={{
@@ -937,7 +851,7 @@ export default function AppCard({
                       fontFamily: token.fontFamilyCode,
                       fontSize: token.fontSizeSM,
                       padding: '2px 8px',
-                      maxWidth: inlineBadgesNode ? '46%' : '65%',
+                      maxWidth: '62%',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
@@ -947,16 +861,8 @@ export default function AppCard({
                   </Tag>
                 </Tooltip>
 
-                <Flex
-                  align="center"
-                  gap={6}
-                  style={{
-                    minWidth: 0,
-                    flexShrink: 0,
-                    maxWidth: inlineBadgesNode ? '72%' : undefined,
-                  }}
-                >
-                  {inlineBadgesNode}
+                <Flex align="center" gap={6} style={{ minWidth: 0, flexShrink: 0 }}>
+                  {systemBadgesNode}
                   {app.source === 'vendor_managed' ? (
                     <Typography.Text
                       type="secondary"
@@ -1026,31 +932,23 @@ export default function AppCard({
                     </Typography.Text>
                   )}
                 </Flex>
-              </>
+              </Flex>
             )
           ) : (
             <>
-              <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
-                <Tooltip title={curVer}>
-                  <Tag
-                    style={{
-                      margin: 0,
-                      fontFamily: token.fontFamilyCode,
-                      fontSize: token.fontSizeSM,
-                      padding: '2px 8px',
-                      maxWidth: inlineBadgesNode ? '44%' : '52%',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    {curVer}
-                  </Tag>
-                </Tooltip>
+              <Space size={6} wrap align="center">
+                <Tag
+                  style={{
+                    margin: 0,
+                    fontFamily: token.fontFamilyCode,
+                    fontSize: token.fontSizeSM,
+                    padding: '2px 8px',
+                  }}
+                >
+                  {curVer}
+                </Tag>
 
-                <ArrowRightOutlined
-                  style={{ fontSize: 11, color: token.colorTextTertiary, flexShrink: 0 }}
-                />
+                <ArrowRightOutlined style={{ fontSize: 11, color: token.colorTextTertiary }} />
 
                 <ConfigProvider theme={cautionBtnTheme}>
                   {updatingNow ? (
@@ -1062,28 +960,12 @@ export default function AppCard({
                         fontFamily: token.fontFamilyCode,
                         fontWeight: 600,
                         pointerEvents: 'none',
-                        minWidth: 0,
-                        overflow: 'hidden',
                       }}
                     >
-                      <span
-                        style={{
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {displayTargetVer}
-                      </span>
+                      {displayTargetVer}
                     </Button>
                   ) : (
-                    <Tooltip
-                      title={
-                        tgtVer.length > 18
-                          ? `${tgtVer} · ${t.home.pickOtherVersionTip}`
-                          : t.home.pickOtherVersionTip
-                      }
-                    >
+                    <Tooltip title={t.home.pickOtherVersionTip}>
                       <Button
                         size="small"
                         type="primary"
@@ -1097,30 +979,42 @@ export default function AppCard({
                         style={{
                           fontFamily: token.fontFamilyCode,
                           fontWeight: 600,
-                          minWidth: 0,
-                          gap: 4,
-                          overflow: 'hidden',
                         }}
                       >
-                        <span
-                          style={{
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {tgtVer}
-                        </span>
-                        <DownOutlined style={{ fontSize: 10, flexShrink: 0 }} />
+                        {tgtVer} <DownOutlined style={{ fontSize: 10 }} />
                       </Button>
                     </Tooltip>
                   )}
                 </ConfigProvider>
-              </Flex>
-              {inlineBadgesNode}
+              </Space>
+              {systemBadgesNode}
             </>
           )}
         </Flex>
+
+        {/* 用户自定义标签独立平铺行（无自定义标签时不渲染；有多标签时完整展示并由同行网格自动等高对齐） */}
+        {userTags.length > 0 && (
+          <Flex wrap="wrap" gap={6} style={{ marginTop: 10 }}>
+            {userTags.map((tg) => {
+              const active = activeTag === tg
+              return (
+                <Tag
+                  key={tg}
+                  variant={active ? 'solid' : 'filled'}
+                  color={active ? 'blue' : pickUserTagColor(tg)}
+                  onClick={onTagClick ? () => onTagClick(tg) : undefined}
+                  style={{
+                    margin: 0,
+                    cursor: onTagClick ? 'pointer' : 'default',
+                    userSelect: 'none',
+                  }}
+                >
+                  {tg}
+                </Tag>
+              )
+            })}
+          </Flex>
+        )}
 
         {!updatingNow &&
           failedJobsForApp.map((job) => {
