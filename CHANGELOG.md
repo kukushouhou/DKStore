@@ -11,6 +11,7 @@ All notable changes to **DKStore** are documented in this file.
 
 ### 问题修复
 - **版本更新说明未按 Markdown 渲染修复**：修复设置页「DKStore 版本更新」展开版本说明时直接显示 `###`、`**` 等原始 Markdown 字符的问题，现改为排版清晰的只读 Markdown 文本框，支持标题、列表、行内代码、表格横向滚动及点击提交记录链接跳转 ([`d288313`](https://github.com/kukushouhou/DKStore/commit/d288313))
+- **谨慎更新确认弹窗应用卡片头与提示排布优化**：谨慎更新确认弹窗顶部补齐应用图标、角色标签（数据库/消息队列/中间件）及所属设备与容器名副标题，并精简谨慎提示句与底部说明文案，消除提示框末尾单字孤行折行及上下句文案重复 ([`af42c81`](https://github.com/kukushouhou/DKStore/commit/af42c81), [`9e90c28`](https://github.com/kukushouhou/DKStore/commit/9e90c28))
 
 ---
 
@@ -19,6 +20,7 @@ All notable changes to **DKStore** are documented in this file.
 
 ### Fixes
 - **Release Notes Raw Markdown Display Fix**: Fixed expanded release notes in `DKStore Version Update` displaying raw `###`, `**`, and link syntax as plain text; release notes now render in a formatted read-only Markdown view supporting headings, lists, inline code, horizontally scrollable tables, and clickable commit links ([`d288313`](https://github.com/kukushouhou/DKStore/commit/d288313))
+- **Caution Update Confirmation Header & Single-Line Copy Polish**: Upgraded the caution confirmation modal header to display the app icon, stateful role badge (`Database` / `Message Queue` / `Middleware`), and device/container subtitle matching the home app card, and tightened caution alert copy so notices stay cleanly on a single line without repetitive wording ([`af42c81`](https://github.com/kukushouhou/DKStore/commit/af42c81), [`9e90c28`](https://github.com/kukushouhou/DKStore/commit/9e90c28))
 
 ## [v1.0.0-beta.3] - 2026-12-03
 
