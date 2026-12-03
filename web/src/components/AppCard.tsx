@@ -580,15 +580,18 @@ export default function AppCard({
   }
 
   // 角色标签（谨慎分组：数据库 / 消息队列 / 中间件）
-  const renderRoleBadge = () => {
-    if (!isCaution) return null
-    const rk = app.roleKind || primaryService?.roleKind
+  const renderRoleBadge = (svcOverride?: ServiceItem | null) => {
+    const target = svcOverride ?? primaryService
+    if (!isCaution && !app.isDatabase && target?.category !== 'caution' && !target?.isDatabase) {
+      return null
+    }
+    const rk = target?.roleKind || app.roleKind || primaryService?.roleKind
     let text = ''
     if (rk === 'mq') {
       text = t.home.roleMq
     } else if (rk === 'middleware') {
       text = t.home.roleMiddleware
-    } else if (app.isDatabase || rk === 'database' || primaryService?.isDatabase) {
+    } else if (app.isDatabase || rk === 'database' || target?.isDatabase) {
       text = t.home.roleDatabase
     }
     if (!text) return null
@@ -1374,51 +1377,81 @@ export default function AppCard({
         onCancel={() => setCautionTargetSvc(null)}
       >
         <Flex vertical gap={12}>
-          {cautionTargetSvc && (
-            <Flex
-              wrap="wrap"
-              align="center"
-              justify="space-between"
-              gap={8}
-              style={{
-                padding: '8px 12px',
-                borderRadius: token.borderRadius,
-                border: `1px solid ${token.colorBorderSecondary}`,
-                background: token.colorFillAlter,
-              }}
-            >
-              <Typography.Text strong style={{ wordBreak: 'break-word' }}>
-                {isMultiContainer && cautionTargetSvc.name && cautionTargetSvc.name !== 'main'
-                  ? cautionTargetSvc.name
-                  : displayTitle}
-              </Typography.Text>
-              <Space size={6} wrap>
-                <Tag
-                  style={{
-                    margin: 0,
-                    fontFamily: token.fontFamilyCode,
-                    wordBreak: 'break-all',
-                    whiteSpace: 'normal',
-                  }}
-                >
-                  {cautionTargetSvc.currentVersion || curVer}
-                </Tag>
-                <ArrowRightOutlined style={{ fontSize: 11, color: token.colorTextTertiary }} />
-                <Tag
-                  color="warning"
-                  style={{
-                    margin: 0,
-                    fontFamily: token.fontFamilyCode,
-                    fontWeight: 600,
-                    wordBreak: 'break-all',
-                    whiteSpace: 'normal',
-                  }}
-                >
-                  {cautionTargetSvc.targetVersion || tgtVer}
-                </Tag>
-              </Space>
-            </Flex>
-          )}
+          {cautionTargetSvc && (() => {
+            const modalAppTitle =
+              isMultiContainer && cautionTargetSvc.name && cautionTargetSvc.name !== 'main'
+                ? cautionTargetSvc.name
+                : displayTitle
+            return (
+              <Flex
+                wrap="wrap"
+                align="center"
+                justify="space-between"
+                gap={12}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: token.borderRadiusLG,
+                  border: `1px solid ${token.colorBorderSecondary}`,
+                  background: token.colorFillAlter,
+                }}
+              >
+                <Flex align="center" gap={10} style={{ minWidth: 180, flex: 1 }}>
+                  <AppIconAvatar
+                    name={modalAppTitle}
+                    fallbackColorSeed={cautionTargetSvc.name || app.name}
+                    iconUrl={app.iconUrl || cautionTargetSvc.iconUrl}
+                    size={38}
+                  />
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                      <Typography.Text
+                        strong
+                        ellipsis={{ tooltip: modalAppTitle }}
+                        style={{ fontSize: 14.5 }}
+                      >
+                        {modalAppTitle}
+                      </Typography.Text>
+                      {renderRoleBadge(cautionTargetSvc)}
+                    </Flex>
+                    {subtitle && (
+                      <Typography.Text
+                        type="secondary"
+                        ellipsis={{ tooltip: subtitle }}
+                        style={{ fontSize: token.fontSizeSM, display: 'block', marginTop: 1 }}
+                      >
+                        {subtitle}
+                      </Typography.Text>
+                    )}
+                  </div>
+                </Flex>
+                <Space size={6} wrap style={{ marginLeft: 'auto' }}>
+                  <Tag
+                    style={{
+                      margin: 0,
+                      fontFamily: token.fontFamilyCode,
+                      wordBreak: 'break-all',
+                      whiteSpace: 'normal',
+                    }}
+                  >
+                    {cautionTargetSvc.currentVersion || curVer}
+                  </Tag>
+                  <ArrowRightOutlined style={{ fontSize: 11, color: token.colorTextTertiary }} />
+                  <Tag
+                    color="warning"
+                    style={{
+                      margin: 0,
+                      fontFamily: token.fontFamilyCode,
+                      fontWeight: 600,
+                      wordBreak: 'break-all',
+                      whiteSpace: 'normal',
+                    }}
+                  >
+                    {cautionTargetSvc.targetVersion || tgtVer}
+                  </Tag>
+                </Space>
+              </Flex>
+            )
+          })()}
           <Alert
             type="warning"
             showIcon
