@@ -6,6 +6,14 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+### 问题修复
+- **更新队列收起瞬间消失与镜像设置关闭浮层修复**：修复在首页、超宽屏或子页面收起更新队列时，队列面板与右上角「更新队列」按钮同时瞬间消失且下方卡片跳动的问题，同时修复子页面浮层中点击失败任务的「配置加速镜像」会误清空队列的问题；现统一支持新增任务与面板展开过渡，收起时先平滑折叠队列面板并让下方卡片顺滑补位，待面板收起完成后再平滑收拢消隐顶栏队列按钮 ([`6c53f34`](https://github.com/kukushouhou/DKStore/commit/6c53f34))
+
+---
+
+### Fixes
+- **Update Queue Instant Disappearance & Mirror Modal Clear Fix**: Fixed collapsing the update queue across the Home page, ultrawide view, or sub-page popovers causing both the queue panel and the top-right `Queue` button to vanish abruptly at the same instant while shifting cards below, as well as clicking `Configure Mirror` on a failed task inside the sub-page popover unexpectedly clearing the queue; queue entry, task addition, and expansion now animate smoothly, while collapsing folds the queue panel first with smooth card reflow before fading and shrinking away the top-bar `Queue` button ([`6c53f34`](https://github.com/kukushouhou/DKStore/commit/6c53f34))
+
 ## [v1.0.0-beta.4] - 2026-12-04
 
 ### 新功能
