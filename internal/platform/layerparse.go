@@ -518,7 +518,9 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 		lp.Percent = 100
 	}
 
-	p.phase = "pulling"
+	if p.phase != "recreating" {
+		p.phase = "pulling"
+	}
 	p.statusText = id + ": " + status
 	return true
 }

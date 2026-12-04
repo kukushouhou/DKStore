@@ -83,6 +83,80 @@ function isSameLayers(a?: LayerProgress[], b?: LayerProgress[]): boolean {
   return true
 }
 
+function phaseOrder(phase?: string): number {
+  switch (phase) {
+    case 'precheck':
+      return 1
+    case 'pulling':
+      return 2
+    case 'recreating':
+      return 3
+    case 'verifying':
+      return 4
+    case 'done':
+      return 5
+    default:
+      return 0
+  }
+}
+
+/** 合并同一 ID 的任务快照，防止滞后的 HTTP 查询结果覆盖实时 SSE 已推进到的更高阶段、百分比或终态 */
+export function mergeMonotonicJob(prev: UpdateJobItem, incoming: UpdateJobItem): UpdateJobItem {
+  const prevTerminal = prev.status === 'succeeded' || prev.status === 'failed'
+  const incTerminal = incoming.status === 'succeeded' || incoming.status === 'failed'
+  if (prevTerminal && !incTerminal) {
+    return {
+      ...prev,
+      logs: incoming.logs || prev.logs,
+    }
+  }
+  if (!prevTerminal && incTerminal) {
+    return {
+      ...prev,
+      ...incoming,
+      logs: incoming.logs || prev.logs,
+    }
+  }
+
+  const prevPhase = prev.phase || prev.progress?.phase
+  const incPhase = incoming.phase || incoming.progress?.phase
+  const keepPrevPhase = phaseOrder(incPhase) < phaseOrder(prevPhase)
+  const mergedPhase = keepPrevPhase ? prevPhase || '' : incoming.phase || prev.phase
+
+  const pa = prev.progress
+  const pb = incoming.progress
+  const mergedProgress = pb
+    ? {
+        ...pa,
+        ...pb,
+        phase: keepPrevPhase ? pa?.phase || mergedPhase : pb.phase || mergedPhase,
+        percent: Math.max(pa?.percent ?? 0, pb.percent ?? 0),
+        totalLayers: (pb.totalLayers ?? 0) > 0 ? pb.totalLayers : (pa?.totalLayers ?? 0),
+        completedLayers: Math.max(pa?.completedLayers ?? 0, pb.completedLayers ?? 0),
+        downloadedBytes: Math.max(pa?.downloadedBytes ?? 0, pb.downloadedBytes ?? 0),
+        totalBytes: (pb.totalBytes ?? 0) > 0 ? pb.totalBytes : (pa?.totalBytes ?? 0),
+        layers:
+          keepPrevPhase ||
+          ((pa?.completedLayers ?? 0) > (pb.completedLayers ?? 0) && (pa?.layers?.length ?? 0) > 0)
+            ? pa?.layers
+            : (pb.layers?.length ?? 0) > 0
+              ? pb.layers
+              : pa?.layers,
+        logChunk: undefined,
+      }
+    : pa
+
+  return {
+    ...prev,
+    ...incoming,
+    status: prev.status === 'running' && incoming.status === 'queued' ? 'running' : incoming.status,
+    phase: mergedPhase,
+    progress: mergedProgress,
+    logs: incoming.logs || prev.logs,
+    logChunk: undefined,
+  }
+}
+
 function isSameJobVisualState(prev: UpdateJobItem, next: UpdateJobItem): boolean {
   if (
     prev.status !== next.status ||
@@ -311,13 +385,15 @@ export const useUIStore = create<UIState>((set, get) => ({
       const cleanProgress = rawJob.progress
         ? { ...rawJob.progress, logChunk: undefined }
         : rawJob.progress
-      const job: UpdateJobItem = {
-        ...existing,
+      const sanitized: UpdateJobItem = {
         ...rawJob,
-        errorAction: rawJob.errorAction ?? '',
+        errorAction: rawJob.errorAction ?? existing?.errorAction ?? '',
         progress: cleanProgress,
         logChunk: undefined,
       }
+      const job: UpdateJobItem = existing
+        ? mergeMonotonicJob(existing, sanitized)
+        : sanitized
 
       if (existing && isSameJobVisualState(existing, job)) {
         return s

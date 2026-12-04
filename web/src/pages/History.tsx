@@ -32,7 +32,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, showApiError, type UpdateJobItem } from '../api/client'
 import TerminalLogBox from '../components/TerminalLogBox'
 import { useI18n } from '../i18n'
-import { useUIStore } from '../store/ui'
+import { mergeMonotonicJob, useUIStore } from '../store/ui'
 import {
   EXTRACT_BAR_COLOR,
   getExtractTextColor,
@@ -72,11 +72,7 @@ export default function HistoryPage() {
       seen.add(item.id)
       const live = updateQueueJobs[item.id]
       if (!live) return item
-      return {
-        ...item,
-        ...live,
-        logs: item.logs || live.logs,
-      }
+      return mergeMonotonicJob(item, live)
     })
     const liveExtras: UpdateJobItem[] = []
     for (const live of Object.values(updateQueueJobs)) {

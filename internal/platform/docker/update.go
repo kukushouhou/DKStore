@@ -349,10 +349,23 @@ func (a *Adapter) pullImageStreamWithSizes(
 ) (imageID, repoDigest string, err error) {
 	var layerOrder []string
 	layers := make(map[string]*layerStat)
-	lastPct := 0
+	var lastProg platform.PullProgress
 	wrappedEmit := func(p platform.PullProgress) {
-		if p.Percent > lastPct {
-			lastPct = p.Percent
+		if p.Percent > lastProg.Percent {
+			lastProg.Percent = p.Percent
+		}
+		if p.TotalLayers > 0 {
+			lastProg.TotalLayers = p.TotalLayers
+			lastProg.CompletedLayers = p.CompletedLayers
+		}
+		if p.DownloadedBytes > lastProg.DownloadedBytes {
+			lastProg.DownloadedBytes = p.DownloadedBytes
+		}
+		if p.TotalBytes > 0 {
+			lastProg.TotalBytes = p.TotalBytes
+		}
+		if len(p.Layers) > 0 {
+			lastProg.Layers = p.Layers
 		}
 		if emit != nil {
 			emit(p)
@@ -372,10 +385,15 @@ func (a *Adapter) pullImageStreamWithSizes(
 			retryLog = fmt.Sprintf("\r\n\x1b[33m↻ 连接镜像源失败，正在重试（第 %d/%d 次）...\x1b[0m\r\n", attempt+1, maxPullStreamAttempts)
 		}
 		wrappedEmit(platform.PullProgress{
-			Phase:      "pulling",
-			StatusText: fmt.Sprintf("Retrying image download (%d/%d)", attempt+1, maxPullStreamAttempts),
-			Percent:    lastPct,
-			LogChunk:   retryLog,
+			Phase:           "pulling",
+			StatusText:      fmt.Sprintf("Retrying image download (%d/%d)", attempt+1, maxPullStreamAttempts),
+			TotalLayers:     lastProg.TotalLayers,
+			CompletedLayers: lastProg.CompletedLayers,
+			DownloadedBytes: lastProg.DownloadedBytes,
+			TotalBytes:      lastProg.TotalBytes,
+			Percent:         lastProg.Percent,
+			Layers:          lastProg.Layers,
+			LogChunk:        retryLog,
 		})
 		timer := time.NewTimer(delay)
 		select {

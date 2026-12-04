@@ -1317,9 +1317,29 @@ type jobProgressTracker struct {
 	svc         *Service
 	logBuf      terminalLogBuffer
 	prevPercent int
-	prevPhase   string
-	prevLayers  []platform.LayerProgress
-	lastPersist time.Time
+	prevPhase           string
+	prevCompletedLayers int
+	prevDownloadedBytes int64
+	prevTotalBytes      int64
+	prevLayers          []platform.LayerProgress
+	lastPersist         time.Time
+}
+
+func updatePhaseRank(phase string) int {
+	switch phase {
+	case "precheck":
+		return 1
+	case "pulling":
+		return 2
+	case "recreating":
+		return 3
+	case "verifying":
+		return 4
+	case "done":
+		return 5
+	default:
+		return 0
+	}
 }
 
 func newJobProgressTracker(s *Service, j *Job) *jobProgressTracker {
@@ -1388,15 +1408,19 @@ func markLayersDone(in []platform.LayerProgress) []platform.LayerProgress {
 }
 
 func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platform.PullProgress) {
-	// 1. 严格保持总进度百分比单调递增，禁止回退（附录 E.1）
+	// 1. 严格保持阶段与总进度百分比单调递增，禁止回退（附录 E.1）
+	if updatePhaseRank(p.Phase) < updatePhaseRank(t.prevPhase) {
+		p.Phase = t.prevPhase
+	}
 	if p.Percent < t.prevPercent {
 		p.Percent = t.prevPercent
 	} else {
 		t.prevPercent = p.Percent
 	}
 
-	// 2. 维护镜像层状态并在进入重建/校验阶段后保留已完成层展示
-	if len(p.Layers) > 0 {
+	// 2. 维护镜像层状态与字节数单调保护，防止纯文本日志块或重试帧导致数值归零闪烁
+	hadExplicitLayers := len(p.Layers) > 0
+	if hadExplicitLayers {
 		t.prevLayers = cloneLayerSlice(p.Layers)
 	} else if len(t.prevLayers) > 0 {
 		if p.Phase == "recreating" || p.Phase == "verifying" || p.Phase == "done" {
@@ -1409,6 +1433,24 @@ func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platf
 			if p.TotalLayers == 0 {
 				p.TotalLayers = len(t.prevLayers)
 			}
+			if p.CompletedLayers < t.prevCompletedLayers {
+				p.CompletedLayers = t.prevCompletedLayers
+			}
+		}
+	}
+	if p.CompletedLayers > t.prevCompletedLayers {
+		t.prevCompletedLayers = p.CompletedLayers
+	}
+	if p.Phase == "pulling" {
+		if p.DownloadedBytes < t.prevDownloadedBytes {
+			p.DownloadedBytes = t.prevDownloadedBytes
+		} else {
+			t.prevDownloadedBytes = p.DownloadedBytes
+		}
+		if p.TotalBytes > 0 {
+			t.prevTotalBytes = p.TotalBytes
+		} else if !hadExplicitLayers && t.prevTotalBytes > 0 {
+			p.TotalBytes = t.prevTotalBytes
 		}
 	}
 

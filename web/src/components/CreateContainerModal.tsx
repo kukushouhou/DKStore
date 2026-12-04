@@ -868,7 +868,7 @@ function CreateContainerModalBody({
     const pct =
       status === 'succeeded'
         ? 100
-        : Math.max(5, Math.min(99, liveJob?.progress?.percent ?? (phase === 'recreating' ? 85 : 20)))
+        : Math.max(0, Math.min(99, liveJob?.progress?.percent ?? 0))
 
     const step1State: 'done' | 'active' | 'error' =
       status === 'failed' && phase === 'precheck'

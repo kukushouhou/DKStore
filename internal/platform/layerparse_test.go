@@ -63,6 +63,11 @@ func TestComposeStreamParser_LayerProgressAndRawANSIPreservation(t *testing.T) {
 	if p4.Phase != "recreating" || p4.Percent != 90 {
 		t.Fatalf("expected recreating at 90%%, got phase=%s pct=%d", p4.Phase, p4.Percent)
 	}
+	// 交错缓冲尾随到达的层完成行不得将已进入 recreating 的阶段倒退回 pulling
+	p5 := parser.Feed("  \x1b[32m✔\x1b[0m a1b2c3d4e5f6 Pull complete\r\n")
+	if p5.Phase != "recreating" {
+		t.Fatalf("expected phase to stay recreating after trailing layer line, got %s", p5.Phase)
+	}
 }
 
 func TestComputeWeightedPullProgress_ManyWaitingLayersNeverJumpEarly(t *testing.T) {

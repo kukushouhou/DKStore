@@ -65,9 +65,28 @@ export function getLayerTierFlex(layer: LayerProgress): number {
   return 4
 }
 
+/** 阶段推进先后顺序等级（用于单调防倒退保护） */
+export function getUpdatePhaseRank(phase?: string): number {
+  switch (phase) {
+    case 'precheck':
+      return 1
+    case 'pulling':
+      return 2
+    case 'recreating':
+      return 3
+    case 'verifying':
+      return 4
+    case 'done':
+      return 5
+    default:
+      return 0
+  }
+}
+
 /**
- * 判断任务是否已全部完成网络下载、进入纯本地解压阶段：
- * 要求所有分包均处于 done / extracting / downloaded（无 waiting 或未满 100% 的 downloading），且仍有未 done 的分包。
+ * 判断任务是否已全部完成网络下载、进入或保持在本地解压阶段：
+ * 要求存在非缓存新分包、进度已启动（>0%），且无 waiting 或未满 100% 的 downloading 分包；
+ * 当全部新分包刚完成解压（全 done）但后端仍在校验摘要尚未发出 recreating 时，同样保持在「正在解压…」不跳回下载。
  */
 export function isPureExtractingStage(job: UpdateJobItem | null | undefined): boolean {
   if (!job || job.status !== 'running') return false
@@ -75,15 +94,17 @@ export function isPureExtractingStage(job: UpdateJobItem | null | undefined): bo
   if (phase !== 'pulling') return false
   const layers = job.progress?.layers
   if (!layers || layers.length === 0) return false
-  let hasUnfinished = false
+  let hasUncached = false
   for (const l of layers) {
+    if (!l.cached) {
+      hasUncached = true
+    }
     if (l.status === 'done') continue
-    hasUnfinished = true
     if (l.status !== 'extracting' && !isLayerDownloaded(l)) {
       return false
     }
   }
-  return hasUnfinished
+  return hasUncached && (job.progress?.percent ?? 0) > 0
 }
 
 /** 提取当前正在解压分包的实时字节进度（若该分包无字节明细则返回 null，避免回退显示已满的总下载大小） */

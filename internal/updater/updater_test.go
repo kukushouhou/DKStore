@@ -306,19 +306,24 @@ func TestJobProgressTracker_MonotonicPercentLiveMemoryLogsAndErrorFormatting(t *
 
 	// Advance to 45%, then try to emit 20% -> must stay at 45%
 	tracker.handleProgress(ctx, &job, platform.PullProgress{
-		Phase:      "pulling",
-		StatusText: "Downloading",
-		Percent:    45,
-		Layers:     []platform.LayerProgress{{ID: "a1b2c3d4", Status: "downloading", Percent: 50}},
-		LogChunk:   "\r\x1b[2Ka1b2c3d4: Downloading 50%",
+		Phase:           "pulling",
+		StatusText:      "Downloading",
+		Percent:         45,
+		TotalLayers:     1,
+		CompletedLayers: 0,
+		DownloadedBytes: 15_000_000,
+		TotalBytes:      30_000_000,
+		Layers:          []platform.LayerProgress{{ID: "a1b2c3d4", Status: "downloading", Percent: 50}},
+		LogChunk:        "\r\x1b[2Ka1b2c3d4: Downloading 50%",
 	})
 	tracker.handleProgress(ctx, &job, platform.PullProgress{
-		Phase:      "pulling",
-		StatusText: "Downloading",
+		Phase:      "precheck", // lower phase must be clamped to pulling
+		StatusText: "Retrying",
 		Percent:    20,
 	})
-	if job.Progress.Percent != 45 {
-		t.Fatalf("expected monotonic percent 45, got %d", job.Progress.Percent)
+	if job.Progress.Percent != 45 || job.Phase != "pulling" || job.Progress.DownloadedBytes != 15_000_000 || job.Progress.TotalBytes != 30_000_000 {
+		t.Fatalf("expected monotonic phase=pulling pct=45 bytes=15M/30M, got phase=%s pct=%d bytes=%d/%d",
+			job.Phase, job.Progress.Percent, job.Progress.DownloadedBytes, job.Progress.TotalBytes)
 	}
 
 	// Fail the job -> humanized error must be appended in ANSI red to Logs and persisted to SQLite
