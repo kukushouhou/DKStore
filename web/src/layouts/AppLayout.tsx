@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
 import {
   Button,
   Flex,
@@ -6,7 +7,6 @@ import {
   Input,
   Layout,
   Menu,
-  Popover,
   Segmented,
   Space,
   Spin,
@@ -69,9 +69,20 @@ export default function AppLayout() {
   const isUltrawide = useIsUltrawide()
   const queueJobs = useOrderedQueueJobs()
   const queueCollapsed = useUIStore((s) => s.queueCollapsed)
+  const queuePopoverOpen = useUIStore((s) => s.queuePopoverOpen)
+  const queuePillPulseSeq = useUIStore((s) => s.queuePillPulseSeq)
   const activeLogJobId = useUIStore((s) => s.activeLogJobId)
-  const toggleQueueCollapsed = useUIStore((s) => s.toggleQueueCollapsed)
-  const [popoverOpen, setPopoverOpen] = useState(false)
+  const activeMirrorHostId = useUIStore((s) => s.activeMirrorHostId)
+  const requestCollapseQueue = useUIStore((s) => s.requestCollapseQueue)
+  const expandQueue = useUIStore((s) => s.expandQueue)
+  const setQueuePopoverOpen = useUIStore((s) => s.setQueuePopoverOpen)
+  const closeQueuePopoverWithClear = useUIStore((s) => s.closeQueuePopoverWithClear)
+  const queuePillWrapRef = useRef<HTMLDivElement | null>(null)
+  const queuePopoverRef = useRef<HTMLDivElement | null>(null)
+  const [popoverPos, setPopoverPos] = useState<{ top: number; right: number }>({
+    top: 56,
+    right: 32,
+  })
   const hydratedProgressStyleRef = useRef(false)
   const wasAuthenticatedRef = useRef(false)
   const manualLogoutRef = useRef(false)
@@ -158,6 +169,62 @@ export default function AppLayout() {
   useEffect(() => {
     tRef.current = t
   }, [t])
+
+  const isHomeRoute = pathname === '/'
+  const useHeaderPopover = !isUltrawide && !isHomeRoute
+  const showHeaderPopover =
+    useHeaderPopover &&
+    queuePopoverOpen &&
+    queueJobs.length > 0 &&
+    !activeLogJobId &&
+    !activeMirrorHostId
+
+  useEffect(() => {
+    if (!useHeaderPopover && queuePopoverOpen) {
+      useUIStore.getState().setQueuePopoverOpen(false)
+    }
+  }, [useHeaderPopover, queuePopoverOpen])
+
+  useEffect(() => {
+    if (!showHeaderPopover) return
+    const updatePos = () => {
+      const el = queuePillWrapRef.current
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      setPopoverPos({
+        top: Math.round(r.bottom + 8),
+        right: Math.max(12, Math.round(window.innerWidth - r.right)),
+      })
+    }
+    updatePos()
+    window.addEventListener('resize', updatePos)
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null
+      if (!target) return
+      if (queuePopoverRef.current?.contains(target)) return
+      if (queuePillWrapRef.current?.contains(target)) return
+      if (
+        target.closest(
+          '.ant-dropdown, .ant-select-dropdown, .ant-tooltip, .ant-modal-root, .ant-popover',
+        )
+      ) {
+        return
+      }
+      useUIStore.getState().closeQueuePopoverWithClear()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        useUIStore.getState().closeQueuePopoverWithClear()
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('resize', updatePos)
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showHeaderPopover])
 
   // 记录已登录状态；当从已登录非主动退回未登录（后台重启、SSE 断连探测、切回标签页重验）时，弹出唯一掉线提醒
   useEffect(() => {
@@ -471,8 +538,6 @@ export default function AppLayout() {
 
   const anyQueueRunning = queueJobs.some((j) => j.status === 'queued' || j.status === 'running')
   const hasFailed = queueJobs.some((j) => j.status === 'failed')
-  const isHomeRoute = pathname === '/'
-  const useHeaderPopover = !isUltrawide && !isHomeRoute
 
   const selfUpdatePillBtn =
     selfUpdateNavQuery.data?.hasUpdate && selfUpdateNavQuery.data?.latestVersion ? (
@@ -542,6 +607,7 @@ export default function AppLayout() {
     queueJobs.length > 0 ? (
       <Button
         size="small"
+        data-dk-queue-pill="1"
         type={anyQueueRunning ? 'primary' : 'default'}
         ghost={anyQueueRunning}
         icon={
@@ -555,12 +621,26 @@ export default function AppLayout() {
         }
         onClick={() => {
           if (useHeaderPopover) {
+            if (queuePopoverOpen) {
+              closeQueuePopoverWithClear()
+            } else {
+              const el = queuePillWrapRef.current
+              if (el) {
+                const r = el.getBoundingClientRect()
+                setPopoverPos({
+                  top: Math.round(r.bottom + 8),
+                  right: Math.max(12, Math.round(window.innerWidth - r.right)),
+                })
+              }
+              setQueuePopoverOpen(true)
+            }
             return
           }
           if (!queueCollapsed) {
-            useUIStore.getState().clearFinishedQueueJobs()
+            requestCollapseQueue()
+          } else {
+            expandQueue()
           }
-          toggleQueueCollapsed()
         }}
       >
         {t.queue.headerPill.replace('{count}', String(queueJobs.length))}
@@ -623,31 +703,56 @@ export default function AppLayout() {
               lineHeight: '58px',
             }}
           />
-          <Space size={8} align="center">
-            {selfUpdatePillBtn}
-            {queuePillBtn &&
-              (useHeaderPopover ? (
-                <Popover
-                  open={popoverOpen && queueJobs.length > 0 && !activeLogJobId}
-                  onOpenChange={(nextOpen) => {
-                    if (!nextOpen && !useUIStore.getState().activeLogJobId) {
-                      useUIStore.getState().clearFinishedQueueJobs()
-                    }
-                    setPopoverOpen(nextOpen)
+          <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+            {selfUpdatePillBtn && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', marginRight: 8 }}>
+                {selfUpdatePillBtn}
+              </div>
+            )}
+            <AnimatePresence initial={false}>
+              {queuePillBtn && (
+                <motion.div
+                  key="header-queue-pill"
+                  ref={queuePillWrapRef}
+                  initial={{ width: 0, marginRight: 0, opacity: 0 }}
+                  animate={{ width: 'auto', marginRight: 8, opacity: 1 }}
+                  exit={{ width: 0, marginRight: 0, opacity: 0 }}
+                  transition={{
+                    width: { duration: 0.3, ease: [0.45, 0.02, 0.2, 1] },
+                    marginRight: { duration: 0.3, ease: [0.45, 0.02, 0.2, 1] },
+                    opacity: { duration: 0.24, ease: [0.4, 0, 0.2, 1] },
                   }}
-                  trigger="click"
-                  placement="bottomRight"
-                  content={
-                    <div style={{ width: 376, maxWidth: 'calc(100vw - 40px)' }}>
-                      <UpdateQueuePanel mode="popover" onCollapse={() => setPopoverOpen(false)} />
-                    </div>
-                  }
+                  style={{
+                    overflow: 'hidden',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    flexShrink: 0,
+                    paddingBlock: 3,
+                    marginBlock: -3,
+                  }}
                 >
-                  {queuePillBtn}
-                </Popover>
-              ) : (
-                queuePillBtn
-              ))}
+                  <motion.div
+                    initial={{ scale: 0.84 }}
+                    animate={{ scale: 1 }}
+                    exit={{ scale: 0.84 }}
+                    transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                    style={{ display: 'inline-flex', alignItems: 'center' }}
+                  >
+                    <motion.div
+                      key={queuePillPulseSeq}
+                      initial={queuePillPulseSeq > 0 ? { scale: 1 } : false}
+                      animate={
+                        queuePillPulseSeq > 0 ? { scale: [1, 0.93, 1] } : { scale: 1 }
+                      }
+                      transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+                      style={{ display: 'inline-flex', alignItems: 'center' }}
+                    >
+                      {queuePillBtn}
+                    </motion.div>
+                  </motion.div>
+                </motion.div>
+              )}
+            </AnimatePresence>
             <Segmented
               size="small"
               value={locale}
@@ -660,6 +765,7 @@ export default function AppLayout() {
             {auth.data?.mode === 'password' && (
               <Button
                 size="small"
+                style={{ marginLeft: 8 }}
                 onClick={async () => {
                   manualLogoutRef.current = true
                   wasAuthenticatedRef.current = false
@@ -678,7 +784,7 @@ export default function AppLayout() {
                 {t.nav.logout}
               </Button>
             )}
-          </Space>
+          </div>
         </div>
       </Layout.Header>
 
@@ -706,20 +812,64 @@ export default function AppLayout() {
         <Outlet />
       </Layout.Content>
 
+      {/* 子页面（非首页且非超宽屏）右上角点击展开的队列浮层：与面板/按钮分步退场动效统一 */}
+      <AnimatePresence
+        initial={false}
+        onExitComplete={() => useUIStore.getState().onQueuePanelExitComplete()}
+      >
+        {showHeaderPopover && (
+          <motion.div
+            key="header-popover-update-queue"
+            ref={queuePopoverRef}
+            initial={{ opacity: 0, scale: 0.93, y: -8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.93, y: -8 }}
+            transition={{ duration: 0.28, ease: [0.45, 0.02, 0.2, 1] }}
+            style={{
+              position: 'fixed',
+              top: popoverPos.top,
+              right: popoverPos.right,
+              width: 388,
+              maxWidth: 'calc(100vw - 24px)',
+              zIndex: 990,
+              transformOrigin: 'top right',
+              background: token.colorBgElevated,
+              borderRadius: token.borderRadiusLG,
+              boxShadow: token.boxShadowSecondary,
+              border: `1px solid ${token.colorBorderSecondary}`,
+              padding: '10px 12px',
+            }}
+          >
+            <UpdateQueuePanel mode="popover" onCollapse={closeQueuePopoverWithClear} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* 超宽屏（>= 2020px）停靠在右侧纯空白边距区域：0 遮挡、0 挤压卡片 */}
-      {isUltrawide && queueJobs.length > 0 && !queueCollapsed && (
-        <div
-          style={{
-            position: 'fixed',
-            top: 80,
-            right: 'max(16px, calc((100vw - 1280px) / 2 - 392px))',
-            width: 376,
-            zIndex: 90,
-          }}
-        >
-          <UpdateQueuePanel mode="docked" />
-        </div>
-      )}
+      <AnimatePresence
+        initial={false}
+        onExitComplete={() => useUIStore.getState().onQueuePanelExitComplete()}
+      >
+        {isUltrawide && queueJobs.length > 0 && !queueCollapsed && (
+          <motion.div
+            key="ultrawide-docked-update-queue"
+            initial={{ opacity: 0, scale: 0.94, y: -10 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.94, y: -10 }}
+            transition={{ duration: 0.32, ease: [0.45, 0.02, 0.2, 1] }}
+            style={{
+              position: 'fixed',
+              top: 80,
+              right: 'max(16px, calc((100vw - 1280px) / 2 - 392px))',
+              width: 376,
+              zIndex: 90,
+              transformOrigin: 'top right',
+            }}
+          >
+            <UpdateQueuePanel mode="docked" />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* 全局只读 xterm.js 实时原始日志终端弹窗 */}
       <UpdateLogModal />

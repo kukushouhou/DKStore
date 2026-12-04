@@ -9,6 +9,15 @@ type JobLogCallback = (chunk: string, offset?: number) => void
 
 const jobLogListeners = new Map<string, Set<JobLogCallback>>()
 
+let pendingClearTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelPendingClearTimer(): void {
+  if (pendingClearTimer !== null) {
+    clearTimeout(pendingClearTimer)
+    pendingClearTimer = null
+  }
+}
+
 /** 订阅单个更新任务的实时终端增量日志流（独立于 React 渲染树，避免逐字节重绘） */
 export function subscribeJobLog(jobId: string, cb: JobLogCallback): () => void {
   let set = jobLogListeners.get(jobId)
@@ -116,6 +125,9 @@ interface UIState {
   lastFinishedJobs: Record<string, UpdateJobItem>
   updateQueueJobs: Record<string, UpdateJobItem>
   queueCollapsed: boolean
+  queuePopoverOpen: boolean
+  pendingQueueClearOnExit: boolean
+  queuePillPulseSeq: number
   activeLogJobId: string | null
   activeMirrorHostId: string | null
   createModalOpen: boolean
@@ -126,6 +138,11 @@ interface UIState {
   setLiveProgress: (p: CheckProgress | null) => void
   setQueueCollapsed: (collapsed: boolean) => void
   toggleQueueCollapsed: () => void
+  setQueuePopoverOpen: (open: boolean) => void
+  requestCollapseQueue: () => void
+  expandQueue: () => void
+  closeQueuePopoverWithClear: () => void
+  onQueuePanelExitComplete: () => void
   setActiveLogJobId: (jobId: string | null) => void
   setActiveMirrorHostId: (hostId: string | null) => void
   openCreateModal: (hostId?: string | null) => void
@@ -136,7 +153,7 @@ interface UIState {
   upsertUpdateJob: (job: UpdateJobItem) => void
 }
 
-export const useUIStore = create<UIState>((set) => ({
+export const useUIStore = create<UIState>((set, get) => ({
   themeMode: (localStorage.getItem('dkstore.theme') as ThemeMode) || 'system',
   locale: detectInitialLocale(),
   progressStyle: detectInitialProgressStyle(),
@@ -145,6 +162,9 @@ export const useUIStore = create<UIState>((set) => ({
   lastFinishedJobs: {},
   updateQueueJobs: {},
   queueCollapsed: false,
+  queuePopoverOpen: false,
+  pendingQueueClearOnExit: false,
+  queuePillPulseSeq: 0,
   activeLogJobId: null,
   activeMirrorHostId: null,
   createModalOpen: false,
@@ -162,8 +182,74 @@ export const useUIStore = create<UIState>((set) => ({
     set({ progressStyle: style })
   },
   setLiveProgress: (p) => set({ liveProgress: p }),
-  setQueueCollapsed: (collapsed) => set({ queueCollapsed: collapsed }),
-  toggleQueueCollapsed: () => set((s) => ({ queueCollapsed: !s.queueCollapsed })),
+  setQueueCollapsed: (collapsed) => {
+    if (!collapsed) cancelPendingClearTimer()
+    set((s) => ({
+      queueCollapsed: collapsed,
+      ...(collapsed ? {} : { pendingQueueClearOnExit: false }),
+      queuePopoverOpen: collapsed ? false : s.queuePopoverOpen,
+    }))
+  },
+  toggleQueueCollapsed: () =>
+    set((s) => {
+      const next = !s.queueCollapsed
+      if (!next) cancelPendingClearTimer()
+      return {
+        queueCollapsed: next,
+        ...(next ? {} : { pendingQueueClearOnExit: false }),
+      }
+    }),
+  setQueuePopoverOpen: (open) => {
+    if (open) cancelPendingClearTimer()
+    set((s) => ({
+      queuePopoverOpen: open,
+      ...(open ? { pendingQueueClearOnExit: false } : {}),
+      queueCollapsed: s.queueCollapsed,
+    }))
+  },
+  requestCollapseQueue: () => {
+    cancelPendingClearTimer()
+    set({
+      queueCollapsed: true,
+      queuePopoverOpen: false,
+      pendingQueueClearOnExit: true,
+    })
+  },
+  expandQueue: () => {
+    cancelPendingClearTimer()
+    set({
+      queueCollapsed: false,
+      pendingQueueClearOnExit: false,
+    })
+  },
+  closeQueuePopoverWithClear: () => {
+    cancelPendingClearTimer()
+    set({
+      queuePopoverOpen: false,
+      pendingQueueClearOnExit: true,
+    })
+  },
+  onQueuePanelExitComplete: () => {
+    const st = get()
+    if (!st.pendingQueueClearOnExit) return
+    const hasRunning = Object.values(st.updateQueueJobs).some(
+      (j) => j.status === 'queued' || j.status === 'running',
+    )
+    if (hasRunning) {
+      cancelPendingClearTimer()
+      st.clearFinishedQueueJobs()
+      set((s) => ({ queuePillPulseSeq: s.queuePillPulseSeq + 1 }))
+      return
+    }
+    if (pendingClearTimer !== null) return
+    set((s) => ({ queuePillPulseSeq: s.queuePillPulseSeq + 1 }))
+    pendingClearTimer = setTimeout(() => {
+      pendingClearTimer = null
+      const cur = get()
+      if (!cur.pendingQueueClearOnExit) return
+      cur.clearFinishedQueueJobs()
+    }, 150)
+  },
   setActiveLogJobId: (jobId) => set({ activeLogJobId: jobId }),
   setActiveMirrorHostId: (hostId) => set({ activeMirrorHostId: hostId }),
   openCreateModal: (hostId) =>
@@ -177,7 +263,8 @@ export const useUIStore = create<UIState>((set) => ({
       delete nextQueue[jobId]
       return { updateQueueJobs: nextQueue }
     }),
-  clearFinishedQueueJobs: () =>
+  clearFinishedQueueJobs: () => {
+    cancelPendingClearTimer()
     set((s) => {
       const nextQueue: Record<string, UpdateJobItem> = {}
       for (const [id, job] of Object.entries(s.updateQueueJobs)) {
@@ -185,12 +272,16 @@ export const useUIStore = create<UIState>((set) => ({
           nextQueue[id] = job
         }
       }
+      const isEmpty = Object.keys(nextQueue).length === 0
       return {
         updateQueueJobs: nextQueue,
-        ...(Object.keys(nextQueue).length === 0 ? { queueCollapsed: false } : {}),
+        pendingQueueClearOnExit: false,
+        ...(isEmpty ? { queueCollapsed: false, queuePopoverOpen: false } : {}),
       }
-    }),
-  clearJobsByScope: (scope) =>
+    })
+  },
+  clearJobsByScope: (scope) => {
+    cancelPendingClearTimer()
     set((s) => {
       const keep = (job: UpdateJobItem) => {
         if (job.status === 'queued' || job.status === 'running') return true
@@ -205,12 +296,15 @@ export const useUIStore = create<UIState>((set) => ({
       for (const [sk, job] of Object.entries(s.lastFinishedJobs)) {
         if (keep(job)) nextFinished[sk] = job
       }
+      const isEmpty = Object.keys(nextQueue).length === 0
       return {
         updateQueueJobs: nextQueue,
         lastFinishedJobs: nextFinished,
-        ...(Object.keys(nextQueue).length === 0 ? { queueCollapsed: false } : {}),
+        pendingQueueClearOnExit: false,
+        ...(isEmpty ? { queueCollapsed: false, queuePopoverOpen: false } : {}),
       }
-    }),
+    })
+  },
   upsertUpdateJob: (rawJob) =>
     set((s) => {
       const existing = s.updateQueueJobs[rawJob.id]
@@ -229,8 +323,13 @@ export const useUIStore = create<UIState>((set) => ({
         return s
       }
 
+      const wasNonEmpty = Object.keys(s.updateQueueJobs).length > 0
       const isNewRunning =
         !existing && (job.status === 'queued' || job.status === 'running')
+      if (isNewRunning) {
+        cancelPendingClearTimer()
+      }
+
       const nextQueue = { ...s.updateQueueJobs }
       for (const [oldId, oldJob] of Object.entries(nextQueue)) {
         if (
@@ -262,7 +361,13 @@ export const useUIStore = create<UIState>((set) => ({
         activeUpdateJobs: { ...s.activeUpdateJobs, [job.serviceKey]: job },
         lastFinishedJobs: nextFinished,
         updateQueueJobs: nextQueue,
-        ...(isNewRunning ? { queueCollapsed: false } : {}),
+        ...(isNewRunning
+          ? {
+              queueCollapsed: false,
+              pendingQueueClearOnExit: false,
+              ...(wasNonEmpty ? { queuePillPulseSeq: s.queuePillPulseSeq + 1 } : {}),
+            }
+          : {}),
       }
     }),
 }))

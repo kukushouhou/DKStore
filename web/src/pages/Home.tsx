@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
 import {
   Badge,
   Button,
@@ -157,6 +158,14 @@ export default function HomePage() {
   useEffect(() => {
     const id = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30000)
     return () => clearInterval(id)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (useUIStore.getState().pendingQueueClearOnExit) {
+        useUIStore.getState().onQueuePanelExitComplete()
+      }
+    }
   }, [])
 
   const cautionExpanded = cautionToggled ?? cautionList.length > 0
@@ -731,8 +740,9 @@ export default function HomePage() {
 
   return (
     <Flex vertical gap={16} style={{ width: '100%' }}>
-      {/* 顶栏标题与检查按钮 */}
-      <Flex justify="space-between" align="center" wrap gap={12}>
+      <div>
+        {/* 顶栏标题与检查按钮 */}
+        <Flex justify="space-between" align="center" wrap gap={12}>
         <div>
           <Typography.Title level={3} style={{ margin: 0 }}>
             {t.home.title}
@@ -798,12 +808,39 @@ export default function HomePage() {
             </Button>
           )}
         </Space>
-      </Flex>
+        </Flex>
 
-      {/* 中小屏（< 1980px）全宽内嵌更新任务队列：紧接标题栏下方，0 横向挤压、0 遮挡卡片 */}
-      {!isUltrawide && queueJobs.length > 0 && !queueCollapsed && (
-        <UpdateQueuePanel mode="inline" />
-      )}
+        {/* 中小屏（< 2020px）全宽内嵌更新任务队列：紧接标题栏下方，平滑展开下推与收起上移 */}
+        <AnimatePresence
+          initial={false}
+          onExitComplete={() => useUIStore.getState().onQueuePanelExitComplete()}
+        >
+          {!isUltrawide && queueJobs.length > 0 && !queueCollapsed && (
+            <motion.div
+              key="home-inline-update-queue"
+              initial={{ height: 0, marginTop: 0, opacity: 0 }}
+              animate={{ height: 'auto', marginTop: 16, opacity: 1 }}
+              exit={{ height: 0, marginTop: 0, opacity: 0 }}
+              transition={{
+                height: { duration: 0.38, ease: [0.45, 0.02, 0.2, 1] },
+                marginTop: { duration: 0.38, ease: [0.45, 0.02, 0.2, 1] },
+                opacity: { duration: 0.28, ease: [0.4, 0, 0.2, 1] },
+              }}
+              style={{ overflow: 'hidden' }}
+            >
+              <motion.div
+                initial={{ scale: 0.975, y: -8 }}
+                animate={{ scale: 1, y: 0 }}
+                exit={{ scale: 0.975, y: -8 }}
+                transition={{ duration: 0.36, ease: [0.45, 0.02, 0.2, 1] }}
+                style={{ transformOrigin: 'top right' }}
+              >
+                <UpdateQueuePanel mode="inline" />
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* 多设备筛选与标签筛选（无标签且单设备时自动不渲染） */}
       {(hosts.length > 1 || tagCounts.length > 0) && (

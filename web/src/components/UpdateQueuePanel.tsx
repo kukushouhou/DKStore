@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { AnimatePresence, motion } from 'motion/react'
 import {
   Button,
   Card,
@@ -60,11 +61,10 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
   const jobs = useOrderedQueueJobs()
   const progressStyle = useUIStore((s) => s.progressStyle)
   const setProgressStyle = useUIStore((s) => s.setProgressStyle)
-  const setQueueCollapsed = useUIStore((s) => s.setQueueCollapsed)
+  const requestCollapseQueue = useUIStore((s) => s.requestCollapseQueue)
   const setActiveLogJobId = useUIStore((s) => s.setActiveLogJobId)
   const dismissQueueJob = useUIStore((s) => s.dismissQueueJob)
   const upsertUpdateJob = useUIStore((s) => s.upsertUpdateJob)
-  const clearFinishedQueueJobs = useUIStore((s) => s.clearFinishedQueueJobs)
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [expandedErrIds, setExpandedErrIds] = useState<Record<string, boolean>>({})
 
@@ -118,11 +118,10 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
   }
 
   const handleCollapse = () => {
-    clearFinishedQueueJobs()
     if (onCollapse) {
       onCollapse()
     } else {
-      setQueueCollapsed(true)
+      requestCollapseQueue()
     }
   }
 
@@ -240,16 +239,19 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
       </Flex>
 
       {/* 任务行列表 */}
-      <Flex
-        vertical
-        gap={8}
+      <div
         style={{
+          display: 'flex',
+          flexDirection: 'column',
           maxHeight: isCompactWidth ? 'calc(100vh - 180px)' : 320,
           overflowY: 'auto',
+          overflowX: 'hidden',
         }}
       >
-        {jobs.map((job) => {
-          const cachedOverviews = qc.getQueriesData<OverviewResponse>({ queryKey: ['overview'] })
+        <AnimatePresence initial={false}>
+          {jobs.map((job, jobIdx) => {
+            const isLastJob = jobIdx === jobs.length - 1
+            const cachedOverviews = qc.getQueriesData<OverviewResponse>({ queryKey: ['overview'] })
           let knownMultiContainer: boolean | undefined
           for (const [, ov] of cachedOverviews) {
             if (!ov) continue
@@ -291,23 +293,36 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
           const hasBytes = job.status === 'running' && Boolean(byteText)
 
           return (
-            <Card
+            <motion.div
               key={job.id}
-              size="small"
-              styles={{
-                body: {
-                  padding: '10px 12px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                },
+              initial={{ opacity: 0, height: 0, y: -10, scale: 0.985 }}
+              animate={{ opacity: 1, height: 'auto', y: 0, scale: 1 }}
+              exit={{ opacity: 0, height: 0, scale: 0.98 }}
+              transition={{
+                height: { duration: 0.32, ease: [0.45, 0.02, 0.2, 1] },
+                opacity: { duration: 0.22 },
+                y: { duration: 0.3, ease: [0.22, 1, 0.36, 1] },
+                scale: { duration: 0.3, ease: [0.22, 1, 0.36, 1] },
               }}
-              style={{
-                background: token.colorFillAlter,
-                borderColor:
-                  job.status === 'failed' ? token.colorErrorBorder : token.colorBorderSecondary,
-              }}
+              style={{ overflow: 'hidden', flexShrink: 0 }}
             >
+              <div style={{ paddingBottom: isLastJob ? 0 : 8 }}>
+                <Card
+                  size="small"
+                  styles={{
+                    body: {
+                      padding: '10px 12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    },
+                  }}
+                  style={{
+                    background: token.colorFillAlter,
+                    borderColor:
+                      job.status === 'failed' ? token.colorErrorBorder : token.colorBorderSecondary,
+                  }}
+                >
               {/* 第一行：左侧容器名（失败时同行附紧凑版本号），右侧操作组 */}
               <Flex align="center" justify="space-between" gap={8} style={{ minWidth: 0 }}>
                 <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1 }}>
@@ -627,10 +642,13 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                   style={{ margin: 0 }}
                 />
               )}
-            </Card>
+                </Card>
+              </div>
+            </motion.div>
           )
         })}
-      </Flex>
+        </AnimatePresence>
+      </div>
     </Card>
   )
 }
