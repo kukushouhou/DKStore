@@ -6,13 +6,27 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v1.0.0-beta.5] - 2026-12-08
+
+### 新功能
+- **同版本镜像重推说明与哈希对比提示**：当远端重新构建发布了版本号未变的新镜像（如 `8.4 (8.4.13.1) → 8.4 (8.4.13.1)`）时，在目标版本号右侧提供问号提示图标，鼠标悬停可查看重推原因说明及前后新旧镜像的 12 位哈希变动对比；此时点击「忽略此版」仅跳过本次镜像构建，不影响后续再次更新提醒 ([`f39b570`](https://github.com/kukushouhou/DKStore/commit/f39b570))
+
 ### 问题修复
+- **已升级容器当前版本号退化为短哈希与浮动标签误判可回退修复**：修复使用浮动标签（如 `mysql:8.4`）升级至具体版本后，当上游重新推送同版本镜像时本地当前版本号丢失并退化显示为短哈希的问题；同时修复升级前未识别出具体旧补丁版本的系列浮动标签记录在历史页被误标为可按标签回退的问题 ([`f39b570`](https://github.com/kukushouhou/DKStore/commit/f39b570))
+- **多容器项目无需更新的服务在更新页缺失修复**：修复多容器项目在存在待更新或已忽略子服务时，项目内其余已是最新（或无法检查）的服务未出现在更新页的问题；现多容器项目下的每个服务在「可更新」「需谨慎更新」「无需更新」各分组中均独立成卡展示并标明所属项目，各自独立显示版本号、对应网页打开入口及更新进度，不会在单独更新某一子服务时连带将同项目其他服务卡误显示为更新中 ([`4081e12`](https://github.com/kukushouhou/DKStore/commit/4081e12))
+- **更新队列分层进度格宽度无区分修复**：修复更新队列中容器各分包大小均超过或低于固定体积阈值（如多个中等分包加一个超大分包，或全部为小分包）时所有进度格显示成相同宽度的问题；现改为按当前容器内最大单个分包的相对比例分档分配格宽，清晰体现各分包的体积主次差异 ([`8e4013c`](https://github.com/kukushouhou/DKStore/commit/8e4013c))
 - **更新解压完成后短暂跳回下载状态修复**：修复所有分包解压完至开始替换容器前的校验间隙内，进度文字会短暂跳回「正在下载新版镜像…」的问题，在真正进入容器重建步骤前稳稳保持显示「正在解压…」；同时修复多容器交错日志、网络断流自动续传、页面请求与实时推送乱序及新增容器初始阶段可能引起的进度文字或字节数短暂倒退闪烁 ([`6f493f7`](https://github.com/kukushouhou/DKStore/commit/6f493f7))
 - **更新队列收起瞬间消失与镜像设置关闭浮层修复**：修复在首页、超宽屏或子页面收起更新队列时，队列面板与右上角「更新队列」按钮同时瞬间消失且下方卡片跳动的问题，同时修复子页面浮层中点击失败任务的「配置加速镜像」会误清空队列的问题；现统一支持新增任务与面板展开过渡，收起时先平滑折叠队列面板并让下方卡片顺滑补位，待面板收起完成后再平滑收拢消隐顶栏队列按钮 ([`6c53f34`](https://github.com/kukushouhou/DKStore/commit/6c53f34))
 
 ---
 
+### Features
+- **Same-Version Image Rebuild Tooltip & Hash Comparison**: When a rebuilt image is published under an unchanged version number (e.g. `8.4 (8.4.13.1) → 8.4 (8.4.13.1)`), a question-mark icon now appears next to the target version whose hover tooltip explains why an update is available and compares the 12-character hashes of the old and new images; clicking `Skip Version` skips only that specific image build without muting future updates ([`f39b570`](https://github.com/kukushouhou/DKStore/commit/f39b570))
+
 ### Fixes
+- **Upgraded Container Version Reverting to Short Hash & False Floating-Tag Rollback Fix**: Fixed containers on floating tags (such as `mysql:8.4`) losing their resolved current version and reverting to a short hash after upstream republishes the same version, and fixed history records on series floating tags without a specific prior patch version being mistakenly marked as eligible for tag rollback ([`f39b570`](https://github.com/kukushouhou/DKStore/commit/f39b570))
+- **Missing Up-to-Date Services for Multi-Container Projects on Updates Page Fix**: Fixed up-to-date (or check-failed) services in multi-container projects disappearing from the Updates page whenever a sibling service had an available update or ignore rule; every service in a multi-container project now renders as its own card with its project name across `Available Updates`, `Caution Updates`, and `No Update Needed`, displaying its own version, web open link, and isolated update progress without marking sibling service cards as updating when a single service is updated ([`4081e12`](https://github.com/kukushouhou/DKStore/commit/4081e12))
+- **Update Queue Layered Progress Segment Widths Fix**: Fixed layered progress segments in the update queue rendering at identical widths when a container's parts all exceeded or fell below fixed MB cutoffs (such as several medium parts paired with one huge part, or all small parts); segment widths are now tiered relative to the largest part within the current container to clearly reflect relative size differences ([`8e4013c`](https://github.com/kukushouhou/DKStore/commit/8e4013c))
 - **Brief Reversion to Downloading State After Extraction Fix**: Fixed progress text briefly reverting to `Downloading new image…` during the verification gap after all parts finished extracting and before container recreation began, keeping the display steadily at `Extracting…` until container recreation actually starts; also fixed brief phase or byte-count regressions caused by interleaved multi-container logs, auto-resumed download retries, out-of-order HTTP vs. live SSE snapshots, and initial new-container progress rendering ([`6f493f7`](https://github.com/kukushouhou/DKStore/commit/6f493f7))
 - **Update Queue Instant Disappearance & Mirror Modal Clear Fix**: Fixed collapsing the update queue across the Home page, ultrawide view, or sub-page popovers causing both the queue panel and the top-right `Queue` button to vanish abruptly at the same instant while shifting cards below, as well as clicking `Configure Mirror` on a failed task inside the sub-page popover unexpectedly clearing the queue; queue entry, task addition, and expansion now animate smoothly, while collapsing folds the queue panel first with smooth card reflow before fading and shrinking away the top-bar `Queue` button ([`6c53f34`](https://github.com/kukushouhou/DKStore/commit/6c53f34))
 
