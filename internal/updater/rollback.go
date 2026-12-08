@@ -338,9 +338,11 @@ func (s *Service) VerifyRollback(ctx context.Context, jobID string, lang i18n.La
 		}
 	}
 
-	// 2. 若远端标签不可达或被覆盖，再检查目标宿主机本地是否仍保留旧镜像 ID
+	// 2. 若远端标签不可达或被覆盖，仅当回退引用与升级目标引用不同（即并非同浮动标签升级）时，才允许回退至宿主机本地仍保留的旧镜像 ID
 	localMatches := false
-	if !remoteMatches && j.OldImageID != "" {
+	sameAsTargetRef := strings.TrimSpace(j.TargetImageRef) != "" &&
+		strings.EqualFold(strings.TrimSpace(verifiedRollbackRef), strings.TrimSpace(j.TargetImageRef))
+	if !remoteMatches && !sameAsTargetRef && j.OldImageID != "" {
 		if ad, _, err := s.hosts.OpenAdapter(ctx, j.HostID); err == nil {
 			if upAd, ok := ad.(platform.UpdateCapableAdapter); ok {
 				localMatches = upAd.HasLocalImage(ctx, j.OldImageID)

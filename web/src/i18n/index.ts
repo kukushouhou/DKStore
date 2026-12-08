@@ -97,6 +97,9 @@ const zhCN = {
     updating: '更新中…',
     switchVersion: '切换版本',
     pickOtherVersionTip: '点击可选择其他版本',
+    sameVerRebuildTip:
+      '版本号未变，但远端镜像已重新构建发布（常见于修复底层环境漏洞、更新依赖组件或调整打包配置）。',
+    sameVerHashProof: '镜像哈希：',
     projectSubPrefix: '项目：',
     upToDateStatus: '已是最新',
     checkFailedStatus: '无法检查',
@@ -1386,6 +1389,9 @@ const enUS: Dict = {
     updating: 'Updating…',
     switchVersion: 'Switch Version',
     pickOtherVersionTip: 'Click to select another version',
+    sameVerRebuildTip:
+      'The version number is unchanged, but a rebuilt image was published (commonly for base environment security updates, dependency updates, or packaging fixes).',
+    sameVerHashProof: 'Image hash: ',
     projectSubPrefix: 'Project: ',
     upToDateStatus: 'Up to date',
     checkFailedStatus: 'Check failed',

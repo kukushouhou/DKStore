@@ -25,6 +25,7 @@ import (
 	"github.com/kukushouhou/DKStore/internal/registry"
 	"github.com/kukushouhou/DKStore/internal/store"
 	"github.com/kukushouhou/DKStore/internal/version"
+	"github.com/kukushouhou/DKStore/rules"
 )
 
 // Job 是对外返回与 SSE 广播的更新/回退任务模型。
@@ -171,10 +172,12 @@ type Service struct {
 	log   *slog.Logger
 	st    *store.Store
 	hosts *host.Registry
-	inv   *inventory.Service
+	inv           *inventory.Service
 	reg           *registry.Client
 	ign           *ignore.Service
 	onHostUpdated func(hostID string)
+
+	repairedSvcKeys []string
 
 	mu          sync.Mutex
 	activeJobs  map[string]Job // key: serviceKey -> running Job (含实时累积 Logs 与 LogOffset)
@@ -201,8 +204,17 @@ func New(
 	}
 	s.recoverInterruptedJobs()
 	s.backfillLegacyResolvedTags()
+	s.backfillJobDigestTagCache()
 	s.compactLegacyJobLogs()
 	return s
+}
+
+// RepairedServiceKeys 返回启动时通过历史成功升级记录补齐了镜像标签反查缓存的活跃服务键列表（供 Checker 本地重算）。
+func (s *Service) RepairedServiceKeys() []string {
+	if s == nil || len(s.repairedSvcKeys) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.repairedSvcKeys...)
 }
 
 // SetIgnore 注入忽略/版本锁定服务，用于在发起更新时一并应用用户的提醒策略。
@@ -512,15 +524,9 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 	}
 
 	// 直接基于结构化保存的精确旧版本标签判定可回退性（零展示字符串截取）
-	rollbackEligible := false
-	rollbackRef := ""
-	rollbackReason := ""
-	if oldResolvedTag != "" && version.ParseTag(oldResolvedTag).Scheme != version.SchemeUnknown {
-		rollbackEligible = true
-		rollbackRef = replaceRefTag(oldImageRef, oldResolvedTag)
-	} else {
-		rollbackReason = "no_exact_version_tag"
-	}
+	rollbackEligible, rollbackRef, rollbackReason := computeTagRollbackEligibility(
+		source, oldImageRef, oldResolvedTag, targetRef, targetResolvedTag,
+	)
 
 	now := time.Now().Unix()
 	job := Job{
@@ -977,12 +983,11 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	}
 	rollbackEligible := false
 	rollbackRef := ""
-	rollbackReason := ""
-	if len(svcImages) <= 1 && oldImageRef != "" && oldResolvedTag != "" && version.ParseTag(oldResolvedTag).Scheme != version.SchemeUnknown {
-		rollbackEligible = true
-		rollbackRef = replaceRefTag(oldImageRef, oldResolvedTag)
-	} else {
-		rollbackReason = "no_exact_version_tag"
+	rollbackReason := "no_exact_version_tag"
+	if len(svcImages) <= 1 {
+		rollbackEligible, rollbackRef, rollbackReason = computeTagRollbackEligibility(
+			source, oldImageRef, oldResolvedTag, targetRef, targetResolvedTag,
+		)
 	}
 
 	now := time.Now().Unix()
@@ -1938,7 +1943,22 @@ func (s *Service) finalizeSucceededServiceJob(j *Job, tracker *jobProgressTracke
 	if newDisplayVer == "" || newDisplayVer == "@new_digest" {
 		newDisplayVer = version.FormatTagVersionDisplay(cfgTag, newResolvedTag, "")
 	}
-	targetTagsJSON, _ := json.Marshal(j.TargetMatchedTags)
+	mergedTargetTags := append([]string(nil), j.TargetMatchedTags...)
+	if newResolvedTag != "" {
+		hasResolved := false
+		for _, t := range mergedTargetTags {
+			if strings.EqualFold(strings.TrimSpace(t), newResolvedTag) {
+				hasResolved = true
+				break
+			}
+		}
+		if !hasResolved {
+			mergedTargetTags = append(mergedTargetTags, newResolvedTag)
+		}
+	}
+	s.recordImageRefTags(fCtx, j.TargetImageRef, []string{j.NewImageID, j.NewRepoDigest, j.TargetRepoDigest}, mergedTargetTags, newResolvedTag)
+
+	targetTagsJSON, _ := json.Marshal(mergedTargetTags)
 	_, _ = s.st.DB.ExecContext(fCtx, `
 		UPDATE service
 		SET image_ref=?, image_id=?, repo_digest=CASE WHEN ?<>'' THEN ? ELSE repo_digest END,
@@ -2029,6 +2049,66 @@ func (s *Service) insertJob(ctx context.Context, j Job) error {
 		eligibleInt, j.RollbackRef, j.RollbackReason, j.Logs, j.StartedAt,
 	)
 	return err
+}
+
+func computeTagRollbackEligibility(source, oldImageRef, oldResolvedTag, targetImageRef, targetResolvedTag string) (eligible bool, rollbackRef, reason string) {
+	if source == string(platform.SourceVendorManaged) {
+		return false, "", "vendor_managed"
+	}
+	oldImageRef = strings.TrimSpace(oldImageRef)
+	oldResolvedTag = strings.TrimSpace(oldResolvedTag)
+	targetImageRef = strings.TrimSpace(targetImageRef)
+	targetResolvedTag = strings.TrimSpace(targetResolvedTag)
+	if oldImageRef == "" || oldResolvedTag == "" {
+		return false, "", "no_exact_version_tag"
+	}
+	pOld := version.ParseTag(oldResolvedTag)
+	if pOld.Scheme == version.SchemeUnknown {
+		return false, "", "no_exact_version_tag"
+	}
+	_, origCfgTag := splitRefAndTag(oldImageRef)
+	if strings.EqualFold(strings.TrimSpace(origCfgTag), oldResolvedTag) {
+		if pOld.Precision <= 1 {
+			return false, "", "no_exact_version_tag"
+		}
+		if pOld.Precision == 2 {
+			if pr, err := version.ParseImageRef(oldImageRef); err == nil {
+				if dbRule, _ := rules.Default().MatchDatabase(pr.Registry, pr.Repository); dbRule != nil && dbRule.Series == "minor" {
+					return false, "", "no_exact_version_tag"
+				}
+			}
+		}
+	}
+	candRef := replaceRefTag(oldImageRef, oldResolvedTag)
+	if targetImageRef != "" && strings.EqualFold(strings.TrimSpace(candRef), targetImageRef) {
+		if pOld.Precision >= 3 {
+			return false, "", "tag_overwritten"
+		}
+		return false, "", "no_exact_version_tag"
+	}
+	if targetResolvedTag != "" && strings.EqualFold(oldResolvedTag, targetResolvedTag) {
+		return false, "", "tag_overwritten"
+	}
+	return true, candRef, ""
+}
+
+func (s *Service) recordImageRefTags(ctx context.Context, imageRef string, digests []string, matchedTags []string, resolvedTag string) {
+	if s == nil || s.reg == nil || strings.TrimSpace(imageRef) == "" {
+		return
+	}
+	pr, err := version.ParseImageRef(imageRef)
+	if err != nil {
+		return
+	}
+	tags := make([]string, 0, len(matchedTags)+1)
+	tags = append(tags, matchedTags...)
+	if rt := strings.TrimSpace(resolvedTag); rt != "" {
+		tags = append(tags, rt)
+	}
+	if len(tags) == 0 {
+		return
+	}
+	s.reg.RecordImageTags(ctx, pr, digests, tags)
 }
 
 func resolveStructuredExactTag(imageRef string, matchedTags []string, labelsJSON string) string {
@@ -2142,9 +2222,19 @@ func (s *Service) backfillLegacyResolvedTags() {
 			}
 		}
 		if oldTag != "" && source != string(platform.SourceVendorManaged) && eligible == 0 && (rbReason == "" || rbReason == "no_exact_version_tag") {
-			eligible = 1
-			rbRef = replaceRefTag(oldRef, oldTag)
-			rbReason = ""
+			if ok, calcRef, calcReason := computeTagRollbackEligibility(source, oldRef, oldTag, tgtRef, tgtTag); ok {
+				eligible = 1
+				rbRef = calcRef
+				rbReason = ""
+			} else if calcReason != "" {
+				rbReason = calcReason
+			}
+		} else if eligible == 1 {
+			if ok, _, calcReason := computeTagRollbackEligibility(source, oldRef, oldTag, tgtRef, tgtTag); !ok {
+				eligible = 0
+				rbRef = ""
+				rbReason = calcReason
+			}
 		}
 		jPatches = append(jPatches, jPatch{
 			id:       id,
@@ -2163,6 +2253,131 @@ func (s *Service) backfillLegacyResolvedTags() {
 			WHERE id=?`,
 			p.oldTag, p.tgtTag, p.eligible, p.rbRef, p.rbReason, p.id)
 	}
+
+	// 修正历史遗留中已写入 old_resolved_tag 但误把同标签浮动引用（如 mysql:8.4 -> mysql:8.4）标记为可按标签回退的记录
+	fixRows, err := s.st.DB.QueryContext(ctx, `
+		SELECT id, source, old_image_ref, COALESCE(old_resolved_tag,''), target_image_ref, COALESCE(target_resolved_tag,'')
+		FROM update_job
+		WHERE kind='upgrade' AND rollback_eligible=1`)
+	if err == nil {
+		type rbFix struct {
+			id, reason string
+		}
+		var fixes []rbFix
+		for fixRows.Next() {
+			var id, source, oldRef, oldTag, tgtRef, tgtTag string
+			if fixRows.Scan(&id, &source, &oldRef, &oldTag, &tgtRef, &tgtTag) == nil {
+				if ok, _, reason := computeTagRollbackEligibility(source, oldRef, oldTag, tgtRef, tgtTag); !ok {
+					fixes = append(fixes, rbFix{id: id, reason: reason})
+				}
+			}
+		}
+		fixRows.Close()
+		for _, fx := range fixes {
+			_, _ = s.st.DB.ExecContext(ctx, `
+				UPDATE update_job SET rollback_eligible=0, rollback_ref='', rollback_reason=? WHERE id=?`,
+				fx.reason, fx.id)
+		}
+	}
+}
+
+// backfillJobDigestTagCache 启动时从历史成功升级任务自愈补齐 ImageID / RepoDigest -> 具体版本标签缓存，
+// 修复免 SSH（dsm_api）等无本地 RepoDigest 场景下远端重推镜像后本地已升级版本号丢失退化为短哈希的问题。
+func (s *Service) backfillJobDigestTagCache() {
+	if s == nil || s.st == nil || s.st.DB == nil || s.reg == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
+	defer cancel()
+
+	rows, err := s.st.DB.QueryContext(ctx, `
+		SELECT service_key,
+		       COALESCE(old_image_ref,''), COALESCE(old_image_id,''), COALESCE(old_repo_digest,''), COALESCE(old_resolved_tag,''), COALESCE(old_matched_tags_json,''),
+		       COALESCE(target_image_ref,''), COALESCE(target_repo_digest,''), COALESCE(target_resolved_tag,''), COALESCE(target_matched_tags_json,''),
+		       COALESCE(new_image_id,''), COALESCE(new_repo_digest,'')
+		FROM update_job
+		WHERE status='succeeded'`)
+	if err != nil {
+		return
+	}
+	type jobSnap struct {
+		svcKey                                             string
+		oldRef, oldImgID, oldDigest, oldResolved, oldTagsJ string
+		tgtRef, tgtDigest, tgtResolved, tgtTagsJ           string
+		newImgID, newDigest                                string
+	}
+	var snaps []jobSnap
+	for rows.Next() {
+		var js jobSnap
+		if rows.Scan(
+			&js.svcKey,
+			&js.oldRef, &js.oldImgID, &js.oldDigest, &js.oldResolved, &js.oldTagsJ,
+			&js.tgtRef, &js.tgtDigest, &js.tgtResolved, &js.tgtTagsJ,
+			&js.newImgID, &js.newDigest,
+		) == nil {
+			snaps = append(snaps, js)
+		}
+	}
+	rows.Close()
+	if len(snaps) == 0 {
+		return
+	}
+
+	candSvcSet := make(map[string]bool)
+	for _, js := range snaps {
+		var oldMatched, tgtMatched []string
+		if js.oldTagsJ != "" {
+			_ = json.Unmarshal([]byte(js.oldTagsJ), &oldMatched)
+		}
+		if js.tgtTagsJ != "" {
+			_ = json.Unmarshal([]byte(js.tgtTagsJ), &tgtMatched)
+		}
+		s.recordImageRefTags(ctx, js.oldRef, []string{js.oldImgID, js.oldDigest}, oldMatched, js.oldResolved)
+		s.recordImageRefTags(ctx, js.tgtRef, []string{js.newImgID, js.newDigest, js.tgtDigest}, tgtMatched, js.tgtResolved)
+		if strings.TrimSpace(js.svcKey) != "" {
+			candSvcSet[strings.TrimSpace(js.svcKey)] = true
+		}
+	}
+
+	var repaired []string
+	for sk := range candSvcSet {
+		var imgRef, imgID, repoDig, curTagsJ, plat string
+		if s.st.DB.QueryRowContext(ctx, `
+			SELECT COALESCE(image_ref,''), COALESCE(image_id,''), COALESCE(repo_digest,''), COALESCE(current_tags_json,''), COALESCE(platform,'')
+			FROM service WHERE key=? AND gone_at IS NULL`, sk).Scan(&imgRef, &imgID, &repoDig, &curTagsJ, &plat) != nil {
+			continue
+		}
+		ref, pErr := version.ParseImageRef(imgRef)
+		if pErr != nil {
+			continue
+		}
+		looked := s.reg.LookupTagsByDigestOrConfig(ctx, ref, repoDig, "", imgID, plat, nil)
+		if len(looked) == 0 {
+			continue
+		}
+		var curTags []string
+		if curTagsJ != "" {
+			_ = json.Unmarshal([]byte(curTagsJ), &curTags)
+		}
+		seen := make(map[string]bool, len(curTags)+len(looked))
+		var merged []string
+		for _, t := range append(looked, curTags...) {
+			t = strings.TrimSpace(t)
+			if t != "" && !seen[t] {
+				seen[t] = true
+				merged = append(merged, t)
+			}
+		}
+		if len(merged) > len(curTags) {
+			if b, mErr := json.Marshal(merged); mErr == nil {
+				_, _ = s.st.DB.ExecContext(ctx, `UPDATE service SET current_tags_json=? WHERE key=?`, string(b), sk)
+			}
+			repaired = append(repaired, sk)
+		} else if version.SelectBestDisplayTag(ref.Tag, merged) != "" {
+			repaired = append(repaired, sk)
+		}
+	}
+	s.repairedSvcKeys = repaired
 }
 
 // compactLegacyJobLogs 启动时一次性归并清理历史 update_job.logs_text 中遗留的同行覆盖进度废帧。

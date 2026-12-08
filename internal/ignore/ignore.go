@@ -299,11 +299,22 @@ func (s *Service) AddIgnoredVersion(ctx context.Context, serviceKeys []string, t
 		tDigest := strings.TrimSpace(targetDigest)
 		tTag := unwrapConcreteTag(targetTag)
 
-		if tTag == "" && tDigest == "" {
-			var fKind, fDigest, fVer, fResolved string
-			_ = tx.QueryRowContext(ctx, `
-				SELECT COALESCE(kind,''), COALESCE(target_digest,''), COALESCE(target_version,''), COALESCE(target_resolved_tag,'')
-				FROM finding WHERE service_key=?`, sk).Scan(&fKind, &fDigest, &fVer, &fResolved)
+		var fKind, fDigest, fCurVer, fCurResolved, fVer, fResolved string
+		_ = tx.QueryRowContext(ctx, `
+			SELECT COALESCE(kind,''), COALESCE(target_digest,''), COALESCE(current_version,''), COALESCE(current_resolved_tag,''), COALESCE(target_version,''), COALESCE(target_resolved_tag,'')
+			FROM finding WHERE service_key=?`, sk).Scan(&fKind, &fDigest, &fCurVer, &fCurResolved, &fVer, &fResolved)
+
+		// 同版本号重新发布（digest_update 且目标版本与当前运行版本相同）：仅按本次 targetDigest 忽略这一版构建，不将当前运行版本号写入 IgnoredTags
+		isSameVerRebuild := fKind == "digest_update" && (
+			(tTag != "" && ((fCurVer != "" && SameVersionTag(tTag, fCurVer)) || (fCurResolved != "" && SameVersionTag(tTag, fCurResolved)))) ||
+				(fVer != "" && fCurVer != "" && SameVersionTag(fVer, fCurVer)) ||
+				(fResolved != "" && fCurResolved != "" && SameVersionTag(fResolved, fCurResolved)))
+		if isSameVerRebuild {
+			tTag = ""
+			if tDigest == "" {
+				tDigest = strings.TrimSpace(fDigest)
+			}
+		} else if tTag == "" && tDigest == "" {
 			if fResolved != "" {
 				tTag = unwrapConcreteTag(fResolved)
 			} else if fKind == "version_update" {

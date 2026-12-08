@@ -733,6 +733,23 @@ func (s *Service) checkSingleService(ctx context.Context, svc svcRow, bypassCach
 		LockedPrefix:        svc.LockedPrefix,
 		IgnoredTags:         svc.IgnoredTags,
 	})
+	if s.reg != nil {
+		if mf != nil && out.TargetResolvedTag != "" && !strings.EqualFold(out.TargetResolvedTag, ref.Tag) {
+			remTagsToSave := append([]string(nil), remMatched...)
+			remTagsToSave = append(remTagsToSave, out.TargetResolvedTag)
+			s.reg.RecordImageTags(ctx, ref, []string{mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest}, remTagsToSave)
+			remMatched = s.reg.LookupTagsByDigestOrConfig(ctx, ref, mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest, svc.Platform, nil)
+			if len(out.TargetTags) == 0 && len(remMatched) > 0 && out.Kind == classify.KindDigestUpdate {
+				out.TargetTags = remMatched
+			}
+		}
+		if out.CurrentResolvedTag != "" && !strings.EqualFold(out.CurrentResolvedTag, ref.Tag) && (svc.RepoDigest != "" || localCfgForLookup != "") {
+			curTagsToSave := append([]string(nil), curMatched...)
+			curTagsToSave = append(curTagsToSave, out.CurrentResolvedTag)
+			s.reg.RecordImageTags(ctx, ref, []string{svc.RepoDigest, localCfgForLookup}, curTagsToSave)
+			curMatched = curTagsToSave
+		}
+	}
 	return out, "", "", curMatched
 }
 
@@ -819,15 +836,6 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			if mf == nil {
 				continue
 			}
-			for _, ce := range cachedEntries {
-				if ce.Name == "" {
-					continue
-				}
-				if (mf.RepoDigest != "" && ce.RepoDigest == mf.RepoDigest) ||
-					(mf.ConfigDigest != "" && ce.ConfigDigest == mf.ConfigDigest) {
-					remMatched = append(remMatched, ce.Name)
-				}
-			}
 		} else {
 			if mf == nil {
 				mf = &registry.ManifestResult{RepoDigest: repoDigest}
@@ -850,6 +858,22 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			}
 		}
 
+		if mf != nil {
+			if s.reg != nil {
+				remMatched = s.reg.LookupTagsByDigestOrConfig(ctx, ref, mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest, svcPlat, cachedEntries)
+			} else {
+				for _, ce := range cachedEntries {
+					if ce.Name == "" {
+						continue
+					}
+					if (mf.RepoDigest != "" && ce.RepoDigest == mf.RepoDigest) ||
+						(mf.ConfigDigest != "" && ce.ConfigDigest == mf.ConfigDigest) {
+						remMatched = append(remMatched, ce.Name)
+					}
+				}
+			}
+		}
+
 		var labels map[string]string
 		if labelsJSON != "" {
 			_ = json.Unmarshal([]byte(labelsJSON), &labels)
@@ -858,6 +882,31 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 		if curTagsJ != "" {
 			_ = json.Unmarshal([]byte(curTagsJ), &curMatched)
 		}
+		if s.reg != nil {
+			localCfg := ""
+			if repoDigest == "" && hostTransport == "dsm_api" {
+				localCfg = imageID
+			}
+			if repoDigest != "" || localCfg != "" {
+				if lookedUp := s.reg.LookupTagsByDigestOrConfig(ctx, ref, repoDigest, "", localCfg, svcPlat, cachedEntries); len(lookedUp) > 0 {
+					seenCur := make(map[string]bool, len(curMatched)+len(lookedUp))
+					var mergedCur []string
+					for _, t := range append(lookedUp, curMatched...) {
+						t = strings.TrimSpace(t)
+						if t != "" && !seenCur[t] {
+							seenCur[t] = true
+							mergedCur = append(mergedCur, t)
+						}
+					}
+					if len(mergedCur) > len(curMatched) {
+						curMatched = mergedCur
+						if b, mErr := json.Marshal(curMatched); mErr == nil {
+							_, _ = s.st.DB.ExecContext(ctx, `UPDATE service SET current_tags_json=? WHERE key=?`, string(b), sk)
+						}
+					}
+				}
+			}
+		}
 
 		rule := ignoreRules[sk]
 		lockedPref := ""
@@ -865,6 +914,10 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			lockedPref = rule.Prefix
 		}
 
+		var remoteVerLabel string
+		if mf != nil {
+			remoteVerLabel = mf.VersionLabel
+		}
 		out := classify.Evaluate(classify.Input{
 			Ref:                 ref,
 			ServiceName:         svcName,
@@ -872,6 +925,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			LocalImageID:        imageID,
 			Labels:              labels,
 			LocalVersionLabel:   classify.ExtractVersionLabel(labels),
+			RemoteVersionLabel:  remoteVerLabel,
 			RemoteManifest:      mf,
 			CurrentMatchedTags:  curMatched,
 			RemoteMatchedTags:   remMatched,

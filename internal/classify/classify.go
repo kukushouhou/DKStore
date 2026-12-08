@@ -437,26 +437,32 @@ func Evaluate(in Input) Output {
 				rTag = aligned
 			}
 		}
-		// 严禁出现起止相同的版本号（如 2 -> 2）或回退成浮动标签自身
-		if rb != "" {
-			if rb == curDisplay || (rb == in.Ref.Tag && (curDisplay == "" || curDisplay == in.Ref.Tag || curDisplay != in.Ref.Tag)) {
-				rb = ""
-				rTag = ""
-			}
+		// 严禁将无具体版本的浮动标签回退成其自身（如 :2 -> 2）；但若两端解析出相同的具体版本号（如 8.4 (8.4.13.1) -> 8.4 (8.4.13.1)），如实保留具体版本号供同版本重推展示
+		if rb != "" && strings.EqualFold(rb, in.Ref.Tag) && (curTag.Scheme == version.SchemeUnknown || curTag.Precision <= 2) {
+			rb = ""
+			rTag = ""
 		}
 		return rb, rTag
 	}
 
 	applyDigestVersions := func(remoteBest, remoteResolvedTag string) {
 		out.TargetResolvedTag = remoteResolvedTag
-		if remoteBest == "" && curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3 {
-			out.CurrentVersion = formatTagWithHash(in.Ref.Tag, localHash)
-			out.TargetVersion = formatTagWithHash(in.Ref.Tag, remoteHash)
+		if (remoteBest == "" || strings.EqualFold(remoteBest, in.Ref.Tag)) && curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3 {
+			if out.TargetResolvedTag == "" {
+				out.TargetResolvedTag = in.Ref.Tag
+			}
+			out.CurrentVersion = in.Ref.Tag
+			out.TargetVersion = in.Ref.Tag
 			return
 		}
 		curResolved := curDisplay
 		if strings.EqualFold(curResolved, in.Ref.Tag) {
 			curResolved = ""
+		}
+		if curResolved != "" && remoteBest != "" && strings.EqualFold(curResolved, remoteBest) {
+			out.CurrentVersion = version.FormatTagVersionDisplay(in.Ref.Tag, curResolved, "")
+			out.TargetVersion = version.FormatTagVersionDisplay(in.Ref.Tag, remoteBest, "")
+			return
 		}
 		out.CurrentVersion = version.FormatTagVersionDisplay(in.Ref.Tag, curResolved, localHash)
 		out.TargetVersion = version.FormatTagVersionDisplay(in.Ref.Tag, remoteBest, remoteHash)
@@ -543,7 +549,7 @@ func Evaluate(in Input) Output {
 		lockedPref := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(in.LockedPrefix), "v"), "V")
 		remoteSuppressed := false
 		if remoteBest != "" {
-			if isCandIgnored(remoteBest) {
+			if !strings.EqualFold(remoteBest, curDisplay) && isCandIgnored(remoteBest) {
 				remoteSuppressed = true
 			} else if lockedPref != "" {
 				if pRem := version.ParseTag(remoteBest); pRem.Scheme != version.SchemeUnknown && !version.MatchesPrefix(pRem, lockedPref) {
@@ -607,16 +613,21 @@ func Evaluate(in Input) Output {
 		out.Category = CategoryNormal
 		applyDigestVersions(remoteBest, remoteResolvedTag)
 		if curDisplay != "" && remoteBest != "" {
-			pCur := version.ParseTag(curDisplay)
-			pRem := version.ParseTag(remoteBest)
-			if pCur.Precision >= 2 && pRem.Precision >= 2 && version.Compare(pRem, pCur) > 0 {
-				if bumpReason := classifyBumpReason(pCur, pRem); bumpReason != "" {
-					out.Category = CategoryCaution
-					out.Reason = bumpReason
-					out.ReasonText = i18n.FormatReason(lang, out.Reason, "", out.CurrentVersion, out.TargetVersion)
+			if strings.EqualFold(curDisplay, remoteBest) {
+				out.Reason = "republished"
+				out.ReasonText = i18n.FormatReason(lang, out.Reason, "", out.CurrentVersion, out.TargetVersion)
+			} else {
+				pCur := version.ParseTag(curDisplay)
+				pRem := version.ParseTag(remoteBest)
+				if pCur.Precision >= 2 && pRem.Precision >= 2 && version.Compare(pRem, pCur) > 0 {
+					if bumpReason := classifyBumpReason(pCur, pRem); bumpReason != "" {
+						out.Category = CategoryCaution
+						out.Reason = bumpReason
+						out.ReasonText = i18n.FormatReason(lang, out.Reason, "", out.CurrentVersion, out.TargetVersion)
+					}
 				}
 			}
-		} else if remoteBest == "" && curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3 {
+		} else if (remoteBest == "" || strings.EqualFold(remoteBest, in.Ref.Tag)) && curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3 {
 			out.Reason = "republished"
 			out.ReasonText = i18n.FormatReason(lang, out.Reason, "", out.CurrentVersion, out.TargetVersion)
 		}
@@ -748,29 +759,6 @@ func shortDigest(d string) string {
 		return d[:19]
 	}
 	return d
-}
-
-func shortHash6(d string) string {
-	s := strings.TrimSpace(d)
-	if _, hexPart, ok := strings.Cut(s, ":"); ok {
-		s = hexPart
-	}
-	if len(s) > 6 {
-		return s[:6]
-	}
-	return s
-}
-
-func formatTagWithHash(tag, hash string) string {
-	t := strings.TrimSpace(tag)
-	if t == "" {
-		t = "latest"
-	}
-	h := shortHash6(hash)
-	if h == "" {
-		return t
-	}
-	return t + " (" + h + ")"
 }
 
 func firstNonEmpty(vals ...string) string {

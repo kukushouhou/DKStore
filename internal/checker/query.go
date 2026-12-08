@@ -151,6 +151,8 @@ type ServiceItem struct {
 	Name             string                 `json:"name"`
 	State            string                 `json:"state"`
 	ImageRef         string                 `json:"imageRef"`
+	ImageID          string                 `json:"-"`
+	Platform         string                 `json:"-"`
 	IconURL          string                 `json:"iconUrl,omitempty"`
 	RepoDigest       string                 `json:"repoDigest,omitempty"`
 	CurrentTags      []string               `json:"currentTags,omitempty"`
@@ -165,6 +167,8 @@ type ServiceItem struct {
 	ReasonText       string                 `json:"reasonText,omitempty"`
 	CurrentVersion   string                 `json:"currentVersion,omitempty"`
 	TargetVersion    string                 `json:"targetVersion,omitempty"`
+	CurrentHash      string                 `json:"currentHash,omitempty"`
+	TargetHash       string                 `json:"targetHash,omitempty"`
 	RawTargetVer     string                 `json:"rawTargetVersion,omitempty"`
 	TargetRef        string                 `json:"targetRef,omitempty"`
 	TargetDigest     string                 `json:"targetDigest,omitempty"`
@@ -501,6 +505,56 @@ func iconURLForService(svcKey string) string {
 	return "/api/v1/icons?serviceKey=" + url.QueryEscape(svcKey)
 }
 
+func shortHash12(d string) string {
+	s := strings.ToLower(strings.TrimSpace(d))
+	if _, hexPart, ok := strings.Cut(s, ":"); ok {
+		s = strings.TrimSpace(hexPart)
+	}
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+func (s *Service) resolveComparisonHashes(
+	ctx context.Context,
+	mfCfgCache map[string]string,
+	imageRef, svcPlat, imageID, repoDigest, tgtDigest string,
+) (curHash, tgtHash string) {
+	if repoDigest != "" {
+		curHash = shortHash12(repoDigest)
+		tgtHash = shortHash12(tgtDigest)
+		if curHash != "" && tgtHash != "" && curHash != tgtHash {
+			return curHash, tgtHash
+		}
+	}
+	curHash = shortHash12(imageID)
+	if curHash == "" {
+		curHash = shortHash12(repoDigest)
+	}
+	if imageRef != "" && s.st != nil && s.st.DB != nil {
+		if pr, err := version.ParseImageRef(imageRef); err == nil && !pr.IsPinnedDigest() {
+			mfKey := "manifest:" + pr.Registry + "/" + pr.Repository + ":" + pr.Tag + "@" + svcPlat
+			cfgDig, seen := mfCfgCache[mfKey]
+			if !seen {
+				var blob []byte
+				if s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=?`, mfKey).Scan(&blob) == nil && len(blob) > 0 {
+					var mf registry.ManifestResult
+					if json.Unmarshal(blob, &mf) == nil && mf.ConfigDigest != "" {
+						cfgDig = shortHash12(mf.ConfigDigest)
+					}
+				}
+				mfCfgCache[mfKey] = cfgDig
+			}
+			if cfgDig != "" && cfgDig != curHash {
+				return curHash, cfgDig
+			}
+		}
+	}
+	tgtHash = shortHash12(tgtDigest)
+	return curHash, tgtHash
+}
+
 func (s *Service) lookupTagTimestamps(ctx context.Context, cache map[string]map[string]int64, imageRef, curVer, tgtVer string) (curTS, tgtTS int64) {
 	if s.reg == nil || imageRef == "" {
 		return 0, 0
@@ -555,12 +609,33 @@ func normalizeStoredVersions(imageRef, fKind, curVer, tgtVer, repoDigest, tgtDig
 	if err != nil || pr.IsPinnedDigest() {
 		return curVer, tgtVer
 	}
+	bestCur := version.SelectBestDisplayTag(pr.Tag, curTags)
+	bestTgt := version.SelectBestDisplayTag(pr.Tag, tgtTags)
+	pCfg := version.ParseTag(pr.Tag)
+
+	// 同版本号重推（如 8.4 (8.4.13.1) -> 8.4 (8.4.13.1) 或固定标签 7.4.2 -> 7.4.2）：保持纯净版本号，不回填短哈希
+	if fKind == string(classify.KindDigestUpdate) {
+		if bestCur != "" && bestTgt != "" && strings.EqualFold(bestCur, bestTgt) && !strings.EqualFold(bestCur, pr.Tag) {
+			v := version.FormatTagVersionDisplay(pr.Tag, bestCur, "")
+			return v, v
+		}
+		if pCfg.Scheme != version.SchemeUnknown && pCfg.Precision >= 3 &&
+			(bestTgt == "" || strings.EqualFold(bestTgt, pr.Tag)) &&
+			(curVer == "" || strings.EqualFold(curVer, pr.Tag)) &&
+			(tgtVer == "" || strings.EqualFold(tgtVer, pr.Tag)) {
+			return pr.Tag, pr.Tag
+		}
+		if curVer != "" && tgtVer != "" && strings.EqualFold(strings.TrimSpace(curVer), strings.TrimSpace(tgtVer)) {
+			v := version.FormatTagVersionDisplay(pr.Tag, curVer, "")
+			return v, v
+		}
+	}
+
 	fbCur := ""
 	if fKind == string(classify.KindDigestUpdate) {
 		fbCur = repoDigest
 	}
 	if curVer != "" {
-		bestCur := version.SelectBestDisplayTag(pr.Tag, curTags)
 		if bestCur != "" && (strings.EqualFold(curVer, pr.Tag) || strings.HasPrefix(curVer, pr.Tag+" (")) {
 			curVer = version.FormatTagVersionDisplay(pr.Tag, bestCur, fbCur)
 		} else {
@@ -568,7 +643,6 @@ func normalizeStoredVersions(imageRef, fKind, curVer, tgtVer, repoDigest, tgtDig
 		}
 	}
 	if fKind == string(classify.KindDigestUpdate) && tgtVer != "" && !strings.HasSuffix(tgtVer, "@republished") {
-		bestTgt := version.SelectBestDisplayTag(pr.Tag, tgtTags)
 		if bestTgt != "" && (strings.EqualFold(tgtVer, pr.Tag) || strings.HasPrefix(tgtVer, pr.Tag+" (")) {
 			tgtVer = version.FormatTagVersionDisplay(pr.Tag, bestTgt, tgtDigest)
 		} else {
@@ -593,7 +667,7 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 
 	q := `
 		SELECT a.key, a.host_id, a.name, a.source, COALESCE(a.project_json,''),
-		       s.key, s.name, COALESCE(s.state,''), COALESCE(s.image_ref,''), COALESCE(s.repo_digest,''), COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''), COALESCE(s.ports_json,''),
+		       s.key, s.name, COALESCE(s.state,''), COALESCE(s.image_ref,''), COALESCE(s.image_id,''), COALESCE(s.repo_digest,''), COALESCE(s.platform,''), COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''), COALESCE(s.ports_json,''),
 		       COALESCE(f.kind,'none'), COALESCE(f.category,''), COALESCE(f.reason,''),
 		       COALESCE(f.current_version,''), COALESCE(f.target_version,''), COALESCE(f.target_ref,''),
 		       COALESCE(f.target_digest,''), COALESCE(f.target_tags_json,''), COALESCE(f.hint,''),
@@ -622,15 +696,15 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 
 	for rows.Next() {
 		var (
-			appKey, hostID, appName, appSource, projJSON                                string
-			svcKey, svcName, state, imageRef, repoDigest, curTagsJ, labelsJSON, portsJ  string
-			fKind, fCat, fReason, curVer, tgtVer, tgtRef                                string
-			tgtDigest, tgtTagsJ, fHint, errKind, errMsg, linksJ                         string
-			checkedAt                                                                   int64
+			appKey, hostID, appName, appSource, projJSON                                                 string
+			svcKey, svcName, state, imageRef, imageID, repoDigest, svcPlat, curTagsJ, labelsJSON, portsJ string
+			fKind, fCat, fReason, curVer, tgtVer, tgtRef                                                 string
+			tgtDigest, tgtTagsJ, fHint, errKind, errMsg, linksJ                                          string
+			checkedAt                                                                                    int64
 		)
 		if err := rows.Scan(
 			&appKey, &hostID, &appName, &appSource, &projJSON,
-			&svcKey, &svcName, &state, &imageRef, &repoDigest, &curTagsJ, &labelsJSON, &portsJ,
+			&svcKey, &svcName, &state, &imageRef, &imageID, &repoDigest, &svcPlat, &curTagsJ, &labelsJSON, &portsJ,
 			&fKind, &fCat, &fReason, &curVer, &tgtVer, &tgtRef,
 			&tgtDigest, &tgtTagsJ, &fHint, &errKind, &errMsg, &linksJ, &checkedAt,
 		); err != nil {
@@ -701,6 +775,8 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 			Name:            svcName,
 			State:           state,
 			ImageRef:        imageRef,
+			ImageID:         imageID,
+			Platform:        svcPlat,
 			IconURL:         iconURLForService(svcKey),
 			RepoDigest:      repoDigest,
 			CurrentTags:     curTags,
@@ -757,11 +833,15 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 	rows.Close()
 
 	tagTSCache := make(map[string]map[string]int64)
+	mfCfgCache := make(map[string]string)
 	for _, key := range appOrder {
 		card := appMap[key]
 		for i := range card.Services {
 			sv := &card.Services[i]
 			sv.CurrentUpdatedAt, sv.TargetUpdatedAt = s.lookupTagTimestamps(ctx, tagTSCache, sv.ImageRef, sv.CurrentVersion, sv.RawTargetVer)
+			if sv.Kind == string(classify.KindDigestUpdate) || sv.Kind == string(classify.KindVersionUpdate) {
+				sv.CurrentHash, sv.TargetHash = s.resolveComparisonHashes(ctx, mfCfgCache, sv.ImageRef, sv.Platform, sv.ImageID, sv.RepoDigest, sv.TargetDigest)
+			}
 		}
 	}
 
@@ -812,7 +892,7 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 
 	rows, err := s.st.DB.QueryContext(ctx, `
 		SELECT a.key, a.host_id, a.name, a.source, COALESCE(a.project_json,''),
-		       s.key, s.name, COALESCE(s.state,''), COALESCE(s.image_ref,''), COALESCE(s.repo_digest,''), COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''), COALESCE(s.ports_json,''),
+		       s.key, s.name, COALESCE(s.state,''), COALESCE(s.image_ref,''), COALESCE(s.image_id,''), COALESCE(s.repo_digest,''), COALESCE(s.platform,''), COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''), COALESCE(s.ports_json,''),
 		       COALESCE(f.kind,'none'), COALESCE(f.category,''), COALESCE(f.reason,''),
 		       COALESCE(f.current_version,''), COALESCE(f.target_version,''), COALESCE(f.target_ref,''),
 		       COALESCE(f.target_digest,''), COALESCE(f.target_tags_json,''), COALESCE(f.hint,''),
@@ -830,15 +910,15 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 	var card *AppCard
 	for rows.Next() {
 		var (
-			aKey, hostID, appName, appSource, projJSON                                  string
-			svcKey, svcName, state, imageRef, repoDigest, curTagsJ, labelsJSON, portsJ  string
-			fKind, fCat, fReason, curVer, tgtVer, tgtRef                                string
-			tgtDigest, tgtTagsJ, fHint, errKind, errMsg, linksJ                         string
-			checkedAt                                                                   int64
+			aKey, hostID, appName, appSource, projJSON                                                   string
+			svcKey, svcName, state, imageRef, imageID, repoDigest, svcPlat, curTagsJ, labelsJSON, portsJ string
+			fKind, fCat, fReason, curVer, tgtVer, tgtRef                                                 string
+			tgtDigest, tgtTagsJ, fHint, errKind, errMsg, linksJ                                          string
+			checkedAt                                                                                    int64
 		)
 		if err := rows.Scan(
 			&aKey, &hostID, &appName, &appSource, &projJSON,
-			&svcKey, &svcName, &state, &imageRef, &repoDigest, &curTagsJ, &labelsJSON, &portsJ,
+			&svcKey, &svcName, &state, &imageRef, &imageID, &repoDigest, &svcPlat, &curTagsJ, &labelsJSON, &portsJ,
 			&fKind, &fCat, &fReason, &curVer, &tgtVer, &tgtRef,
 			&tgtDigest, &tgtTagsJ, &fHint, &errKind, &errMsg, &linksJ, &checkedAt,
 		); err != nil {
@@ -904,6 +984,8 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 			Name:            svcName,
 			State:           state,
 			ImageRef:        imageRef,
+			ImageID:         imageID,
+			Platform:        svcPlat,
 			IconURL:         iconURLForService(svcKey),
 			RepoDigest:      repoDigest,
 			CurrentTags:     curTags,
@@ -943,9 +1025,13 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 	}
 
 	tagTSCache := make(map[string]map[string]int64)
+	mfCfgCache := make(map[string]string)
 	for i := range card.Services {
 		sv := &card.Services[i]
 		sv.CurrentUpdatedAt, sv.TargetUpdatedAt = s.lookupTagTimestamps(ctx, tagTSCache, sv.ImageRef, sv.CurrentVersion, sv.RawTargetVer)
+		if sv.Kind == string(classify.KindDigestUpdate) || sv.Kind == string(classify.KindVersionUpdate) {
+			sv.CurrentHash, sv.TargetHash = s.resolveComparisonHashes(ctx, mfCfgCache, sv.ImageRef, sv.Platform, sv.ImageID, sv.RepoDigest, sv.TargetDigest)
+		}
 	}
 
 	card.TotalServiceCount = len(card.Services)

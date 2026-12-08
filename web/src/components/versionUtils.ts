@@ -134,3 +134,57 @@ export function compareNumericSegs(tagA?: string, tagB?: string): number {
   }
   return 0
 }
+
+/** 提取 12 位小写镜像短哈希（去除 sha256: 前缀） */
+export function shortImageHash12(raw?: string): string {
+  if (!raw) return ''
+  let s = raw.trim().toLowerCase()
+  const colon = s.indexOf(':')
+  if (colon >= 0) {
+    s = s.slice(colon + 1).trim()
+  }
+  return s.length > 12 ? s.slice(0, 12) : s
+}
+
+/** 判断起止展示版本号是否属于“版本号未变、仅镜像重推”的同名版本展示 */
+export function isSameDisplayVersion(
+  curVer?: string,
+  tgtVer?: string,
+  placeholders?: string[],
+): boolean {
+  const a = (curVer ?? '').trim()
+  const b = (tgtVer ?? '').trim()
+  if (!a || !b) return false
+  if (placeholders && placeholders.some((p) => p && (a === p || b === p))) {
+    return false
+  }
+  return a.toLowerCase() === b.toLowerCase()
+}
+
+/** 从升级任务提取同口径的新旧 12 位镜像短哈希（优先 RepoDigest 对 RepoDigest，无 RepoDigest 时 ImageID 对 ImageID） */
+export function resolveJobComparisonHashes(
+  job: {
+    oldRepoDigest?: string
+    oldImageId?: string
+    targetRepoDigest?: string
+    newRepoDigest?: string
+    newImageId?: string
+  },
+  fallbackOld?: string,
+  fallbackNew?: string,
+): { oldHash: string; newHash: string } {
+  const oldRepo = shortImageHash12(job.oldRepoDigest)
+  const newRepo = shortImageHash12(job.newRepoDigest || job.targetRepoDigest)
+  if (oldRepo && newRepo && oldRepo !== newRepo) {
+    return { oldHash: oldRepo, newHash: newRepo }
+  }
+  const oldImg = shortImageHash12(job.oldImageId)
+  const newImg = shortImageHash12(job.newImageId)
+  if (oldImg && newImg && oldImg !== newImg) {
+    return { oldHash: oldImg, newHash: newImg }
+  }
+  return {
+    oldHash: shortImageHash12(fallbackOld) || oldRepo || oldImg,
+    newHash: shortImageHash12(fallbackNew) || newRepo || newImg,
+  }
+}

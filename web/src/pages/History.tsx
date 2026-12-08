@@ -30,7 +30,9 @@ import {
 } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, showApiError, type UpdateJobItem } from '../api/client'
+import SameVersionHelpIcon from '../components/SameVersionHelpIcon'
 import TerminalLogBox from '../components/TerminalLogBox'
+import { resolveJobComparisonHashes } from '../components/versionUtils'
 import { useI18n } from '../i18n'
 import { mergeMonotonicJob, useUIStore } from '../store/ui'
 import {
@@ -416,6 +418,18 @@ export default function HistoryPage() {
                     >
                       {job.targetVersion || job.targetImageRef || t.home.newImageDetected}
                     </Tag>
+                    {job.kind !== 'create' &&
+                      (() => {
+                        const hs = resolveJobComparisonHashes(job)
+                        return (
+                          <SameVersionHelpIcon
+                            currentVersion={job.oldVersion}
+                            targetVersion={job.targetVersion}
+                            oldHash={hs.oldHash}
+                            newHash={hs.newHash}
+                          />
+                        )
+                      })()}
                   </Space>
 
                   {job.status !== 'succeeded' &&

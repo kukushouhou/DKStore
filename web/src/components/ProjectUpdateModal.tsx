@@ -33,9 +33,10 @@ import ComposeSaveLocationBar, { type ComposeSaveMode } from './ComposeSaveLocat
 import ConfigVisualEditor from './ConfigVisualEditor'
 import { parseComposeServices, patchComposeServiceInYaml } from './configSync'
 import DeleteAppModal from './DeleteAppModal'
+import SameVersionHelpIcon from './SameVersionHelpIcon'
 import StoppedUpdateModal from './StoppedUpdateModal'
 import VersionPickerModal, { type VersionPickSelection } from './VersionPickerModal'
-import { unwrapConcreteVersion } from './versionUtils'
+import { isSameDisplayVersion, unwrapConcreteVersion } from './versionUtils'
 
 interface ProjectUpdateModalProps {
   open: boolean
@@ -236,7 +237,11 @@ function ProjectUpdateModalBody({
   const handleSkipServiceVersion = async (svc: ServiceItem) => {
     if (skippingSvcKey) return
     const rawVer = svc.rawTargetVersion || svc.targetVersion || ''
-    const cleanTag = unwrapConcreteVersion(rawVer)
+    const sameVerRebuild = isSameDisplayVersion(svc.currentVersion, rawVer, [
+      t.home.unknownCurrent,
+      t.home.newImageDetected,
+    ])
+    const cleanTag = sameVerRebuild ? '' : unwrapConcreteVersion(rawVer)
     const targetTag =
       cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
         ? cleanTag
@@ -698,6 +703,14 @@ function ProjectUpdateModalBody({
                                 </Button>
                               </Tooltip>
                             </ConfigProvider>
+                            {!ov?.targetTag && (
+                              <SameVersionHelpIcon
+                                currentVersion={displayCur}
+                                targetVersion={displayTgt}
+                                oldHash={svc.currentHash || svc.repoDigest}
+                                newHash={svc.targetHash || svc.targetDigest}
+                              />
+                            )}
                           </Space>
                         </div>
                       </div>

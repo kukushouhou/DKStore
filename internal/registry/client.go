@@ -1901,6 +1901,34 @@ func (c *Client) LookupTagsByDigest(
 	return c.LookupTagsByDigestOrConfig(ctx, ref, targetDigest, targetPlatformDigest, "", hostPlatform, recent)
 }
 
+// RecordImageTags 将已知镜像的一个或多个摘要（RepoDigest / PlatformDigest / ConfigDigest）与匹配到的版本标签集合合并写入持久化反查缓存。
+func (c *Client) RecordImageTags(ctx context.Context, ref version.ParsedRef, digests []string, tags []string) {
+	if c == nil || c.st == nil || len(digests) == 0 || len(tags) == 0 || ref.Registry == "" || ref.Repository == "" {
+		return
+	}
+	repoKey := ref.Registry + "/" + ref.Repository
+	var cleanedTags []string
+	seenTag := make(map[string]bool, len(tags))
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		if t != "" && !seenTag[t] {
+			seenTag[t] = true
+			cleanedTags = append(cleanedTags, t)
+		}
+	}
+	if len(cleanedTags) == 0 {
+		return
+	}
+	seenDig := make(map[string]bool, len(digests))
+	for _, rawDig := range digests {
+		d := NormalizeDigest(rawDig)
+		if d != "" && !seenDig[d] {
+			seenDig[d] = true
+			c.mergeDigestTagCacheList(ctx, repoKey, d, cleanedTags)
+		}
+	}
+}
+
 // LookupTagsByDigestOrConfig 支持按 RepoDigest / PlatformDigest 反查标签，并在本地无 RepoDigest（如群晖 dsm_api 模式）时通过缓存的 ConfigDigest（ImageID）反查。
 func (c *Client) LookupTagsByDigestOrConfig(
 	ctx context.Context,
@@ -1918,23 +1946,34 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		return nil
 	}
 	repoKey := ref.Registry + "/" + ref.Repository
-	lookupKey := targetDigest
-	if lookupKey == "" {
-		lookupKey = targetPlatformDigest
-	}
-	if lookupKey == "" {
-		lookupKey = targetConfigDigest
-	}
-	if cached := c.getDigestTagCache(ctx, repoKey, lookupKey); len(cached) > 0 {
-		return cached
-	}
 
 	var matched []string
 	seen := make(map[string]bool)
 	add := func(name string) {
+		name = strings.TrimSpace(name)
 		if name != "" && !seen[name] {
 			seen[name] = true
 			matched = append(matched, name)
+		}
+	}
+
+	hadRemoteProbeCache := false
+	for _, d := range []string{targetDigest, targetPlatformDigest} {
+		if d == "" {
+			continue
+		}
+		if cached := c.getDigestTagCache(ctx, repoKey, d); len(cached) > 0 {
+			hadRemoteProbeCache = true
+			for _, t := range cached {
+				add(t)
+			}
+		}
+	}
+	if targetConfigDigest != "" {
+		if cached := c.getDigestTagCache(ctx, repoKey, targetConfigDigest); len(cached) > 0 {
+			for _, t := range cached {
+				add(t)
+			}
 		}
 	}
 
@@ -1958,8 +1997,8 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		}
 	}
 
-	// 对非 Docker Hub 的 OCI 仓库（recent 只有名字没有 digest），挑选最多 12 个候选标签（含标准版本标签及日期/构建别名标签）做免费并发 HEAD 比对
-	if len(matched) == 0 && (targetDigest != "" || targetPlatformDigest != "") && ref.Registry != "docker.io" && len(recent) > 0 {
+	// 对非 Docker Hub 的 OCI 仓库（recent 只有名字没有 digest），仅在尚未缓存过该远端摘要时挑选最多 12 个候选标签做免费并发 HEAD 比对
+	if !hadRemoteProbeCache && len(matched) == 0 && (targetDigest != "" || targetPlatformDigest != "") && ref.Registry != "docker.io" && len(recent) > 0 {
 		candidates := pickCandidateTagsForLookup(recent, 12)
 		if len(candidates) > 0 {
 			baseURL := c.registryAPIBase(ref.Registry)
@@ -2014,21 +2053,21 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		}
 	}
 
-	// 若仅提供 targetConfigDigest（本地无 RepoDigest），在已缓存的 manifest:* 记录与 digest_tag_cache 中匹配 ConfigDigest
-	if len(matched) == 0 && targetConfigDigest != "" {
-		if cached := c.getDigestTagCache(ctx, repoKey, targetConfigDigest); len(cached) > 0 {
-			for _, t := range cached {
-				add(t)
-			}
-		} else {
-			for _, t := range c.lookupCachedManifestTagsByConfig(ctx, ref.Registry, ref.Repository, targetConfigDigest) {
-				add(t)
-			}
+	// 若提供 targetConfigDigest（本地无 RepoDigest），同步在已缓存的 manifest:* 记录中补充匹配 ConfigDigest
+	if targetConfigDigest != "" {
+		for _, t := range c.lookupCachedManifestTagsByConfig(ctx, ref.Registry, ref.Repository, targetConfigDigest) {
+			add(t)
 		}
 	}
 
 	if len(matched) > 0 {
-		c.putDigestTagCache(ctx, repoKey, lookupKey, matched)
+		seenSave := make(map[string]bool, 3)
+		for _, d := range []string{targetDigest, targetPlatformDigest, targetConfigDigest} {
+			if d != "" && !seenSave[d] {
+				seenSave[d] = true
+				c.mergeDigestTagCacheList(ctx, repoKey, d, matched)
+			}
+		}
 	}
 	return matched
 }
@@ -2954,17 +2993,33 @@ func (c *Client) putDigestTagCache(ctx context.Context, repo, digest string, tag
 }
 
 func (c *Client) mergeDigestTagCache(ctx context.Context, repo, digest, tag string) {
-	if c.st == nil || digest == "" || tag == "" {
+	if tag == "" {
+		return
+	}
+	c.mergeDigestTagCacheList(ctx, repo, digest, []string{tag})
+}
+
+func (c *Client) mergeDigestTagCacheList(ctx context.Context, repo, digest string, tags []string) {
+	if c.st == nil || digest == "" || len(tags) == 0 {
 		return
 	}
 	existing := c.getDigestTagCache(ctx, repo, digest)
+	seen := make(map[string]bool, len(existing)+len(tags))
 	for _, t := range existing {
-		if t == tag {
-			return
+		seen[t] = true
+	}
+	changed := false
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			existing = append(existing, t)
+			changed = true
 		}
 	}
-	existing = append(existing, tag)
-	c.putDigestTagCache(ctx, repo, digest, existing)
+	if changed {
+		c.putDigestTagCache(ctx, repo, digest, existing)
+	}
 }
 
 func (c *Client) lookupCachedManifestTagsByConfig(ctx context.Context, reg, repo, configDigest string) []string {

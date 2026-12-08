@@ -26,6 +26,8 @@ import { api, type LayerProgress, type OverviewResponse, type UpdateJobItem } fr
 import { useOrderedQueueJobs } from '../hooks/useUpdateQueue'
 import { useI18n } from '../i18n'
 import { useUIStore, type ProgressStyle } from '../store/ui'
+import SameVersionHelpIcon from './SameVersionHelpIcon'
+import { resolveJobComparisonHashes } from './versionUtils'
 import {
   DOWNLOADED_SLOT_BG,
   EXTRACT_BAR_COLOR,
@@ -279,6 +281,7 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
           const oldVer = extractTagLabel(job.oldVersion, job.oldImageRef)
           const tgtVer = extractTagLabel(job.targetVersion, job.targetImageRef)
           const verText = oldVer ? `${oldVer} → ${tgtVer}` : tgtVer
+          const jobHashes = resolveJobComparisonHashes(job)
           const layers = job.progress?.layers ?? []
           const maxLayerBytes = computeMaxLayerBytes(layers, job.progress?.maxLayerBytes)
           const showLayered = progressStyle === 'layered' && layers.length > 0
@@ -336,24 +339,32 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                     {displayName}
                   </Typography.Text>
                   {job.status === 'failed' && verText && (
-                    <Tooltip title={verText.length > 24 ? verText : undefined}>
-                      <Tag
-                        variant="filled"
-                        style={{
-                          margin: 0,
-                          fontFamily: token.fontFamilyCode,
-                          fontSize: 11,
-                          lineHeight: '18px',
-                          paddingInline: 6,
-                          maxWidth: 140,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          flexShrink: 0,
-                        }}
-                      >
-                        {verText}
-                      </Tag>
-                    </Tooltip>
+                    <Space size={4} align="center" style={{ flexShrink: 0 }}>
+                      <Tooltip title={verText.length > 24 ? verText : undefined}>
+                        <Tag
+                          variant="filled"
+                          style={{
+                            margin: 0,
+                            fontFamily: token.fontFamilyCode,
+                            fontSize: 11,
+                            lineHeight: '18px',
+                            paddingInline: 6,
+                            maxWidth: 140,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {verText}
+                        </Tag>
+                      </Tooltip>
+                      <SameVersionHelpIcon
+                        currentVersion={oldVer}
+                        targetVersion={tgtVer}
+                        oldHash={jobHashes.oldHash}
+                        newHash={jobHashes.newHash}
+                      />
+                    </Space>
                   )}
                 </Flex>
 
@@ -399,7 +410,7 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
 
               {/* 第二行：非失败状态下版本号变化标签独占全宽 */}
               {job.status !== 'failed' && verText && (
-                <div style={{ minWidth: 0 }}>
+                <Flex align="center" gap={6} style={{ minWidth: 0 }}>
                   <Tooltip title={verText.length > 28 ? verText : undefined}>
                     <Tag
                       variant="filled"
@@ -416,7 +427,13 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                       {verText}
                     </Tag>
                   </Tooltip>
-                </div>
+                  <SameVersionHelpIcon
+                    currentVersion={oldVer}
+                    targetVersion={tgtVer}
+                    oldHash={jobHashes.oldHash}
+                    newHash={jobHashes.newHash}
+                  />
+                </Flex>
               )}
 
               {/* 第三行：阶段文案 / 字节进度 / 结构化失败说明 */}

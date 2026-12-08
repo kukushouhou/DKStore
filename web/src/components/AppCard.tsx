@@ -46,9 +46,14 @@ import {
   resolveHomeCardUrl,
 } from './metaUtils'
 import ProjectUpdateModal from './ProjectUpdateModal'
+import SameVersionHelpIcon from './SameVersionHelpIcon'
 import StoppedUpdateModal from './StoppedUpdateModal'
 import VersionPickerModal from './VersionPickerModal'
-import { unwrapConcreteVersion } from './versionUtils'
+import {
+  isSameDisplayVersion,
+  resolveJobComparisonHashes,
+  unwrapConcreteVersion,
+} from './versionUtils'
 import {
   EXTRACT_BAR_COLOR,
   getExtractTextColor,
@@ -489,7 +494,11 @@ export default function AppCard({
       if (updatableSvcs.length > 0) {
         for (const svc of updatableSvcs) {
           const rawVer = svc.rawTargetVersion || svc.targetVersion || ''
-          const cleanTag = unwrapConcreteVersion(rawVer)
+          const sameVerRebuild = isSameDisplayVersion(svc.currentVersion, rawVer, [
+            t.home.unknownCurrent,
+            t.home.newImageDetected,
+          ])
+          const cleanTag = sameVerRebuild ? '' : unwrapConcreteVersion(rawVer)
           const targetTag =
             cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
               ? cleanTag
@@ -506,7 +515,12 @@ export default function AppCard({
         }
       } else {
         const rawVer = primaryService?.rawTargetVersion || tgtVer
-        const cleanTag = unwrapConcreteVersion(rawVer)
+        const sameVerRebuild = isSameDisplayVersion(
+          primaryService?.currentVersion || curVer,
+          rawVer,
+          [t.home.unknownCurrent, t.home.newImageDetected],
+        )
+        const cleanTag = sameVerRebuild ? '' : unwrapConcreteVersion(rawVer)
         const targetTag =
           cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
             ? cleanTag
@@ -853,6 +867,21 @@ export default function AppCard({
                   >
                     {activePrimaryJob.targetVersion}
                   </Button>
+                  {(() => {
+                    const hs = resolveJobComparisonHashes(
+                      activePrimaryJob,
+                      primaryService?.currentHash || primaryService?.repoDigest,
+                      primaryService?.targetHash || primaryService?.targetDigest,
+                    )
+                    return (
+                      <SameVersionHelpIcon
+                        currentVersion={curVer}
+                        targetVersion={activePrimaryJob.targetVersion}
+                        oldHash={hs.oldHash}
+                        newHash={hs.newHash}
+                      />
+                    )
+                  })()}
                 </Space>
                 {systemBadgesNode}
               </>
@@ -1000,6 +1029,12 @@ export default function AppCard({
                     </Tooltip>
                   )}
                 </ConfigProvider>
+                <SameVersionHelpIcon
+                  currentVersion={curVer}
+                  targetVersion={updatingNow ? displayTargetVer : tgtVer}
+                  oldHash={primaryService?.currentHash || primaryService?.repoDigest}
+                  newHash={primaryService?.targetHash || primaryService?.targetDigest}
+                />
               </Space>
               {systemBadgesNode}
             </>
@@ -1497,6 +1532,12 @@ export default function AppCard({
                   >
                     {cautionTargetSvc.targetVersion || tgtVer}
                   </Tag>
+                  <SameVersionHelpIcon
+                    currentVersion={cautionTargetSvc.currentVersion || curVer}
+                    targetVersion={cautionTargetSvc.targetVersion || tgtVer}
+                    oldHash={cautionTargetSvc.currentHash || cautionTargetSvc.repoDigest}
+                    newHash={cautionTargetSvc.targetHash || cautionTargetSvc.targetDigest}
+                  />
                 </Space>
               </Flex>
             )

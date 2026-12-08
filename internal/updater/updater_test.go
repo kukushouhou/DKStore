@@ -15,6 +15,7 @@ import (
 	"github.com/kukushouhou/DKStore/internal/registry"
 	"github.com/kukushouhou/DKStore/internal/secret"
 	"github.com/kukushouhou/DKStore/internal/store"
+	"github.com/kukushouhou/DKStore/internal/version"
 )
 
 func newTestUpdater(t *testing.T, baseURLOverride map[string]string) (*Service, *store.Store) {
@@ -550,6 +551,63 @@ func TestStructuredResolvedTagRollbackAndLegacyBackfill(t *testing.T) {
 	}
 	if !repaired.RollbackEligible || repaired.RollbackRef != "ghcr.nju.edu.cn/stackia/rtp2httpd:3.8.3" || repaired.OldResolvedTag != "3.8.3" {
 		t.Fatalf("expected legacy row repaired to eligible :3.8.3, got %+v", repaired)
+	}
+
+	// 4. 数据库系列浮动标签 mysql:8.4 未解析出更细旧版本时（old_resolved_tag="8.4"），绝不能误判为可回退到 mysql:8.4；
+	//    且历史遗留的 rollback_eligible=1 (rollback_ref="mysql:8.4") 启动时自动修正为不可回退，同时历史成功任务的 new_image_id 反查缓存自愈补齐
+	_, err = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, image_ref, image_id, platform, current_tags_json, updated_at)
+		VALUES ('h1/dsm_project/iptv/mysql84', 'h1/dsm_project/iptv', 'mysql84', 'mysql:8.4', 'sha256:33f341bb4280', 'linux/amd64', '["8.4"]', 1700000000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, current_version, current_resolved_tag, target_version, target_resolved_tag, target_ref)
+		VALUES ('h1/dsm_project/iptv/mysql84', 'digest_update', 'caution', '8.4 (45f1b9)', '8.4', '8.4 (8.4.13.1)', '8.4.13.1', 'mysql:8.4')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jMySQL, _, _, err := up.prepareUpgradeJob(ctx, UpdateItemRequest{ServiceKey: "h1/dsm_project/iptv/mysql84"}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("prepareUpgradeJob mysql84: %v", err)
+	}
+	if jMySQL.RollbackEligible || jMySQL.RollbackReason != "no_exact_version_tag" {
+		t.Fatalf("expected mysql:8.4 without concrete old patch tag to be ineligible, got eligible=%v ref=%q reason=%q",
+			jMySQL.RollbackEligible, jMySQL.RollbackRef, jMySQL.RollbackReason)
+	}
+
+	_, err = st.DB.ExecContext(ctx, `
+		INSERT INTO update_job(
+			id, kind, host_id, host_name, app_key, app_name, service_key, service_name, source,
+			status, phase, old_image_ref, old_image_id, old_version, old_resolved_tag,
+			target_image_ref, target_version, target_resolved_tag, target_matched_tags_json,
+			new_image_id, new_repo_digest,
+			rollback_eligible, rollback_ref, rollback_reason, started_at, finished_at
+		) VALUES (
+			'up_legacy_mysql84', 'upgrade', 'h1', 'NAS', 'h1/dsm_project/iptv', 'mysql84', 'h1/dsm_project/iptv/mysql84', 'mysql84', 'dsm_project',
+			'succeeded', 'done', 'mysql:8.4', 'sha256:45f1b9da918e', '8.4 (45f1b9)', '8.4',
+			'mysql:8.4', '8.4 (8.4.13.1)', '8.4.13.1', '["8.4.13.1","8.4"]',
+			'sha256:33f341bb4280', 'sha256:dda33f32f0a2',
+			1, 'mysql:8.4', '', 1700000700, 1700000800
+		)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up.backfillLegacyResolvedTags()
+	up.backfillJobDigestTagCache()
+
+	repairedMySQL, err := up.GetJob(ctx, "up_legacy_mysql84", i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("GetJob up_legacy_mysql84: %v", err)
+	}
+	if repairedMySQL.RollbackEligible || repairedMySQL.RollbackRef != "" || repairedMySQL.RollbackReason != "no_exact_version_tag" {
+		t.Fatalf("expected legacy mysql:8.4 false rollback eligibility cleared, got %+v", repairedMySQL)
+	}
+
+	refMySQL, _ := version.ParseImageRef("mysql:8.4")
+	healedTags := up.reg.LookupTagsByDigestOrConfig(ctx, refMySQL, "", "", "sha256:33f341bb4280", "linux/amd64", nil)
+	if best := version.SelectBestDisplayTag("8.4", healedTags); best != "8.4.13.1" {
+		t.Fatalf("expected new_image_id sha256:33f341bb4280 backfilled to 8.4.13.1, got %v", healedTags)
 	}
 }
 

@@ -85,6 +85,9 @@ func run() error {
 	ntfSvc.EnsureMigrated(ctx)
 	chkSvc := checker.New(log, st, hostReg, invSvc, regCli, ignSvc, ntfSvc)
 	upSvc := updater.New(log, st, hostReg, invSvc, regCli)
+	if repairedKeys := upSvc.RepairedServiceKeys(); len(repairedKeys) > 0 {
+		chkSvc.ReevaluateLocalServices(ctx, repairedKeys)
+	}
 	reloadCh := make(chan string, 1)
 	selfUpdSvc := selfupdate.New(log, st, cfg.DataDir, func(execTarget string) {
 		select {

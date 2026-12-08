@@ -787,3 +787,41 @@ func TestCheckManifestEx_GHCRUpstream404RefinedToNotFound(t *testing.T) {
 		t.Fatalf("expected ErrAuthRequired when credentials exist, got err=%v re=%+v", authErr, reAuth)
 	}
 }
+
+func TestLookupTagsByDigestOrConfig_MergesPartialCacheAndSyncsConfigDigest(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	box, err := secret.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := New(st, box)
+
+	ref, _ := version.ParseImageRef("mysql:8.4")
+	repoDig := "sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378"
+	platDig := "sha256:d749cff259216c79bc22f77d1f1cbbe8a4673cfa22d9ad810fa4119b03e183e1"
+	cfgDig := "sha256:1e675fcd2f5817c01d4f8ec4546d34b4508fe7462e333a93ee9a79ef252e9280"
+
+	// 模拟此前仅写入了浮动标签 ["8.4"] 的残缺缓存
+	cli.mergeDigestTagCache(ctx, "docker.io/library/mysql", repoDig, "8.4")
+	cli.mergeDigestTagCache(ctx, "docker.io/library/mysql", cfgDig, "8.4")
+
+	recent := []TagDigestEntry{
+		{Name: "8.4", RepoDigest: repoDig},
+		{Name: "8.4.13.1", RepoDigest: repoDig},
+	}
+	matched := cli.LookupTagsByDigestOrConfig(ctx, ref, repoDig, platDig, cfgDig, "linux/amd64", recent)
+	if best := version.SelectBestDisplayTag("8.4", matched); best != "8.4.13.1" {
+		t.Fatalf("expected merged lookup to resolve 8.4.13.1 instead of short-circuiting on [8.4], got %v", matched)
+	}
+
+	// 验证 ConfigDigest（即后续 dsm_api 模式下的本地 ImageID）也已同步缓存了 8.4.13.1，即使远端标签后续移走也能反查出来
+	localOnly := cli.LookupTagsByDigestOrConfig(ctx, ref, "", "", cfgDig, "linux/amd64", nil)
+	if best := version.SelectBestDisplayTag("8.4", localOnly); best != "8.4.13.1" {
+		t.Fatalf("expected ConfigDigest-only lookup to retain 8.4.13.1 after remote tag moved, got %v", localOnly)
+	}
+}

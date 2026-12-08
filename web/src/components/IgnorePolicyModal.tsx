@@ -3,7 +3,7 @@ import { Button, Flex, Modal, Radio, Space, Typography, message, theme } from 'a
 import { api, showApiError, type IgnoreMode } from '../api/client'
 import { useI18n } from '../i18n'
 import LockableVersionBar from './LockableVersionBar'
-import { parseNumericSegs, unwrapConcreteVersion } from './versionUtils'
+import { isSameDisplayVersion, parseNumericSegs, unwrapConcreteVersion } from './versionUtils'
 
 interface IgnorePolicyModalProps {
   open: boolean
@@ -56,9 +56,17 @@ function IgnorePolicyModalBody({
   const lockedPrefix = numericSegs.length >= 2 ? numericSegs.slice(0, safeDepth).join('.') : ''
 
   const cleanTargetTag = useMemo(() => {
+    if (
+      isSameDisplayVersion(currentVersion, targetVersion, [
+        t.home.unknownCurrent,
+        t.home.newImageDetected,
+      ])
+    ) {
+      return undefined
+    }
     const unwrapped = unwrapConcreteVersion(targetVersion)
     return unwrapped && !unwrapped.includes(' ') ? unwrapped : undefined
-  }, [targetVersion])
+  }, [currentVersion, t.home.newImageDetected, t.home.unknownCurrent, targetVersion])
 
   const handleSubmit = async () => {
     if (serviceKeys.length === 0) return

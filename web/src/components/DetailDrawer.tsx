@@ -19,6 +19,7 @@ import {
 import { CopyOutlined } from '@ant-design/icons'
 import { copyTextSafe, type AppCardItem, type ServiceItem } from '../api/client'
 import { useI18n } from '../i18n'
+import SameVersionHelpIcon from './SameVersionHelpIcon'
 
 interface DetailDrawerProps {
   open: boolean
@@ -331,6 +332,12 @@ export default function DetailDrawer({
               >
                 {tgtVer}
               </Tag>
+              <SameVersionHelpIcon
+                currentVersion={curVer}
+                targetVersion={tgtVer}
+                oldHash={svc?.currentHash || svc?.repoDigest}
+                newHash={svc?.targetHash || svc?.targetDigest}
+              />
               {tgtTime && (
                 <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
                   ({tgtTime})
@@ -473,7 +480,7 @@ export default function DetailDrawer({
                   ),
                   children: (
                     <Flex vertical gap={10}>
-                      {svc.repoDigest && (
+                      {(svc.repoDigest || svc.currentHash) && (
                         <div>
                           <Typography.Text
                             type="secondary"
@@ -482,7 +489,7 @@ export default function DetailDrawer({
                             {t.detail.localDigest}
                           </Typography.Text>
                           <Typography.Text code style={{ fontSize: 11, wordBreak: 'break-all' }}>
-                            {svc.repoDigest}
+                            {svc.repoDigest || svc.currentHash}
                           </Typography.Text>
                         </div>
                       )}

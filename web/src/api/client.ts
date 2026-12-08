@@ -371,6 +371,8 @@ export interface ServiceItem {
   reasonText?: string
   currentVersion?: string
   targetVersion?: string
+  currentHash?: string
+  targetHash?: string
   rawTargetVersion?: string
   targetRef?: string
   targetDigest?: string

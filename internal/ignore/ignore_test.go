@@ -114,3 +114,51 @@ func TestSetWithOptionsAndListAll(t *testing.T) {
 		t.Fatalf("after removing 2.8.2, expected prefix=2.8 and 2.8.2 allowed, got %+v", r)
 	}
 }
+
+func TestAddIgnoredVersion_SameVersionRebuildIgnoresDigestOnly(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sk := "h1/dsm_project/mysql84/mysql84"
+	_, err = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', 'NAS', 'synology', 'dsm_api', 'online', 1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, updated_at) VALUES ('h1/dsm_project/mysql84', 'h1', 'mysql84', 'dsm_project', 1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB.ExecContext(ctx, `INSERT INTO service(key, app_key, name, image_ref, image_id, updated_at) VALUES (?, 'h1/dsm_project/mysql84', 'mysql84', 'mysql:8.4', 'sha256:33f341', 1)`, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, current_version, current_resolved_tag, target_version, target_resolved_tag, target_ref, target_digest)
+		VALUES (?, 'digest_update', 'caution', '8.4 (8.4.13.1)', '8.4.13.1', '8.4 (8.4.13.1)', '8.4.13.1', 'mysql:8.4', 'sha256:32e583')`, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := New(st)
+	if err := svc.AddIgnoredVersion(ctx, []string{sk}, "8.4.13.1", "sha256:32e583", ""); err != nil {
+		t.Fatalf("AddIgnoredVersion same-version rebuild: %v", err)
+	}
+	all, err := svc.ListAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := all[sk]
+	if len(r.IgnoredTags) != 0 || r.TargetTag != "" || r.TargetDigest != "sha256:32e583" {
+		t.Fatalf("expected digest-only ignore without blacklisting running version 8.4.13.1, got %+v", r)
+	}
+	if !Matches(r, "digest_update", "sha256:32e583", "8.4 (8.4.13.1)") {
+		t.Fatal("expected current rebuild digest sha256:32e583 to be matched/ignored")
+	}
+	if Matches(r, "digest_update", "sha256:999999", "8.4 (8.4.13.1)") {
+		t.Fatal("expected a subsequent rebuild digest sha256:999999 to notify again")
+	}
+}

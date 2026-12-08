@@ -272,3 +272,46 @@ func TestZeroMajorMinorBumpReasonAndInSeriesHints(t *testing.T) {
 		t.Fatalf("expected latest (v1.9.0 -> v2.0.0) caution major_bump, got %+v", out5)
 	}
 }
+
+func TestSameVersionRepublishKeepsCleanVersions(t *testing.T) {
+	// 1. 数据库浮动标签 mysql:8.4（dsm_api 模式仅靠 ImageID vs ConfigDigest 比对），两端均反查为 8.4.13.1 -> "8.4 (8.4.13.1)" -> "8.4 (8.4.13.1)"
+	refMySQL, _ := version.ParseImageRef("mysql:8.4")
+	outMySQL := Evaluate(Input{
+		Ref:                 refMySQL,
+		LocalImageID:        "sha256:33f341bb4280a492e81e481adfb539cfaf0f47e3874bdf8f28f3fcb8fc13fd9a",
+		RemoteManifest:      &registry.ManifestResult{RepoDigest: "sha256:32e5836cf953", ConfigDigest: "sha256:1e675fcd2f58", VersionLabel: "8.4.13.1"},
+		CurrentMatchedTags:  []string{"8.4", "8.4.13.1"},
+		RemoteMatchedTags:   []string{"8.4", "8.4.13.1"},
+		AllowImageIDCompare: true,
+	})
+	if outMySQL.Kind != KindDigestUpdate || outMySQL.Category != CategoryCaution ||
+		outMySQL.CurrentVersion != "8.4 (8.4.13.1)" || outMySQL.TargetVersion != "8.4 (8.4.13.1)" {
+		t.Fatalf("expected mysql same-version rebuild 8.4 (8.4.13.1) -> 8.4 (8.4.13.1), got %+v", outMySQL)
+	}
+
+	// 2. 滚动标签 latest 同版本重推 -> "latest (v3.16.0)" -> "latest (v3.16.0)", reason="republished"
+	refProm, _ := version.ParseImageRef("prom/prometheus:latest")
+	outProm := Evaluate(Input{
+		Ref:                refProm,
+		LocalRepoDigest:    "sha256:111111aaaaaaaaaa",
+		RemoteManifest:     &registry.ManifestResult{RepoDigest: "sha256:222222bbbbbbbbbb"},
+		CurrentMatchedTags: []string{"latest", "v3.16.0"},
+		RemoteMatchedTags:  []string{"latest", "v3.16.0"},
+	})
+	if outProm.Kind != KindDigestUpdate || outProm.Reason != "republished" ||
+		outProm.CurrentVersion != "latest (v3.16.0)" || outProm.TargetVersion != "latest (v3.16.0)" {
+		t.Fatalf("expected latest same-version rebuild latest (v3.16.0) -> latest (v3.16.0), got %+v", outProm)
+	}
+
+	// 3. 固定具体版本标签重推 -> "7.4.2-bookworm" -> "7.4.2-bookworm"（不混入短哈希）
+	refFixed, _ := version.ParseImageRef("nginx:1.27.3-alpine")
+	outFixed := Evaluate(Input{
+		Ref:             refFixed,
+		LocalRepoDigest: "sha256:55ab1038cc91",
+		RemoteManifest:  &registry.ManifestResult{RepoDigest: "sha256:e91d447b02fa"},
+	})
+	if outFixed.Kind != KindDigestUpdate || outFixed.Reason != "republished" ||
+		outFixed.CurrentVersion != "1.27.3-alpine" || outFixed.TargetVersion != "1.27.3-alpine" {
+		t.Fatalf("expected fixed tag republish 1.27.3-alpine -> 1.27.3-alpine, got %+v", outFixed)
+	}
+}
