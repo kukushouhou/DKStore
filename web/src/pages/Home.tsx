@@ -109,26 +109,19 @@ export default function HomePage() {
   const updateCount = rawNormalList.length + rawCautionList.length
 
   const tagCounts = useMemo(() => {
-    const appTagsByKey = new Map<string, Set<string>>()
+    const counts = new Map<string, number>()
     for (const card of [...rawNormalList, ...rawCautionList, ...rawNoUpdateList]) {
-      let set = appTagsByKey.get(card.key)
-      if (!set) {
-        set = new Set<string>()
-        appTagsByKey.set(card.key, set)
-      }
+      const cardTagSet = new Set<string>()
       for (const tg of card.meta?.tags ?? []) {
-        if (tg.trim()) set.add(tg.trim())
+        if (tg.trim()) cardTagSet.add(tg.trim())
       }
-      const svcs = card.allServices?.length ? card.allServices : card.services
+      const svcs = card.services.length > 0 ? card.services : (card.allServices ?? [])
       for (const s of svcs) {
         for (const tg of s.meta?.tags ?? []) {
-          if (tg.trim()) set.add(tg.trim())
+          if (tg.trim()) cardTagSet.add(tg.trim())
         }
       }
-    }
-    const counts = new Map<string, number>()
-    for (const set of appTagsByKey.values()) {
-      for (const tg of set) {
+      for (const tg of cardTagSet) {
         counts.set(tg, (counts.get(tg) ?? 0) + 1)
       }
     }
@@ -143,7 +136,7 @@ export default function HomePage() {
   const matchesCardTag = (card: AppCardItem): boolean => {
     if (!effectiveTagFilter) return true
     if (card.meta?.tags?.includes(effectiveTagFilter)) return true
-    const svcs = card.allServices?.length ? card.allServices : card.services
+    const svcs = card.services.length > 0 ? card.services : (card.allServices ?? [])
     return svcs.some((s) => s.meta?.tags?.includes(effectiveTagFilter))
   }
 
@@ -632,27 +625,33 @@ export default function HomePage() {
     }
     return (
       <Row gutter={[16, 16]} align="stretch">
-        {items.map((item) => (
-          <Col
-            key={`${item.group}-${item.key}`}
-            xs={24}
-            md={12}
-            lg={8}
-            style={{ display: 'flex' }}
-          >
-            <div style={{ width: '100%', display: 'flex', flexDirection: 'column' }}>
-              <AppCard
-                app={item}
-                isChecking={isCardChecking(item)}
-                allTags={overview.data?.allTags}
-                activeTag={effectiveTagFilter}
-                onTagClick={(tg) => setTagFilter((prev) => (prev === tg ? '' : tg))}
-                onOpenRegCred={(reg) => openRegCredModal(reg)}
-                onChanged={() => qc.invalidateQueries({ queryKey: ['overview'] })}
-              />
-            </div>
-          </Col>
-        ))}
+        {items.map((item) => {
+          const cardReactKey =
+            item.services.length === 1
+              ? `${item.group}-${item.services[0].key}`
+              : `${item.group}-${item.key}`
+          return (
+            <Col
+              key={cardReactKey}
+              xs={24}
+              md={12}
+              lg={8}
+              style={{ display: 'flex' }}
+            >
+              <div style={{ width: '100%', display: 'flex', flexDirection: 'column' }}>
+                <AppCard
+                  app={item}
+                  isChecking={isCardChecking(item)}
+                  allTags={overview.data?.allTags}
+                  activeTag={effectiveTagFilter}
+                  onTagClick={(tg) => setTagFilter((prev) => (prev === tg ? '' : tg))}
+                  onOpenRegCred={(reg) => openRegCredModal(reg)}
+                  onChanged={() => qc.invalidateQueries({ queryKey: ['overview'] })}
+                />
+              </div>
+            </Col>
+          )
+        })}
       </Row>
     )
   }

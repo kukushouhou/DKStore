@@ -205,6 +205,20 @@ export default function AppCard({
     primaryService?.ignoredCount ??
     (effIgnoreMode === 'this_version' && isIgnored ? 1 : 0)
 
+  const cardServiceKeySet = useMemo(
+    () => new Set(app.services.map((s) => s.key)),
+    [app.services],
+  )
+  const matchesCardJob = useCallback(
+    (j: UpdateJobItem): boolean => {
+      if (j.serviceKey && cardServiceKeySet.size > 0 && j.serviceKey !== app.key) {
+        return cardServiceKeySet.has(j.serviceKey)
+      }
+      return j.appKey === app.key
+    },
+    [app.key, cardServiceKeySet],
+  )
+
   const activeJobsForApp: UpdateJobItem[] = useMemo(() => {
     const seen = new Set<string>()
     const list: UpdateJobItem[] = []
@@ -217,7 +231,7 @@ export default function AppCard({
     }
     for (const j of Object.values(updateQueueJobs)) {
       if (
-        j.appKey === app.key &&
+        matchesCardJob(j) &&
         (j.status === 'queued' || j.status === 'running') &&
         !seen.has(j.id)
       ) {
@@ -226,7 +240,7 @@ export default function AppCard({
       }
     }
     return list
-  }, [activeUpdateJobs, app.key, app.services, updateQueueJobs])
+  }, [activeUpdateJobs, app.services, matchesCardJob, updateQueueJobs])
 
   const failedJobsForApp: UpdateJobItem[] = useMemo(() => {
     const seen = new Set<string>()
@@ -239,13 +253,13 @@ export default function AppCard({
       }
     }
     for (const j of Object.values(updateQueueJobs)) {
-      if (j.appKey === app.key && j.status === 'failed' && !seen.has(j.id)) {
+      if (matchesCardJob(j) && j.status === 'failed' && !seen.has(j.id)) {
         seen.add(j.id)
         list.push(j)
       }
     }
     return list
-  }, [app.key, app.services, lastFinishedJobs, updateQueueJobs])
+  }, [app.services, lastFinishedJobs, matchesCardJob, updateQueueJobs])
 
   const isSvcNotRunning = (svc: ServiceItem | null | undefined): boolean =>
     Boolean(svc?.state && svc.state.trim() && svc.state !== 'running')

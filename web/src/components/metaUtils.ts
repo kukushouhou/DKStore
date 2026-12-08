@@ -160,10 +160,12 @@ export function resolveHomeCardUrl(app: AppCardItem): string | null {
     if (svc.meta?.accessMode === 'none') return null
     if (svc.meta?.accessMode === 'custom') return normalizeCustomUrl(svc.meta.customUrl)
     if ((svc.ports?.length ?? 0) > 0) {
-      if (app.meta?.accessMode === 'none') return null
-      if (app.meta?.accessMode === 'custom') {
-        const cu = normalizeCustomUrl(app.meta.customUrl)
-        if (cu) return cu
+      if (!svc.meta?.accessMode) {
+        if (app.meta?.accessMode === 'none') return null
+        if (app.meta?.accessMode === 'custom') {
+          const cu = normalizeCustomUrl(app.meta.customUrl)
+          if (cu) return cu
+        }
       }
       return resolveContainerUrl(app.hostAddress, {
         state: svc.state,
@@ -171,9 +173,16 @@ export function resolveHomeCardUrl(app: AppCardItem): string | null {
         meta: svc.meta ?? app.meta,
       })
     }
-    if (svc.isDatabase || svc.roleKind === 'database' || svc.roleKind === 'mq' || svc.roleKind === 'middleware') {
-      return null
+    if (
+      !svc.isDatabase &&
+      svc.roleKind !== 'database' &&
+      svc.roleKind !== 'mq' &&
+      svc.roleKind !== 'middleware' &&
+      app.meta?.accessMode === 'custom'
+    ) {
+      return normalizeCustomUrl(app.meta.customUrl)
     }
+    return null
   }
 
   const mode = app.meta?.accessMode || 'auto'
@@ -227,7 +236,7 @@ export function getHomeCardDisplayInfo(
     } else if (projAlias) {
       title = app.name !== rawProjName ? `${projAlias} · ${app.name}` : projAlias
       subParts.push(`${projectSubPrefix}${rawProjName}`)
-    } else if (rawProjName && rawProjName !== app.name) {
+    } else if (rawProjName) {
       subParts.push(`${projectSubPrefix}${rawProjName}`)
     } else {
       subParts.push(servicesCountTpl.replace('{count}', String(totalCount)))
@@ -465,7 +474,7 @@ export function buildMetaContextFromCard(
   ]
 
   let defaultScopeId = 'project'
-  if (app.services.length === 1 && app.name !== rawProjName) {
+  if (app.services.length === 1) {
     const s = app.services[0]
     const mKey = s.metaKey || `${app.key}/svc/${s.name}`
     if (scopes.some((sc) => sc.scopeId === mKey)) {

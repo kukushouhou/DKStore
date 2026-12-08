@@ -977,6 +977,15 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 		card.Links = n0.Links
 	case len(noUpdateCards) > 0:
 		nc := noUpdateCards[0]
+		if len(noUpdateCards) > 1 {
+			primarySvc := pickPrimaryServiceItem(card.Name, card.Services)
+			for _, cand := range noUpdateCards {
+				if len(cand.Services) == 1 && cand.Services[0].Key == primarySvc.Key {
+					nc = cand
+					break
+				}
+			}
+		}
 		card.Group = "no_update"
 		card.IconURL = nc.IconURL
 		card.Ignored = nc.Ignored
@@ -1032,24 +1041,8 @@ func pickPrimaryServiceItem(projName string, svcs []ServiceItem) ServiceItem {
 }
 
 // splitAppCards 将一个 App 下的服务按 (normal / caution / no_update) 切分为对应分组的卡片（附录 D.2）。
-// 单容器项目始终保留项目名（避免显示内部 compose service 名如 app/web）；多容器项目下每个待更新组件独立成卡并标明所属项目。
+// 单容器项目始终保留项目名（避免显示内部 compose service 名如 app/web）；多容器项目下所有分组的每个服务均独立成卡并标明所属项目。
 func splitAppCards(base *AppCard) (normalCards, cautionCards, noUpdateCards []AppCard, upToDate bool) {
-	var normalSvcs, cautionSvcs, ignoredSvcs []ServiceItem
-	for _, svc := range base.Services {
-		isUpd := svc.Kind == string(classify.KindDigestUpdate) || svc.Kind == string(classify.KindVersionUpdate)
-		if svc.Ignored {
-			ignoredSvcs = append(ignoredSvcs, svc)
-			continue
-		}
-		if isUpd {
-			if svc.Category == string(classify.CategoryCaution) {
-				cautionSvcs = append(cautionSvcs, svc)
-			} else {
-				normalSvcs = append(normalSvcs, svc)
-			}
-		}
-	}
-
 	isMultiSvcApp := len(base.Services) > 1
 
 	makeCard := func(group string, svcs []ServiceItem) AppCard {
@@ -1059,7 +1052,7 @@ func splitAppCards(base *AppCard) (normalCards, cautionCards, noUpdateCards []Ap
 		c.TotalServiceCount = len(base.Services)
 		c.AllServices = append([]ServiceItem(nil), base.Services...)
 		c.Services = append([]ServiceItem(nil), svcs...)
-		if isMultiSvcApp && len(svcs) == 1 && svcs[0].Name != "main" {
+		if isMultiSvcApp && len(svcs) == 1 && svcs[0].Name != "" {
 			c.Name = svcs[0].Name
 			c.ProjectName = base.Name
 		} else {
@@ -1087,51 +1080,42 @@ func splitAppCards(base *AppCard) (normalCards, cautionCards, noUpdateCards []Ap
 		return c
 	}
 
-	for _, svc := range normalSvcs {
-		c := makeCard("normal", []ServiceItem{svc})
-		c.UpdateSvcKeys = []string{svc.Key}
-		normalCards = append(normalCards, c)
-	}
-
-	for _, svc := range cautionSvcs {
-		c := makeCard("caution", []ServiceItem{svc})
-		c.UpdateSvcKeys = []string{svc.Key}
-		cautionCards = append(cautionCards, c)
-	}
-
-	if isMultiSvcApp {
-		for _, svc := range ignoredSvcs {
-			c := makeCard("no_update", []ServiceItem{svc})
-			c.Ignored = true
-			c.IgnoreMode = svc.IgnoreMode
-			c.IgnorePrefix = svc.IgnorePrefix
-			c.IgnoreTargetTag = svc.IgnoreTargetTag
-			noUpdateCards = append(noUpdateCards, c)
-		}
-	} else if len(ignoredSvcs) > 0 {
-		c := makeCard("no_update", ignoredSvcs)
-		primary := ignoredSvcs[0]
-		c.Ignored = true
-		c.IgnoreMode = primary.IgnoreMode
-		c.IgnorePrefix = primary.IgnorePrefix
-		c.IgnoreTargetTag = primary.IgnoreTargetTag
-		noUpdateCards = append(noUpdateCards, c)
-	}
-
+	hasIgnored := false
 	hasFailed := false
 	for _, svc := range base.Services {
 		if svc.Kind == string(classify.KindCheckFailed) || svc.Kind == string(classify.KindUncomparable) {
 			hasFailed = true
-			break
 		}
-	}
-	noActiveUpdates := len(normalSvcs) == 0 && len(cautionSvcs) == 0 && len(ignoredSvcs) == 0
-	upToDate = noActiveUpdates && !hasFailed
-	if noActiveUpdates && len(base.Services) > 0 {
-		c := makeCard("no_update", base.Services)
-		c.SummaryTarget = ""
+		isUpd := svc.Kind == string(classify.KindDigestUpdate) || svc.Kind == string(classify.KindVersionUpdate)
+		if !svc.Ignored && isUpd {
+			if svc.Category == string(classify.CategoryCaution) {
+				c := makeCard("caution", []ServiceItem{svc})
+				c.UpdateSvcKeys = []string{svc.Key}
+				cautionCards = append(cautionCards, c)
+			} else {
+				c := makeCard("normal", []ServiceItem{svc})
+				c.UpdateSvcKeys = []string{svc.Key}
+				normalCards = append(normalCards, c)
+			}
+			continue
+		}
+
+		c := makeCard("no_update", []ServiceItem{svc})
+		if svc.Ignored {
+			hasIgnored = true
+			c.Ignored = true
+			c.IgnoreMode = svc.IgnoreMode
+			c.IgnorePrefix = svc.IgnorePrefix
+			c.IgnoreTargetTag = svc.IgnoreTargetTag
+		}
+		if !isUpd {
+			c.SummaryTarget = ""
+		}
 		noUpdateCards = append(noUpdateCards, c)
 	}
+
+	noActiveUpdates := len(normalCards) == 0 && len(cautionCards) == 0 && !hasIgnored
+	upToDate = len(base.Services) > 0 && noActiveUpdates && !hasFailed
 	return
 }
 

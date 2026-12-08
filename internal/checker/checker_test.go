@@ -263,6 +263,73 @@ func TestOverview_ThreeGroupsNoSlashConcatenationAndIgnoreBadges(t *testing.T) {
 	}
 }
 
+func TestOverview_MultiServicePartialAndFullNoUpdate_SplitsEachServiceIntoCard(t *testing.T) {
+	chk, st := newTestChecker(t, nil)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', '本机群晖 NAS', 'synology', 'dsm_api', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO app(key, host_id, name, source, project_json, updated_at) VALUES
+		('h1/dsm_project/teslamate-cn', 'h1', 'teslamate-cn', 'dsm_project', '{"name":"teslamate-cn","dsmProjectId":"uuid-1","sourceReadable":true}', ?),
+		('h1/dsm_project/registry-proxy', 'h1', 'registry-proxy', 'dsm_project', '{"name":"registry-proxy","dsmProjectId":"uuid-2","sourceReadable":true}', ?)`,
+		now, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, ports_json, updated_at) VALUES
+		('h1/dsm_project/teslamate-cn/database', 'h1/dsm_project/teslamate-cn', 'database', 'running', 'postgres:17', 'sha256:d1', 'sha256:d1', 'linux/amd64', '', ?),
+		('h1/dsm_project/teslamate-cn/grafana', 'h1/dsm_project/teslamate-cn', 'grafana', 'running', 'gococonut/grafana:latest', 'sha256:g1', 'sha256:g1', 'linux/amd64', '[{"hostPort":"3000","containerPort":"3000","protocol":"tcp"}]', ?),
+		('h1/dsm_project/teslamate-cn/mosquitto', 'h1/dsm_project/teslamate-cn', 'mosquitto', 'running', 'eclipse-mosquitto:2', 'sha256:m1', 'sha256:m1', 'linux/amd64', '', ?),
+		('h1/dsm_project/teslamate-cn/teslamate', 'h1/dsm_project/teslamate-cn', 'teslamate', 'running', 'gococonut/teslamate:latest', 'sha256:t1', 'sha256:t1', 'linux/amd64', '[{"hostPort":"4000","containerPort":"4000","protocol":"tcp"}]', ?),
+		('h1/dsm_project/registry-proxy/registry', 'h1/dsm_project/registry-proxy', 'registry', 'running', 'registry:2.8.3', 'sha256:r1', 'sha256:r1', 'linux/amd64', '', ?),
+		('h1/dsm_project/registry-proxy/registry-github', 'h1/dsm_project/registry-proxy', 'registry-github', 'running', 'registry:2.8.3', 'sha256:r2', 'sha256:r2', 'linux/amd64', '', ?)`,
+		now, now, now, now, now, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, reason, current_version, target_version, target_ref, target_digest, checked_at) VALUES
+		('h1/dsm_project/teslamate-cn/database', 'digest_update', 'caution', 'database|PostgreSQL|database', '17 (c0311c)', '17 (17.12)', 'postgres:17', 'sha256:d2', ?),
+		('h1/dsm_project/teslamate-cn/grafana', 'none', '', '', 'latest', '', '', '', ?),
+		('h1/dsm_project/teslamate-cn/mosquitto', 'digest_update', 'caution', 'database_cross_series|Eclipse Mosquitto|mq', '2 (35f50b)', '2 (2.1.4-alpine)', 'eclipse-mosquitto:2', 'sha256:m2', ?),
+		('h1/dsm_project/teslamate-cn/teslamate', 'none', '', '', 'latest', '', '', '', ?),
+		('h1/dsm_project/registry-proxy/registry', 'none', '', '', '2.8.3', '', '', '', ?),
+		('h1/dsm_project/registry-proxy/registry-github', 'none', '', '', '2.8.3', '', '', '', ?)`,
+		now, now, now, now, now, now)
+
+	ov, err := chk.Overview(ctx, "", i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	if ov.TotalAppCount != 2 || ov.UpToDateCount != 1 {
+		t.Fatalf("expected totalAppCount=2 and upToDateCount=1, got total=%d upToDate=%d", ov.TotalAppCount, ov.UpToDateCount)
+	}
+	if len(ov.Caution) != 2 || ov.Caution[0].Name != "database" || ov.Caution[1].Name != "mosquitto" {
+		t.Fatalf("expected 2 caution cards (database, mosquitto), got %+v", ov.Caution)
+	}
+	if len(ov.NoUpdate) != 4 {
+		t.Fatalf("expected 4 per-service noUpdate cards (registry, registry-github, grafana, teslamate), got %d: %+v", len(ov.NoUpdate), ov.NoUpdate)
+	}
+	wantNames := map[string]string{
+		"registry":        "registry-proxy",
+		"registry-github": "registry-proxy",
+		"grafana":         "teslamate-cn",
+		"teslamate":       "teslamate-cn",
+	}
+	for _, c := range ov.NoUpdate {
+		wantProj, ok := wantNames[c.Name]
+		if !ok || c.ProjectName != wantProj || len(c.Services) != 1 || c.Services[0].Name != c.Name || c.SummaryTarget != "" {
+			t.Fatalf("unexpected noUpdate card: name=%q project=%q svcs=%d target=%q", c.Name, c.ProjectName, len(c.Services), c.SummaryTarget)
+		}
+		delete(wantNames, c.Name)
+	}
+	if len(wantNames) != 0 {
+		t.Fatalf("missing expected noUpdate service cards: %+v", wantNames)
+	}
+
+	// GetApp 对全部无更新的多容器项目仍按主服务（非字母序首个数据库）提取摘要
+	rpApp, err := chk.GetApp(ctx, "h1/dsm_project/registry-proxy", i18n.ZhCN)
+	if err != nil || rpApp == nil || len(rpApp.Services) != 2 || rpApp.SummaryCurrent != "2.8.3" {
+		t.Fatalf("unexpected GetApp for registry-proxy: err=%v app=%+v", err, rpApp)
+	}
+}
+
 func TestRunCheck_ConcurrentAcrossRegistriesAndPerRegistryLimit(t *testing.T) {
 	var (
 		inFlightDocker atomic.Int32
