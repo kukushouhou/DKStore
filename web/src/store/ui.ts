@@ -135,6 +135,7 @@ export function mergeMonotonicJob(prev: UpdateJobItem, incoming: UpdateJobItem):
         completedLayers: Math.max(pa?.completedLayers ?? 0, pb.completedLayers ?? 0),
         downloadedBytes: Math.max(pa?.downloadedBytes ?? 0, pb.downloadedBytes ?? 0),
         totalBytes: (pb.totalBytes ?? 0) > 0 ? pb.totalBytes : (pa?.totalBytes ?? 0),
+        maxLayerBytes: Math.max(pa?.maxLayerBytes ?? 0, pb.maxLayerBytes ?? 0),
         layers:
           keepPrevPhase ||
           ((pa?.completedLayers ?? 0) > (pb.completedLayers ?? 0) && (pa?.layers?.length ?? 0) > 0)
@@ -183,7 +184,8 @@ function isSameJobVisualState(prev: UpdateJobItem, next: UpdateJobItem): boolean
     pa.completedLayers !== pb.completedLayers ||
     pa.totalLayers !== pb.totalLayers ||
     pa.downloadedBytes !== pb.downloadedBytes ||
-    pa.totalBytes !== pb.totalBytes
+    pa.totalBytes !== pb.totalBytes ||
+    (pa.maxLayerBytes ?? 0) !== (pb.maxLayerBytes ?? 0)
   ) {
     return false
   }

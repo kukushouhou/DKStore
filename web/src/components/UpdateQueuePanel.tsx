@@ -29,6 +29,7 @@ import { useUIStore, type ProgressStyle } from '../store/ui'
 import {
   DOWNLOADED_SLOT_BG,
   EXTRACT_BAR_COLOR,
+  computeMaxLayerBytes,
   formatBytes,
   getExtractTextColor,
   getLayerTierFlex,
@@ -279,6 +280,7 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
           const tgtVer = extractTagLabel(job.targetVersion, job.targetImageRef)
           const verText = oldVer ? `${oldVer} → ${tgtVer}` : tgtVer
           const layers = job.progress?.layers ?? []
+          const maxLayerBytes = computeMaxLayerBytes(layers, job.progress?.maxLayerBytes)
           const showLayered = progressStyle === 'layered' && layers.length > 0
           const doneLayers =
             job.status === 'succeeded'
@@ -567,7 +569,7 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                         !isDone && !isFailedLayer && job.status !== 'failed' && isDownloaded
                           ? 0.52
                           : 1
-                      const tierFlex = getLayerTierFlex(layer)
+                      const tierFlex = getLayerTierFlex(layer, maxLayerBytes)
                       const sizeInfo =
                         !isDone && layer.total > 0
                           ? ` · ${formatBytes(layer.current)} / ${formatBytes(layer.total)} (${Math.round(stagePct)}%)`

@@ -151,9 +151,10 @@ type PullProgress struct {
 	StatusText      string          `json:"statusText"`         // 阶段可读描述
 	TotalLayers     int             `json:"totalLayers"`        // 已知镜像层总数
 	CompletedLayers int             `json:"completedLayers"`    // 已完成层数
-	DownloadedBytes int64           `json:"downloadedBytes"`    // 已下载字节数
-	TotalBytes      int64           `json:"totalBytes"`         // 已知总字节数
-	Percent         int             `json:"percent"`            // 0-100（单调递增）
+	DownloadedBytes int64           `json:"downloadedBytes"`         // 已下载字节数
+	TotalBytes      int64           `json:"totalBytes"`              // 已知总字节数
+	MaxLayerBytes   int64           `json:"maxLayerBytes,omitempty"` // 当前镜像（含预读字典）最大单层压缩字节数
+	Percent         int             `json:"percent"`                 // 0-100（单调递增）
 	Layers          []LayerProgress `json:"layers,omitempty"`   // 各镜像层实时状态
 	LogChunk        string          `json:"logChunk,omitempty"` // 原始终端增量输出（供 @xterm/xterm 实时渲染）
 }

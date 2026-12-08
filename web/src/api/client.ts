@@ -788,6 +788,7 @@ export interface PullProgress {
   completedLayers: number
   downloadedBytes: number
   totalBytes: number
+  maxLayerBytes?: number
   percent: number
   layers?: LayerProgress[]
   logChunk?: string

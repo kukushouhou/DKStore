@@ -46,22 +46,39 @@ export function isLayerDownloaded(layer: LayerProgress): boolean {
   )
 }
 
+/** 提取单个分包的固有压缩包大小（避免使用解压阶段的临时解压字节数） */
+export function getLayerEffectiveBytes(layer: LayerProgress): number {
+  if ((layer.sizeBytes ?? 0) > 0) return layer.sizeBytes ?? 0
+  if (layer.status !== 'extracting' && layer.total > 0) return layer.total
+  return 0
+}
+
+/** 计算当前容器的最大单个分包字节数（结合后端预读的 maxLayerBytes，首帧起即可稳定定档） */
+export function computeMaxLayerBytes(
+  layers?: LayerProgress[],
+  hintMaxBytes?: number,
+): number {
+  let maxB = hintMaxBytes && hintMaxBytes > 0 ? hintMaxBytes : 0
+  if (layers) {
+    for (const l of layers) {
+      const sz = getLayerEffectiveBytes(l)
+      if (sz > maxB) maxB = sz
+    }
+  }
+  return maxB
+}
+
 /**
- * 按分包原始体积映射为温和的四档宽度权重（样式一：主次分明，小的不碎、大的不独霸整行）：
- * < 1 MB -> 1 份，1~15 MB -> 2 份，15~50 MB -> 3 份，>= 50 MB -> 4 份
+ * 按分包占当前容器最大分包的相对比例动态归入温和的四档宽度权重（1 : 2 : 3 : 4）：
+ * < 8% -> 1 份，8%~25% -> 2 份，25%~60% -> 3 份，>= 60% -> 4 份
  */
-export function getLayerTierFlex(layer: LayerProgress): number {
-  const bytes =
-    (layer.sizeBytes ?? 0) > 0
-      ? (layer.sizeBytes ?? 0)
-      : layer.status !== 'extracting'
-        ? layer.total
-        : 0
-  if (bytes <= 0) return 1
-  const mb = bytes / (1024 * 1024)
-  if (mb < 1) return 1
-  if (mb < 15) return 2
-  if (mb < 50) return 3
+export function getLayerTierFlex(layer: LayerProgress, maxLayerBytes: number): number {
+  const bytes = getLayerEffectiveBytes(layer)
+  if (bytes <= 0 || maxLayerBytes <= 0) return 1
+  const ratio = bytes / maxLayerBytes
+  if (ratio < 0.08) return 1
+  if (ratio < 0.25) return 2
+  if (ratio < 0.6) return 3
   return 4
 }
 

@@ -86,6 +86,22 @@ func CollectUnseenLayerInputs(layerSizes map[string]int64, seenIDs []string) []W
 	return extra
 }
 
+// ComputeMaxLayerBytes 返回全量层（含已露面层与预读字典未露面层）中最大的单层固有压缩字节数，
+// 供前端在流开局首帧起即按当前容器最大层的稳定相对比例分配格宽。
+func ComputeMaxLayerBytes(items []WeightedLayerInput) int64 {
+	var maxSz int64
+	for _, it := range items {
+		sz := it.SizeBytes
+		if it.DLTotal > sz {
+			sz = it.DLTotal
+		}
+		if sz > maxSz {
+			maxSz = sz
+		}
+	}
+	return maxSz
+}
+
 // ComputeWeightedPullProgress 按容器镜像全量层的真实完整总大小加权计算已就绪字节数、总字节数与整体百分比（0%..85%）：
 //   - 尚未产生任何实际新层下载/解压前保持 0%（避免连接握手阶段误冲进度或流开局仅到达缓存层时锁死 85%）；
 //   - 开始传输后将本地已复用层（Cached）的真实大小一并计入已就绪字节数、镜像总字节数与百分比权重，确保首页卡片进度与更新队列分层格完全一致；
@@ -324,6 +340,7 @@ func (p *ComposeStreamParser) Snapshot(rawChunk string) PullProgress {
 		CompletedLayers: completedLayers,
 		DownloadedBytes: downloadedBytes,
 		TotalBytes:      totalBytes,
+		MaxLayerBytes:   ComputeMaxLayerBytes(inputs),
 		Percent:         pct,
 		Layers:          layersOut,
 		LogChunk:        rawChunk,

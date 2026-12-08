@@ -33,8 +33,8 @@ func TestComposeStreamParser_LayerProgressAndRawANSIPreservation(t *testing.T) {
 	if p2.Layers[0].Status != "downloading" || p2.Layers[0].Percent != 50 {
 		t.Fatalf("expected downloading 50%%, got %+v", p2.Layers[0])
 	}
-	if p2.DownloadedBytes != 15_000_000 || p2.TotalBytes != 30_000_000 {
-		t.Fatalf("unexpected bytes %d / %d", p2.DownloadedBytes, p2.TotalBytes)
+	if p2.DownloadedBytes != 15_000_000 || p2.TotalBytes != 30_000_000 || p2.MaxLayerBytes != 30_000_000 {
+		t.Fatalf("unexpected bytes %d / %d (max=%d)", p2.DownloadedBytes, p2.TotalBytes, p2.MaxLayerBytes)
 	}
 	if p2.Percent <= 0 || p2.Percent >= 85 {
 		t.Fatalf("expected downloading percent between 1 and 84, got %d", p2.Percent)

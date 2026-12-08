@@ -364,6 +364,9 @@ func (a *Adapter) pullImageStreamWithSizes(
 		if p.TotalBytes > 0 {
 			lastProg.TotalBytes = p.TotalBytes
 		}
+		if p.MaxLayerBytes > lastProg.MaxLayerBytes {
+			lastProg.MaxLayerBytes = p.MaxLayerBytes
+		}
 		if len(p.Layers) > 0 {
 			lastProg.Layers = p.Layers
 		}
@@ -391,6 +394,7 @@ func (a *Adapter) pullImageStreamWithSizes(
 			CompletedLayers: lastProg.CompletedLayers,
 			DownloadedBytes: lastProg.DownloadedBytes,
 			TotalBytes:      lastProg.TotalBytes,
+			MaxLayerBytes:   lastProg.MaxLayerBytes,
 			Percent:         lastProg.Percent,
 			Layers:          lastProg.Layers,
 			LogChunk:        retryLog,
@@ -665,6 +669,7 @@ func (a *Adapter) pullImageStreamOnce(
 			CompletedLayers: completedLayers,
 			DownloadedBytes: downloadedBytes,
 			TotalBytes:      totalBytes,
+			MaxLayerBytes:   platform.ComputeMaxLayerBytes(inputs),
 			Percent:         pct,
 			Layers:          layersOut,
 			LogChunk:        logChunk,

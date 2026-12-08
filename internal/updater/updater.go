@@ -1321,6 +1321,7 @@ type jobProgressTracker struct {
 	prevCompletedLayers int
 	prevDownloadedBytes int64
 	prevTotalBytes      int64
+	prevMaxLayerBytes   int64
 	prevLayers          []platform.LayerProgress
 	lastPersist         time.Time
 }
@@ -1441,6 +1442,11 @@ func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platf
 	if p.CompletedLayers > t.prevCompletedLayers {
 		t.prevCompletedLayers = p.CompletedLayers
 	}
+	if p.MaxLayerBytes < t.prevMaxLayerBytes {
+		p.MaxLayerBytes = t.prevMaxLayerBytes
+	} else {
+		t.prevMaxLayerBytes = p.MaxLayerBytes
+	}
 	if p.Phase == "pulling" {
 		if p.DownloadedBytes < t.prevDownloadedBytes {
 			p.DownloadedBytes = t.prevDownloadedBytes
@@ -1522,6 +1528,7 @@ func (t *jobProgressTracker) succeed(j *Job, extraLogs []string) {
 		Percent:         100,
 		TotalLayers:     len(doneLayers),
 		CompletedLayers: len(doneLayers),
+		MaxLayerBytes:   t.prevMaxLayerBytes,
 		Layers:          doneLayers,
 	}
 	j.LogChunk = doneChunk
