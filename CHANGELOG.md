@@ -6,6 +6,14 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+### 问题修复
+- **谨慎更新与选择版本弹窗版本对比排版优化**：修复谨慎更新确认弹窗在版本号较长时折行悬在右下角留白错位的问题，并将谨慎更新确认弹窗与选择版本弹窗顶栏统一为应用图标、角色标识加左右对称的「当前版本 → 更新至 / 目标版本」对比布局，选择版本时实时联动展示目标镜像引用与版本号 ([`2770434`](https://github.com/kukushouhou/DKStore/commit/2770434))
+
+---
+
+### Fixes
+- **Caution Update & Version Picker Modal Layout Refinement**: Fixed long version numbers wrapping awkwardly to the bottom-right corner in the caution update confirmation modal, and unified both the caution update modal and version picker modal headers with the app icon, role badge, and side-by-side current vs. target version comparison panels ([`2770434`](https://github.com/kukushouhou/DKStore/commit/2770434))
+
 ## [v1.0.0-beta.5] - 2026-12-08
 
 ### 新功能
