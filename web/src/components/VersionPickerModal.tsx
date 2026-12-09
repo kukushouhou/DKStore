@@ -60,13 +60,17 @@ import {
   patchComposeServiceInYaml,
   type EditableServiceConfig,
 } from './configSync'
+import AppIconAvatar from './AppIconAvatar'
 import DeleteAppModal from './DeleteAppModal'
 import LockableVersionBar from './LockableVersionBar'
 import StoppedUpdateModal from './StoppedUpdateModal'
+import VersionCompareGrid, { ServiceRoleTag } from './VersionCompareGrid'
 import {
   compareNumericSegs,
   isPrereleaseTagStr,
+  isSameDisplayVersion,
   parseNumericSegs,
+  shortImageHash12,
   unwrapConcreteVersion,
 } from './versionUtils'
 
@@ -111,6 +115,7 @@ interface VersionPickerModalProps {
   subtitle: string
   service: ServiceItem | null
   app?: AppCardItem
+  iconUrl?: string
   initialTab?: 'version' | 'config'
   initialSelectedTag?: string
   onPickOnly?: (sel: VersionPickSelection) => void
@@ -322,6 +327,7 @@ function VersionPickerModalBody({
   subtitle,
   service,
   app,
+  iconUrl,
   initialTab = 'version',
   initialSelectedTag,
   onPickOnly,
@@ -1227,6 +1233,61 @@ function VersionPickerModalBody({
 
   const shortRepo = extractShortRepo(service.imageRef)
   const curVer = service.currentVersion || t.home.unknownCurrent
+  const effectiveIconUrl = iconUrl || app?.iconUrl || service.iconUrl
+  const selectedTagItem = useMemo(
+    () => allTags.find((item) => item.tag === selectedTag),
+    [allTags, selectedTag],
+  )
+  const selectedDisplayVer = useMemo(() => {
+    if (!selectedTag) return t.home.newImageDetected
+    if (selectedTagItem?.aliasOf) {
+      return `${selectedTagItem.tag} (${selectedTagItem.aliasOf})`
+    }
+    if (!selectedTagItem && selectedTag === defaultTrackTag) {
+      const candidateVer = service.targetVersion || service.currentVersion || ''
+      if (candidateVer.startsWith(`${selectedTag} (`)) {
+        return candidateVer
+      }
+    }
+    return selectedTag
+  }, [
+    defaultTrackTag,
+    selectedTag,
+    selectedTagItem,
+    service.currentVersion,
+    service.targetVersion,
+    t.home.newImageDetected,
+  ])
+  const selectedOldHash = service.currentHash || service.repoDigest
+  const selectedNewHash =
+    selectedTagItem?.digest ||
+    (selectedTag === defaultTrackTag ? service.targetHash || service.targetDigest : undefined)
+  const selectedIsSameVerRebuild = useMemo(() => {
+    if (
+      !isSameDisplayVersion(curVer, selectedDisplayVer, [
+        t.home.unknownCurrent,
+        t.home.newImageDetected,
+      ])
+    ) {
+      return false
+    }
+    const cleanOld = shortImageHash12(selectedOldHash)
+    const cleanNew = shortImageHash12(selectedNewHash)
+    if (cleanOld && cleanNew) {
+      return cleanOld !== cleanNew
+    }
+    return service.kind === 'digest_update' && selectedTag === defaultTrackTag
+  }, [
+    curVer,
+    defaultTrackTag,
+    selectedDisplayVer,
+    selectedNewHash,
+    selectedOldHash,
+    selectedTag,
+    service.kind,
+    t.home.newImageDetected,
+    t.home.unknownCurrent,
+  ])
   const exactTagExists = allTags.some((r) => r.tag === trimmedQuery)
 
   const selectPolicy = (next: ReminderPolicyMode) => {
@@ -1299,22 +1360,49 @@ function VersionPickerModalBody({
           borderBottom: `1px solid ${token.colorSplit}`,
         }}
       >
-        <Flex wrap="wrap" align="flex-start" justify="space-between" gap={12}>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <Typography.Title level={5} style={{ margin: 0 }}>
-              {(tab === 'config' ? t.versionPicker.configTitle : t.versionPicker.title).replace(
-                '{name}',
-                appName,
-              )}
-            </Typography.Title>
-            <Typography.Text
-              type="secondary"
-              style={{ fontSize: token.fontSizeSM, display: 'block', marginTop: 2 }}
-            >
-              {subtitle} · {t.versionPicker.runningNow}
-              <Typography.Text code>{curVer}</Typography.Text>
-            </Typography.Text>
-          </div>
+        <Flex wrap="wrap" align="center" justify="space-between" gap={12}>
+          <Flex align="center" gap={12} style={{ minWidth: 0, flex: 1 }}>
+            <AppIconAvatar
+              name={appName}
+              fallbackColorSeed={service.name || app?.name || appName}
+              iconUrl={effectiveIconUrl}
+              size={40}
+            />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <Flex align="center" gap={8} style={{ minWidth: 0 }}>
+                <Typography.Title
+                  level={5}
+                  ellipsis={{
+                    tooltip: (tab === 'config'
+                      ? t.versionPicker.configTitle
+                      : t.versionPicker.title
+                    ).replace('{name}', appName),
+                  }}
+                  style={{ margin: 0 }}
+                >
+                  {(tab === 'config' ? t.versionPicker.configTitle : t.versionPicker.title).replace(
+                    '{name}',
+                    appName,
+                  )}
+                </Typography.Title>
+                <ServiceRoleTag service={service} app={app} />
+              </Flex>
+              <Typography.Text
+                type="secondary"
+                ellipsis={tab === 'version' ? { tooltip: subtitle } : undefined}
+                style={{ fontSize: token.fontSizeSM, display: 'block', marginTop: 2 }}
+              >
+                {subtitle}
+                {tab === 'config' && (
+                  <>
+                    {' · '}
+                    {t.versionPicker.runningNow}
+                    <Typography.Text code>{curVer}</Typography.Text>
+                  </>
+                )}
+              </Typography.Text>
+            </div>
+          </Flex>
 
           {/* 右上角双页签切换：选择版本 | 按配置更新 */}
           {canShowConfigTab && (
@@ -1329,38 +1417,20 @@ function VersionPickerModalBody({
           )}
         </Flex>
 
-        {/* 目标镜像胶囊（仅在选择版本页签展示；按配置更新页签直接在命令/YAML中编辑） */}
+        {/* 选择版本页签：1:1 左右对称版本对比面板 */}
         {tab === 'version' && (
-          <div style={{ marginTop: 10 }}>
-            <Tag
-              variant="filled"
-              color="processing"
-              style={{
-                margin: 0,
-                padding: '3px 10px',
-                display: 'inline-flex',
-                flexWrap: 'wrap',
-                alignItems: 'baseline',
-                gap: 6,
-                maxWidth: '100%',
-                whiteSpace: 'normal',
-              }}
-            >
-              <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM, flexShrink: 0 }}>
-                {t.versionPicker.targetImage}
-              </Typography.Text>
-              <span
-                style={{
-                  fontFamily: token.fontFamilyCode,
-                  fontSize: token.fontSizeSM,
-                  fontWeight: 600,
-                  color: token.colorPrimary,
-                  wordBreak: 'break-all',
-                }}
-              >
-                {shortRepo}:{selectedTag}
-              </span>
-            </Tag>
+          <div style={{ marginTop: 12 }}>
+            <VersionCompareGrid
+              tone="primary"
+              currentLabel={t.versionPicker.currentRunningLabel}
+              currentVersion={curVer}
+              targetLabel={t.versionPicker.targetVersionLabel}
+              targetVersion={selectedDisplayVer}
+              targetExtra={selectedTag ? `${shortRepo}:${selectedTag}` : shortRepo}
+              showSameVerHelp={selectedIsSameVerRebuild}
+              oldHash={selectedOldHash}
+              newHash={selectedNewHash}
+            />
           </div>
         )}
       </div>

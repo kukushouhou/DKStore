@@ -8,6 +8,7 @@ interface SameVersionHelpIconProps {
   targetVersion?: string
   oldHash?: string
   newHash?: string
+  color?: string
 }
 
 export default function SameVersionHelpIcon({
@@ -15,6 +16,7 @@ export default function SameVersionHelpIcon({
   targetVersion,
   oldHash,
   newHash,
+  color,
 }: SameVersionHelpIconProps) {
   const { token } = theme.useToken()
   const { t } = useI18n()
@@ -65,7 +67,7 @@ export default function SameVersionHelpIcon({
         style={{
           display: 'inline-flex',
           alignItems: 'center',
-          color: token.colorTextTertiary,
+          color: color ?? token.colorTextTertiary,
           cursor: 'help',
           fontSize: 13,
           lineHeight: 1,

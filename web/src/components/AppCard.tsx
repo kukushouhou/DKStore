@@ -48,6 +48,7 @@ import {
 import ProjectUpdateModal from './ProjectUpdateModal'
 import SameVersionHelpIcon from './SameVersionHelpIcon'
 import StoppedUpdateModal from './StoppedUpdateModal'
+import VersionCompareGrid, { ServiceRoleTag } from './VersionCompareGrid'
 import VersionPickerModal from './VersionPickerModal'
 import {
   isSameDisplayVersion,
@@ -568,27 +569,9 @@ export default function AppCard({
   }
 
   // 角色标签（谨慎分组：数据库 / 消息队列 / 中间件）
-  const renderRoleBadge = (svcOverride?: ServiceItem | null) => {
-    const target = svcOverride ?? primaryService
-    if (!isCaution && !app.isDatabase && target?.category !== 'caution' && !target?.isDatabase) {
-      return null
-    }
-    const rk = target?.roleKind || app.roleKind || primaryService?.roleKind
-    let text = ''
-    if (rk === 'mq') {
-      text = t.home.roleMq
-    } else if (rk === 'middleware') {
-      text = t.home.roleMiddleware
-    } else if (app.isDatabase || rk === 'database' || target?.isDatabase) {
-      text = t.home.roleDatabase
-    }
-    if (!text) return null
-    return (
-      <Tag variant="filled" color="warning" style={{ margin: 0, flexShrink: 0 }}>
-        {text}
-      </Tag>
-    )
-  }
+  const renderRoleBadge = (svcOverride?: ServiceItem | null) => (
+    <ServiceRoleTag service={svcOverride ?? primaryService} app={app} />
+  )
 
   // 容器未运行状态标识（图标保持原色，消除“停止更新”歧义）
   const renderNotRunningBadge = () => {
@@ -1466,32 +1449,23 @@ export default function AppCard({
               isMultiContainer && cautionTargetSvc.name && cautionTargetSvc.name !== 'main'
                 ? cautionTargetSvc.name
                 : displayTitle
+            const modalCurVer = cautionTargetSvc.currentVersion || curVer
+            const modalTgtVer = cautionTargetSvc.targetVersion || tgtVer
             return (
-              <Flex
-                wrap="wrap"
-                align="center"
-                justify="space-between"
-                gap={12}
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: token.borderRadiusLG,
-                  border: `1px solid ${token.colorBorderSecondary}`,
-                  background: token.colorFillAlter,
-                }}
-              >
-                <Flex align="center" gap={10} style={{ minWidth: 180, flex: 1 }}>
+              <Flex vertical gap={12}>
+                <Flex align="center" gap={12} style={{ minWidth: 0 }}>
                   <AppIconAvatar
                     name={modalAppTitle}
                     fallbackColorSeed={cautionTargetSvc.name || app.name}
                     iconUrl={app.iconUrl || cautionTargetSvc.iconUrl}
-                    size={38}
+                    size={40}
                   />
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                    <Flex align="center" gap={8} style={{ minWidth: 0 }}>
                       <Typography.Text
                         strong
                         ellipsis={{ tooltip: modalAppTitle }}
-                        style={{ fontSize: 14.5 }}
+                        style={{ fontSize: 15 }}
                       >
                         {modalAppTitle}
                       </Typography.Text>
@@ -1501,44 +1475,22 @@ export default function AppCard({
                       <Typography.Text
                         type="secondary"
                         ellipsis={{ tooltip: subtitle }}
-                        style={{ fontSize: token.fontSizeSM, display: 'block', marginTop: 1 }}
+                        style={{ fontSize: token.fontSizeSM, display: 'block', marginTop: 2 }}
                       >
                         {subtitle}
                       </Typography.Text>
                     )}
                   </div>
                 </Flex>
-                <Space size={6} wrap style={{ marginLeft: 'auto' }}>
-                  <Tag
-                    style={{
-                      margin: 0,
-                      fontFamily: token.fontFamilyCode,
-                      wordBreak: 'break-all',
-                      whiteSpace: 'normal',
-                    }}
-                  >
-                    {cautionTargetSvc.currentVersion || curVer}
-                  </Tag>
-                  <ArrowRightOutlined style={{ fontSize: 11, color: token.colorTextTertiary }} />
-                  <Tag
-                    color="warning"
-                    style={{
-                      margin: 0,
-                      fontFamily: token.fontFamilyCode,
-                      fontWeight: 600,
-                      wordBreak: 'break-all',
-                      whiteSpace: 'normal',
-                    }}
-                  >
-                    {cautionTargetSvc.targetVersion || tgtVer}
-                  </Tag>
-                  <SameVersionHelpIcon
-                    currentVersion={cautionTargetSvc.currentVersion || curVer}
-                    targetVersion={cautionTargetSvc.targetVersion || tgtVer}
-                    oldHash={cautionTargetSvc.currentHash || cautionTargetSvc.repoDigest}
-                    newHash={cautionTargetSvc.targetHash || cautionTargetSvc.targetDigest}
-                  />
-                </Space>
+                <VersionCompareGrid
+                  tone="warning"
+                  currentLabel={t.home.cautionCurVerLabel}
+                  currentVersion={modalCurVer}
+                  targetLabel={t.home.cautionTgtVerLabel}
+                  targetVersion={modalTgtVer}
+                  oldHash={cautionTargetSvc.currentHash || cautionTargetSvc.repoDigest}
+                  newHash={cautionTargetSvc.targetHash || cautionTargetSvc.targetDigest}
+                />
               </Flex>
             )
           })()}

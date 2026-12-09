@@ -35,6 +35,7 @@ import { parseComposeServices, patchComposeServiceInYaml } from './configSync'
 import DeleteAppModal from './DeleteAppModal'
 import SameVersionHelpIcon from './SameVersionHelpIcon'
 import StoppedUpdateModal from './StoppedUpdateModal'
+import { ServiceRoleTag } from './VersionCompareGrid'
 import VersionPickerModal, { type VersionPickSelection } from './VersionPickerModal'
 import { isSameDisplayVersion, unwrapConcreteVersion } from './versionUtils'
 
@@ -450,24 +451,9 @@ function ProjectUpdateModalBody({
     await executeYamlWithOptionalPrompt()
   }
 
-  const roleBadgeForService = (svc: ServiceItem) => {
-    let label = ''
-    if (svc.roleKind === 'mq') {
-      label = t.home.roleMq
-    } else if (svc.roleKind === 'middleware') {
-      label = t.home.roleMiddleware
-    } else if (svc.isDatabase || svc.roleKind === 'database' || svc.databaseName) {
-      label = svc.databaseName
-        ? `${t.home.roleDatabase} · ${svc.databaseName}`
-        : t.home.roleDatabase
-    }
-    if (!label) return null
-    return (
-      <Tag variant="filled" color="warning" style={{ margin: 0 }}>
-        {label}
-      </Tag>
-    )
-  }
+  const roleBadgeForService = (svc: ServiceItem) => (
+    <ServiceRoleTag service={svc} includeDbName />
+  )
 
   return (
     <>
@@ -962,6 +948,7 @@ function ProjectUpdateModalBody({
         appName={pickerSvc?.name || app.name}
         subtitle={`${app.hostName}${projectTitle ? ` · ${t.home.projectSubPrefix}${projectTitle}` : ''}`}
         service={pickerSvc}
+        iconUrl={pickerSvc?.iconUrl || app.iconUrl}
         initialSelectedTag={pickerSvc ? overrides[pickerSvc.key]?.targetTag : undefined}
         onPickOnly={
           pickerSvc && isServiceUpdatable(pickerSvc)
