@@ -57,6 +57,7 @@ import {
 } from './versionUtils'
 import {
   EXTRACT_BAR_COLOR,
+  areJobLayersReadyForDisplay,
   getExtractTextColor,
   resolveJobProgressDisplay,
 } from '../utils/pullProgress'
@@ -655,12 +656,16 @@ export default function AppCard({
       return { isExtractingStage, statusLine: `${svcPrefix}${phaseText} · ${byteText}` }
     }
     const prog = activePrimaryJob.progress
-    if (!isExtractingStage && (prog?.totalLayers ?? 0) > 0) {
+    const showLayerStat =
+      !isExtractingStage &&
+      (prog?.totalLayers ?? 0) > 0 &&
+      (!(prog?.layers && prog.layers.length > 0) || areJobLayersReadyForDisplay(activePrimaryJob))
+    if (showLayerStat) {
       return {
         isExtractingStage,
         statusLine: `${svcPrefix}${phaseText} · ${t.home.layerStat
-          .replace('{done}', String(prog.completedLayers ?? 0))
-          .replace('{total}', String(prog.totalLayers ?? 0))}`,
+          .replace('{done}', String(prog!.completedLayers ?? 0))
+          .replace('{total}', String(prog!.totalLayers ?? 0))}`,
       }
     }
     return { isExtractingStage, statusLine: `${svcPrefix}${phaseText}` }

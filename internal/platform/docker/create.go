@@ -521,7 +521,11 @@ func (a *Adapter) CreateComposeProject(
 				_, runErr = lcTr.ExecComposeProjectNoStart(ctx, workDir, cfgFiles, nil, projName, pullViaCompose, false, nil, func(chunk string) {
 					emit(parser.Feed(chunk))
 				})
-				parser.Flush()
+				if runErr == nil {
+					parser.FlushEmit(emit)
+				} else {
+					parser.Flush()
+				}
 			} else {
 				_, runErr = execTr.ExecComposeProject(ctx, workDir, cfgFiles, nil, projName, pullViaCompose)
 			}
@@ -529,18 +533,30 @@ func (a *Adapter) CreateComposeProject(
 			_, runErr = optsTr.ExecComposeProjectWithOptions(ctx, workDir, cfgFiles, nil, projName, pullViaCompose, false, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
-			parser.Flush()
+			if runErr == nil {
+				parser.FlushEmit(emit)
+			} else {
+				parser.Flush()
+			}
 		} else if streamTr, ok := execTr.(transport.StreamingComposeTransport); ok {
 			_, runErr = streamTr.ExecComposeProjectStream(ctx, workDir, cfgFiles, nil, projName, false, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
-			parser.Flush()
+			if runErr == nil {
+				parser.FlushEmit(emit)
+			} else {
+				parser.Flush()
+			}
 		} else {
 			out, cErr := execTr.ExecComposeProject(ctx, workDir, cfgFiles, nil, projName, pullViaCompose)
 			runErr = cErr
 			if out != "" {
 				emit(parser.Feed(out + "\r\n"))
-				parser.Flush()
+				if runErr == nil {
+					parser.FlushEmit(emit)
+				} else {
+					parser.Flush()
+				}
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -231,6 +232,105 @@ func ComputeWeightedPullProgress(items []WeightedLayerInput) (downloadedBytes, t
 	return downloadedBytes, totalBytes, pct
 }
 
+// LayerRegistrationQuietWindow 是见到待下载新层（Pulling fs layer）后、在无 Waiting/Downloading 且无预读总层数匹配时等待同批注册行刷完的静默兜底窗口。
+const LayerRegistrationQuietWindow = 150 * time.Millisecond
+
+// CountExpectedManifestLayers 统计预读 Manifest 字典中去重后的 12 位短层 ID 数量。
+func CountExpectedManifestLayers(layerSizes map[string]int64) int {
+	if len(layerSizes) == 0 {
+		return 0
+	}
+	n := 0
+	for k, sz := range layerSizes {
+		if len(k) == 12 && sz > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// PullLayerGate 统一判定拉取流的分层切片何时已出齐可对外展示（供 Compose 流与 Docker Engine API 流共用）：
+//  1. 硬门槛：在 pulling 阶段且拉取流尚未结束前，若当前仅收到 Already exists 缓存层（尚无任何非缓存待下载层），绝不暴露半截全满绿条；
+//  2. 就绪信号（跨过硬门槛后满足任一即锁定放行）：
+//     - 信号 1：日志已进入第二阶段状态（出现 Waiting / Downloading / Verifying / Download complete / Extracting / 非缓存 Pull complete / Digest: / Status: 或阶段已离开 pulling）；
+//     - 信号 2：已露面不同层数达到预读去重层数（expectedLayers > 0 && seenCount >= expectedLayers）；
+//     - 信号 3：距离最后一个新层 ID 登记已静默超过 LayerRegistrationQuietWindow（150ms）。
+type PullLayerGate struct {
+	expectedLayers int
+	ready          bool
+	sawPhase2      bool
+	lastNewLayerAt time.Time
+}
+
+// NewPullLayerGate 创建携带预读去重层数期望的分层就绪门控器。
+func NewPullLayerGate(layerSizes map[string]int64) PullLayerGate {
+	return PullLayerGate{
+		expectedLayers: CountExpectedManifestLayers(layerSizes),
+	}
+}
+
+// Ready 返回当前分层列表是否已锁定为就绪可展示。
+func (g *PullLayerGate) Ready() bool {
+	return g != nil && g.ready
+}
+
+// OnNewLayer 记录有新的镜像层短 ID 首次在流中登记。
+func (g *PullLayerGate) OnNewLayer(now time.Time) {
+	if g != nil {
+		g.lastNewLayerAt = now
+	}
+}
+
+// MarkPhase2 记录流中已出现第一阶段登记循环之后的排队/下载/解压/完成事件。
+func (g *PullLayerGate) MarkPhase2() {
+	if g != nil {
+		g.sawPhase2 = true
+	}
+}
+
+// OnStreamEnd 在镜像拉取收尾摘要行（Digest:/Status:/Pulled）或流结束时解锁全量已登记层（兼容 100% 全缓存镜像）。
+func (g *PullLayerGate) OnStreamEnd() {
+	if g != nil {
+		g.ready = true
+	}
+}
+
+// Filter 根据当前阶段与就绪信号过滤对外暴露的 Layers：
+//   - 已就绪时返回 visible=fullLayers, pending=nil；
+//   - 已跨过硬门槛（含非缓存层）但仍在短注册窗口内时返回 visible=nil, pending=fullLayers（供 150ms 静默定时器兜底）；
+//   - 仅收到本地缓存层（未跨过硬门槛）时返回 visible=nil, pending=nil，彻底阻断 100% 假满绿快照。
+func (g *PullLayerGate) Filter(now time.Time, phase string, fullLayers []LayerProgress) (visible []LayerProgress, pending []LayerProgress, totalLayers int, completedLayers int) {
+	if len(fullLayers) == 0 {
+		return nil, nil, 0, 0
+	}
+	completed := 0
+	hasUncached := false
+	for _, l := range fullLayers {
+		if l.Status == "done" {
+			completed++
+		}
+		if !l.Cached {
+			hasUncached = true
+		}
+	}
+	if phase != "" && phase != "pulling" && phase != "precheck" {
+		g.ready = true
+	} else if !g.ready && hasUncached {
+		if g.sawPhase2 ||
+			(g.expectedLayers > 0 && len(fullLayers) >= g.expectedLayers) ||
+			(!g.lastNewLayerAt.IsZero() && now.Sub(g.lastNewLayerAt) >= LayerRegistrationQuietWindow) {
+			g.ready = true
+		}
+	}
+	if g.ready {
+		return fullLayers, nil, len(fullLayers), completed
+	}
+	if hasUncached {
+		return nil, fullLayers, 0, 0
+	}
+	return nil, nil, 0, 0
+}
+
 type composeLayerMeta struct {
 	cached    bool
 	dlCurrent int64
@@ -245,6 +345,7 @@ type ComposeStreamParser struct {
 	layers     map[string]*LayerProgress
 	meta       map[string]*composeLayerMeta
 	layerSizes map[string]int64
+	gate       PullLayerGate
 	phase      string
 	statusText string
 	fatalErr   string
@@ -261,6 +362,7 @@ func NewComposeStreamParserWithSizes(layerSizes map[string]int64) *ComposeStream
 		layers:     make(map[string]*LayerProgress),
 		meta:       make(map[string]*composeLayerMeta),
 		layerSizes: layerSizes,
+		gate:       NewPullLayerGate(layerSizes),
 		phase:      "pulling",
 		statusText: "Pulling images",
 	}
@@ -284,11 +386,21 @@ func (p *ComposeStreamParser) Feed(rawChunk string) PullProgress {
 	return p.Snapshot(rawChunk)
 }
 
-// Flush 处理流结束时残留的最后一行（若无换行符结尾）。
+// Flush 处理流结束时残留的最后一行（若无换行符结尾）并解锁已登记的全量镜像层。
 func (p *ComposeStreamParser) Flush() {
 	if p.pending != "" {
 		p.parseLine(p.pending)
 		p.pending = ""
+	}
+	p.gate.OnStreamEnd()
+}
+
+// FlushEmit 处理流结束残留行，若此前镜像层尚未对外解锁（如 100% 本地缓存镜像）则补发一次完整快照。
+func (p *ComposeStreamParser) FlushEmit(emit func(PullProgress)) {
+	wasReady := p.gate.Ready()
+	p.Flush()
+	if !wasReady && len(p.order) > 0 && emit != nil {
+		emit(p.Snapshot(""))
 	}
 }
 
@@ -299,20 +411,15 @@ func (p *ComposeStreamParser) FatalError() string {
 
 // Snapshot 生成当前进度快照并附带指定的原始 LogChunk。
 func (p *ComposeStreamParser) Snapshot(rawChunk string) PullProgress {
-	totalLayers := len(p.order)
-	completedLayers := 0
-
-	layersOut := make([]LayerProgress, 0, totalLayers)
-	inputs := make([]WeightedLayerInput, 0, totalLayers)
+	rawCount := len(p.order)
+	fullLayers := make([]LayerProgress, 0, rawCount)
+	inputs := make([]WeightedLayerInput, 0, rawCount)
 	for _, id := range p.order {
 		lp := p.layers[id]
 		if lp == nil {
 			continue
 		}
-		layersOut = append(layersOut, *lp)
-		if lp.Status == "done" {
-			completedLayers++
-		}
+		fullLayers = append(fullLayers, *lp)
 		mt := p.meta[id]
 		if mt == nil {
 			mt = &composeLayerMeta{dlCurrent: lp.Current, dlTotal: lp.Total}
@@ -333,6 +440,8 @@ func (p *ComposeStreamParser) Snapshot(rawChunk string) PullProgress {
 		pct = 90
 	}
 
+	visibleLayers, pendingLayers, totalLayers, completedLayers := p.gate.Filter(time.Now(), p.phase, fullLayers)
+
 	return PullProgress{
 		Phase:           p.phase,
 		StatusText:      p.statusText,
@@ -342,7 +451,8 @@ func (p *ComposeStreamParser) Snapshot(rawChunk string) PullProgress {
 		TotalBytes:      totalBytes,
 		MaxLayerBytes:   ComputeMaxLayerBytes(inputs),
 		Percent:         pct,
-		Layers:          layersOut,
+		Layers:          visibleLayers,
+		PendingLayers:   pendingLayers,
 		LogChunk:        rawChunk,
 	}
 }
@@ -414,20 +524,28 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 	rl := strings.ToLower(rest)
 	var status string
 	isCached := false
+	isPhase2 := false
 	switch {
-	case strings.HasPrefix(rl, "waiting"), strings.HasPrefix(rl, "pulling fs layer"):
+	case strings.HasPrefix(rl, "pulling fs layer"):
 		status = "waiting"
+	case strings.HasPrefix(rl, "waiting"):
+		status = "waiting"
+		isPhase2 = true
 	case strings.HasPrefix(rl, "downloading"):
 		status = "downloading"
+		isPhase2 = true
 	case strings.HasPrefix(rl, "verifying checksum"), strings.HasPrefix(rl, "download complete"):
 		status = "downloaded"
+		isPhase2 = true
 	case strings.HasPrefix(rl, "extracting"):
 		status = "extracting"
+		isPhase2 = true
 	case strings.HasPrefix(rl, "already exists"):
 		status = "done"
 		isCached = true
 	case strings.HasPrefix(rl, "pull complete"), strings.HasPrefix(rl, "pulled"):
 		status = "done"
+		isPhase2 = true
 	default:
 		return false
 	}
@@ -439,6 +557,10 @@ func (p *ComposeStreamParser) applyLayerUpdate(id, rest string) bool {
 		p.layers[id] = lp
 		p.meta[id] = &composeLayerMeta{dlTotal: knownSz}
 		p.order = append(p.order, id)
+		p.gate.OnNewLayer(time.Now())
+	}
+	if isPhase2 {
+		p.gate.MarkPhase2()
 	}
 	mt := p.meta[id]
 	if mt == nil {

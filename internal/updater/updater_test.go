@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kukushouhou/DKStore/internal/host"
 	"github.com/kukushouhou/DKStore/internal/i18n"
@@ -869,5 +870,69 @@ func TestTerminalLogCompactionAndLegacyCleanup(t *testing.T) {
 	}
 	if !strings.Contains(cleanedJob.Logs, "Verifying Checksum") || !strings.Contains(cleanedJob.Logs, "Download complete") {
 		t.Fatalf("expected final status lines retained in compacted legacy logs, got %q", cleanedJob.Logs)
+	}
+}
+
+func TestJobProgressTracker_QuietWindowFlushesPendingLayers(t *testing.T) {
+	ctx := context.Background()
+	up, _ := newTestUpdater(t, nil)
+
+	subCh, cancelSub := up.Subscribe()
+	defer cancelSub()
+
+	job := Job{
+		ID:             "up_quiet_timer",
+		Kind:           "upgrade",
+		HostID:         "h1",
+		HostName:       "NAS",
+		AppKey:         "h1:compose:demo",
+		AppName:        "demo",
+		ServiceKey:     "h1:compose:demo:app",
+		ServiceName:    "app",
+		Source:         "compose",
+		Status:         "running",
+		Phase:          "pulling",
+		OldImageRef:    "demo:1",
+		TargetImageRef: "demo:2",
+		StartedAt:      2000,
+	}
+	if err := up.insertJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+
+	tracker := newJobProgressTracker(up, &job)
+	tracker.handleProgress(ctx, &job, platform.PullProgress{
+		Phase:      "pulling",
+		StatusText: "bbb: waiting",
+		Percent:    0,
+		PendingLayers: []platform.LayerProgress{
+			{ID: "aaa111222333", Status: "done", Percent: 100, Cached: true},
+			{ID: "bbb444555666", Status: "waiting", Percent: 0},
+		},
+	})
+	if len(job.Progress.Layers) != 0 {
+		t.Fatalf("expected immediate frame to keep Layers hidden while pending, got %+v", job.Progress.Layers)
+	}
+
+	// 等待静默定时器（150ms）触发主动广播 1/2 分层
+	deadline := time.After(900 * time.Millisecond)
+	var unlocked *Job
+	for unlocked == nil {
+		select {
+		case ev := <-subCh:
+			if ev.ID == job.ID && len(ev.Progress.Layers) == 2 {
+				cp := ev
+				unlocked = &cp
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for 150ms quiet window to broadcast pending layers")
+		}
+	}
+	if unlocked.Progress.TotalLayers != 2 || unlocked.Progress.CompletedLayers != 1 {
+		t.Fatalf("expected 1/2 layers after quiet window flush, got %+v", unlocked.Progress)
+	}
+	tracker.succeed(&job, nil)
+	if len(job.Progress.Layers) != 2 || job.Progress.CompletedLayers != 2 {
+		t.Fatalf("expected 2/2 layers on succeed, got %+v", job.Progress)
 	}
 }

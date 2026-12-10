@@ -57,6 +57,7 @@ import {
 import HostCard from './HostCard'
 import {
   EXTRACT_BAR_COLOR,
+  areJobLayersReadyForDisplay,
   getExtractTextColor,
   resolveJobProgressDisplay,
 } from '../utils/pullProgress'
@@ -916,7 +917,13 @@ function CreateContainerModalBody({
       )
     }
 
-    const totalLayers = liveJob?.progress?.totalLayers ?? 0
+    const rawTotalLayers = liveJob?.progress?.totalLayers ?? 0
+    const totalLayers =
+      rawTotalLayers > 0 &&
+      (!(liveJob?.progress?.layers && liveJob.progress.layers.length > 0) ||
+        areJobLayersReadyForDisplay(liveJob))
+        ? rawTotalLayers
+        : 0
     const completedLayers = liveJob?.progress?.completedLayers ?? 0
     const progInfo = liveJob
       ? resolveJobProgressDisplay(liveJob, t)

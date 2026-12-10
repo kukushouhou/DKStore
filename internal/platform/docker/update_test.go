@@ -661,3 +661,59 @@ func TestPullImageStream_AutoRetriesTransientEOFAndOverwritesRetryingLine(t *tes
 		t.Fatalf("expected auto-resume notice in logs, got logs=%q", logs)
 	}
 }
+
+func TestPullImageStream_CachedPrefixNeverFlashes100Percent(t *testing.T) {
+	streamLines := strings.Join([]string{
+		`{"status":"Pulling from decolua/9router","id":"0.5.131"}`,
+		`{"status":"Already exists","id":"881fc932939e"}`,
+		`{"status":"Already exists","id":"2a9491572f6e"}`,
+		`{"status":"Already exists","id":"df11f9b3da94"}`,
+		`{"status":"Already exists","id":"071409a40254"}`,
+		`{"status":"Pulling fs layer","id":"401a0f2278eb"}`,
+		`{"status":"Pulling fs layer","id":"4f4fb700ef54"}`,
+		`{"status":"Pulling fs layer","id":"91b2382d0a83"}`,
+		`{"status":"Pulling fs layer","id":"7dd59e6ad496"}`,
+		`{"status":"Waiting","id":"7dd59e6ad496"}`,
+		`{"status":"Downloading","id":"401a0f2278eb","progressDetail":{"current":50,"total":100}}`,
+		`{"status":"Pull complete","id":"401a0f2278eb"}`,
+		`{"status":"Pull complete","id":"4f4fb700ef54"}`,
+		`{"status":"Pull complete","id":"91b2382d0a83"}`,
+		`{"status":"Pull complete","id":"7dd59e6ad496"}`,
+		`{"status":"Status: Downloaded newer image for ghcr.io/decolua/9router:0.5.131"}`,
+	}, "\n")
+
+	tr := &fakeExecTransport{
+		doHandler: func(path string) (*http.Response, error) {
+			return jsonHTTPResp(200, map[string]any{
+				"Id":          "sha256:9router05131",
+				"RepoDigests": []string{"ghcr.io/decolua/9router@sha256:3333333333333333333333333333333333333333333333333333333333333333"},
+			}), nil
+		},
+		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(strings.NewReader(streamLines)),
+			}, nil
+		},
+	}
+
+	ad := New("local", tr)
+	var events []platform.PullProgress
+	_, _, err := ad.pullImageStream(context.Background(), tr, "ghcr.io/decolua/9router:0.5.131", "", func(p platform.PullProgress) {
+		events = append(events, p)
+	})
+	if err != nil {
+		t.Fatalf("pullImageStream failed: %v", err)
+	}
+
+	// 前 5 个事件（标题 + 4 条 Already exists）及随后 4 条未刷完的 Pulling fs layer 严禁暴露半截 Layers（如 1/1、4/4 或 4/5）
+	for i := 0; i < 9; i++ {
+		if len(events[i].Layers) != 0 || events[i].TotalLayers != 0 {
+			t.Fatalf("event[%d] (%s) leaked partial layers %d/%d before registration completed", i, events[i].StatusText, events[i].CompletedLayers, events[i].TotalLayers)
+		}
+	}
+	// 第 10 个事件（Waiting，即第二阶段首个事件）一次性完整展开 4/8，绝无回缩
+	if events[9].TotalLayers != 8 || events[9].CompletedLayers != 4 || len(events[9].Layers) != 8 {
+		t.Fatalf("expected first visible layer snapshot to open cleanly at 4/8, got %d/%d", events[9].CompletedLayers, events[9].TotalLayers)
+	}
+}

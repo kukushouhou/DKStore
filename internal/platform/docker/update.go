@@ -349,6 +349,7 @@ func (a *Adapter) pullImageStreamWithSizes(
 ) (imageID, repoDigest string, err error) {
 	var layerOrder []string
 	layers := make(map[string]*layerStat)
+	gate := platform.NewPullLayerGate(layerSizes)
 	var lastProg platform.PullProgress
 	wrappedEmit := func(p platform.PullProgress) {
 		if p.Percent > lastProg.Percent {
@@ -375,7 +376,7 @@ func (a *Adapter) pullImageStreamWithSizes(
 		}
 	}
 	for attempt := 1; attempt <= maxPullStreamAttempts; attempt++ {
-		imageID, repoDigest, err = a.pullImageStreamOnce(ctx, execTr, targetRef, registryAuthB64, layerSizes, &layerOrder, layers, wrappedEmit)
+		imageID, repoDigest, err = a.pullImageStreamOnce(ctx, execTr, targetRef, registryAuthB64, layerSizes, &layerOrder, layers, &gate, wrappedEmit)
 		if err == nil {
 			return imageID, repoDigest, nil
 		}
@@ -418,6 +419,7 @@ func (a *Adapter) pullImageStreamOnce(
 	layerSizes map[string]int64,
 	layerOrder *[]string,
 	layers map[string]*layerStat,
+	gate *platform.PullLayerGate,
 	emit func(platform.PullProgress),
 ) (imageID, repoDigest string, err error) {
 	fromImg, tag := splitPullImageAndTag(targetRef)
@@ -488,6 +490,10 @@ func (a *Adapter) pullImageStreamOnce(
 				}
 				layers[ev.ID] = ls
 				*layerOrder = append(*layerOrder, ev.ID)
+				gate.OnNewLayer(time.Now())
+			}
+			if !strings.Contains(stLower, "already exists") && !strings.Contains(stLower, "pulling fs layer") {
+				gate.MarkPhase2()
 			}
 
 			switch {
@@ -617,6 +623,9 @@ func (a *Adapter) pullImageStreamOnce(
 			}
 			ls.lastRawSt = ev.Status
 		} else if ev.Status != "" {
+			if strings.HasPrefix(stLower, "digest:") || strings.HasPrefix(stLower, "status:") {
+				gate.OnStreamEnd()
+			}
 			prefix := ""
 			if prevWasOverwrite {
 				prefix = "\r\x1b[2K"
@@ -629,16 +638,12 @@ func (a *Adapter) pullImageStreamOnce(
 			}
 		}
 
-		totalLayers := len(*layerOrder)
-		completedLayers := 0
-		layersOut := make([]platform.LayerProgress, 0, totalLayers)
-		inputs := make([]platform.WeightedLayerInput, 0, totalLayers)
+		rawCount := len(*layerOrder)
+		fullLayers := make([]platform.LayerProgress, 0, rawCount)
+		inputs := make([]platform.WeightedLayerInput, 0, rawCount)
 		for _, id := range *layerOrder {
 			l := layers[id]
-			if l.done {
-				completedLayers++
-			}
-			layersOut = append(layersOut, platform.LayerProgress{
+			fullLayers = append(fullLayers, platform.LayerProgress{
 				ID:        l.id,
 				Status:    l.status,
 				Current:   l.current,
@@ -658,6 +663,8 @@ func (a *Adapter) pullImageStreamOnce(
 		}
 		inputs = append(inputs, platform.CollectUnseenLayerInputs(layerSizes, *layerOrder)...)
 
+		visibleLayers, pendingLayers, totalLayers, completedLayers := gate.Filter(time.Now(), "pulling", fullLayers)
+
 		downloadedBytes, totalBytes, pct := platform.ComputeWeightedPullProgress(inputs)
 		if strings.HasPrefix(ev.Status, "Status:") && totalLayers > 0 && completedLayers == totalLayers {
 			pct = 85
@@ -671,8 +678,49 @@ func (a *Adapter) pullImageStreamOnce(
 			TotalBytes:      totalBytes,
 			MaxLayerBytes:   platform.ComputeMaxLayerBytes(inputs),
 			Percent:         pct,
-			Layers:          layersOut,
+			Layers:          visibleLayers,
+			PendingLayers:   pendingLayers,
 			LogChunk:        logChunk,
+		})
+	}
+
+	if !gate.Ready() && len(*layerOrder) > 0 {
+		gate.OnStreamEnd()
+		rawCount := len(*layerOrder)
+		fullLayers := make([]platform.LayerProgress, 0, rawCount)
+		inputs := make([]platform.WeightedLayerInput, 0, rawCount)
+		for _, id := range *layerOrder {
+			l := layers[id]
+			fullLayers = append(fullLayers, platform.LayerProgress{
+				ID:        l.id,
+				Status:    l.status,
+				Current:   l.current,
+				Total:     l.total,
+				SizeBytes: l.sizeBytes,
+				Percent:   l.pct,
+				Cached:    l.cached,
+			})
+			inputs = append(inputs, platform.WeightedLayerInput{
+				Status:    l.status,
+				Cached:    l.cached,
+				SizeBytes: l.sizeBytes,
+				DLCurrent: l.dlCurrent,
+				DLTotal:   l.dlTotal,
+				StagePct:  l.pct,
+			})
+		}
+		visibleLayers, _, totalLayers, completedLayers := gate.Filter(time.Now(), "pulling", fullLayers)
+		downloadedBytes, totalBytes, pct := platform.ComputeWeightedPullProgress(inputs)
+		emit(platform.PullProgress{
+			Phase:           "pulling",
+			StatusText:      "Pull complete",
+			TotalLayers:     totalLayers,
+			CompletedLayers: completedLayers,
+			DownloadedBytes: downloadedBytes,
+			TotalBytes:      totalBytes,
+			MaxLayerBytes:   platform.ComputeMaxLayerBytes(inputs),
+			Percent:         pct,
+			Layers:          visibleLayers,
 		})
 	}
 
@@ -1454,7 +1502,11 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			_, runErr = lcTr.ExecComposeProjectNoStart(ctx, effectiveWorkDir, cfgFiles, envFiles, projName, pullViaCompose, removeOrphans, beforeRunningSvcs, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
-			parser.Flush()
+			if runErr == nil {
+				parser.FlushEmit(emit)
+			} else {
+				parser.Flush()
+			}
 		}
 	}
 	if runErr == nil && !handledNoStart {
@@ -1462,18 +1514,30 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			_, runErr = optsTr.ExecComposeProjectWithOptions(ctx, effectiveWorkDir, cfgFiles, envFiles, projName, pullViaCompose, removeOrphans, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
-			parser.Flush()
+			if runErr == nil {
+				parser.FlushEmit(emit)
+			} else {
+				parser.Flush()
+			}
 		} else if streamTr, ok := execTr.(transport.StreamingComposeTransport); ok {
 			_, runErr = streamTr.ExecComposeProjectStream(ctx, effectiveWorkDir, cfgFiles, envFiles, projName, removeOrphans, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
-			parser.Flush()
+			if runErr == nil {
+				parser.FlushEmit(emit)
+			} else {
+				parser.Flush()
+			}
 		} else {
 			var out string
 			out, runErr = execTr.ExecComposeProject(ctx, effectiveWorkDir, cfgFiles, envFiles, projName, pullViaCompose)
 			if out != "" {
 				emit(parser.Feed(out + "\r\n"))
-				parser.Flush()
+				if runErr == nil {
+					parser.FlushEmit(emit)
+				} else {
+					parser.Flush()
+				}
 			}
 		}
 	}

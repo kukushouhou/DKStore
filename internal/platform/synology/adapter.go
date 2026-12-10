@@ -362,7 +362,7 @@ func (a *Adapter) updateProjectService(
 			Message: biErr(buildErr) + restoreNote,
 		}
 	}
-	parser.Flush()
+	parser.FlushEmit(emit)
 
 	// build_stream 默认执行 up -d 会启动项目内全部服务；对原本未运行且未要求启动的服务恢复停止状态
 	if curDetail, gErr := a.dsmCli.GetProject(ctx, projectID); gErr == nil && curDetail != nil {
@@ -1674,7 +1674,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			Message: biErr(buildErr) + restoreNote,
 		}
 	}
-	parser.Flush()
+	parser.FlushEmit(emit)
 
 	if opts.StartAfter != nil && !*opts.StartAfter {
 		if len(beforeRunningSvcs) == 0 {

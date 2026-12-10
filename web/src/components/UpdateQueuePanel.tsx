@@ -31,6 +31,7 @@ import { resolveJobComparisonHashes } from './versionUtils'
 import {
   DOWNLOADED_SLOT_BG,
   EXTRACT_BAR_COLOR,
+  areJobLayersReadyForDisplay,
   computeMaxLayerBytes,
   formatBytes,
   getExtractTextColor,
@@ -284,7 +285,7 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
           const jobHashes = resolveJobComparisonHashes(job)
           const layers = job.progress?.layers ?? []
           const maxLayerBytes = computeMaxLayerBytes(layers, job.progress?.maxLayerBytes)
-          const showLayered = progressStyle === 'layered' && layers.length > 0
+          const showLayered = progressStyle === 'layered' && areJobLayersReadyForDisplay(job)
           const doneLayers =
             job.status === 'succeeded'
               ? layers.length
@@ -642,7 +643,60 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                     {doneLayers}/{layers.length}
                   </Typography.Text>
                 </Flex>
-              ) : job.status === 'failed' && Math.round(unifiedPct) <= 0 ? null : (
+              ) : job.status === 'failed' && Math.round(unifiedPct) <= 0 ? null : progressStyle ===
+                'layered' ? (
+                <Flex align="center" gap={8}>
+                  <div
+                    className={
+                      (job.status === 'queued' || job.status === 'running') &&
+                      Math.round(unifiedPct) <= 0
+                        ? 'dk-queue-waiting-slot'
+                        : undefined
+                    }
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: 8,
+                      borderRadius: token.borderRadiusXS,
+                      background: token.colorFillSecondary,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    {Math.round(unifiedPct) > 0 && (
+                      <div
+                        className={
+                          job.status === 'running' ? 'dk-card-progress-fill' : undefined
+                        }
+                        style={{
+                          width: `${Math.round(unifiedPct)}%`,
+                          height: '100%',
+                          borderRadius: token.borderRadiusXS,
+                          background:
+                            job.status === 'succeeded'
+                              ? token.colorSuccess
+                              : job.status === 'failed'
+                                ? token.colorError
+                                : isExtractingStage
+                                  ? EXTRACT_BAR_COLOR
+                                  : token.colorPrimary,
+                          transition: 'width 0.2s ease, background-color 0.2s ease',
+                        }}
+                      />
+                    )}
+                  </div>
+                  <Typography.Text
+                    type="secondary"
+                    style={{
+                      fontFamily: token.fontFamilyCode,
+                      fontVariantNumeric: 'tabular-nums',
+                      fontSize: 11,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {Math.round(unifiedPct)}%
+                  </Typography.Text>
+                </Flex>
+              ) : (
                 <Progress
                   size="small"
                   percent={Math.round(unifiedPct)}

@@ -155,8 +155,9 @@ type PullProgress struct {
 	TotalBytes      int64           `json:"totalBytes"`              // 已知总字节数
 	MaxLayerBytes   int64           `json:"maxLayerBytes,omitempty"` // 当前镜像（含预读字典）最大单层压缩字节数
 	Percent         int             `json:"percent"`                 // 0-100（单调递增）
-	Layers          []LayerProgress `json:"layers,omitempty"`   // 各镜像层实时状态
-	LogChunk        string          `json:"logChunk,omitempty"` // 原始终端增量输出（供 @xterm/xterm 实时渲染）
+	Layers          []LayerProgress `json:"layers,omitempty"`        // 各镜像层实时状态
+	PendingLayers   []LayerProgress `json:"-"`                       // 已跨过硬门槛但仍在短注册窗口内待齐的分层快照（供进度跟踪器静默兜底）
+	LogChunk        string          `json:"logChunk,omitempty"`      // 原始终端增量输出（供 @xterm/xterm 实时渲染）
 }
 
 // EnvVar 表示独立容器的单个环境变量键值对。

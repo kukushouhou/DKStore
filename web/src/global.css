@@ -165,6 +165,34 @@ html[data-theme='dark'] .dk-setup-right {
   animation: dk-progress-shimmer 1.35s ease-in-out infinite;
 }
 
+/* 更新队列分层进度模式在等待分层注册就绪前的 8px 等高柔和微光底槽（按亮暗主题自适应对比度） */
+.dk-queue-waiting-slot {
+  position: relative;
+  overflow: hidden;
+}
+
+.dk-queue-waiting-slot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.52) 50%,
+    transparent 100%
+  );
+  animation: dk-progress-shimmer 1.5s ease-in-out infinite;
+}
+
+html[data-theme='dark'] .dk-queue-waiting-slot::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.12) 50%,
+    transparent 100%
+  );
+}
+
 /* 版本列表行：仅在鼠标悬停或键盘聚焦该行时，紧跟版本标签后面显现「忽略 / 取消忽略」按钮 */
 .dk-ver-tag-row .dk-ver-ignore-btn {
   display: none;

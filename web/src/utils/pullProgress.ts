@@ -101,6 +101,25 @@ export function getUpdatePhaseRank(phase?: string): number {
 }
 
 /**
+ * 判断任务的分层列表是否已就绪可对外渲染分格或层计数：
+ * - 终态（succeeded / failed）或已离开拉取阶段（recreating / verifying / done）且存在层数据时直接展示；
+ * - 在 precheck / pulling 阶段，若层列表为空，或当前仅收到本地缓存层（全部 cached）且总进度仍为 0%，
+ *   说明后续待下载新层尚未从流中吐出，暂不展示分格以避免开局闪现 100% 满绿。
+ */
+export function areJobLayersReadyForDisplay(
+  job: UpdateJobItem | null | undefined,
+): boolean {
+  if (!job) return false
+  const layers = job.progress?.layers
+  if (!layers || layers.length === 0) return false
+  if (job.status === 'succeeded' || job.status === 'failed') return true
+  const phase = job.phase || job.progress?.phase
+  if (phase && phase !== 'precheck' && phase !== 'pulling') return true
+  const hasUncached = layers.some((l) => !l.cached)
+  return hasUncached || (job.progress?.percent ?? 0) > 0
+}
+
+/**
  * 判断任务是否已全部完成网络下载、进入或保持在本地解压阶段：
  * 要求存在非缓存新分包、进度已启动（>0%），且无 waiting 或未满 100% 的 downloading 分包；
  * 当全部新分包刚完成解压（全 done）但后端仍在校验摘要尚未发出 recreating 时，同样保持在「正在解压…」不跳回下载。
@@ -184,7 +203,10 @@ export function resolveJobProgressDisplay(
       const totalLayers = prog?.totalLayers ?? 0
       const dlBytes = prog?.downloadedBytes ?? 0
       const totBytes = prog?.totalBytes ?? 0
-      if (totalLayers === 0 && dlBytes === 0) {
+      const hasReadyLayers =
+        totalLayers > 0 &&
+        (!(prog?.layers && prog.layers.length > 0) || areJobLayersReadyForDisplay(job))
+      if (!hasReadyLayers && dlBytes === 0) {
         return { isExtractingStage: false, phaseText: t.home.phaseFetchingLayers, byteText: '' }
       }
       if (isExtractingStage) {

@@ -3,33 +3,39 @@ package platform
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestComposeStreamParser_LayerProgressAndRawANSIPreservation(t *testing.T) {
 	parser := NewComposeStreamParser()
 
-	// 1. ANSI 彩色与 \r 进度覆盖流：LogChunk 必须原样保留 ANSI/CR，解析器剥离 ANSI 提取镜像层进度
+	// 1. ANSI 彩色与 \r 进度覆盖流：LogChunk 必须原样保留 ANSI/CR；
+	//    仅有第一阶段登记行（Pulling fs layer + Already exists，尚无 Waiting/Downloading 且无预读总层数）时，
+	//    分层切片暂存于 PendingLayers 而不提前对外暴露，防止分块到达时格数回缩闪烁
 	chunk1 := "\x1b[1A\x1b[2K  6f837d52a1b9 Pulling fs layer\r\n  a1b2c3d4e5f6 Already exists\r\n"
 	p1 := parser.Feed(chunk1)
 	if p1.LogChunk != chunk1 {
 		t.Fatalf("LogChunk must preserve raw ANSI/CR bytes, got %q", p1.LogChunk)
 	}
-	if p1.TotalLayers != 2 || p1.CompletedLayers != 1 {
-		t.Fatalf("expected 1/2 layers completed, got %+v", p1)
+	if len(p1.Layers) != 0 || p1.TotalLayers != 0 {
+		t.Fatalf("expected visible Layers withheld before phase-2 event, got %+v", p1)
 	}
-	if len(p1.Layers) != 2 || p1.Layers[0].ID != "6f837d52a1b9" || p1.Layers[0].Status != "waiting" || p1.Layers[1].Status != "done" || !p1.Layers[1].Cached {
-		t.Fatalf("unexpected layers slice: %+v", p1.Layers)
+	if len(p1.PendingLayers) != 2 || p1.PendingLayers[0].ID != "6f837d52a1b9" || p1.PendingLayers[0].Status != "waiting" || p1.PendingLayers[1].Status != "done" || !p1.PendingLayers[1].Cached {
+		t.Fatalf("unexpected PendingLayers slice: %+v", p1.PendingLayers)
 	}
 	// 待下载层仍处于 waiting（0 字节），整体百分比必须保持在真实 0%，禁止硬编码假起步
 	if p1.Percent != 0 {
 		t.Fatalf("expected 0%% while uncached layer is still waiting, got %d", p1.Percent)
 	}
 
-	// 2. 分块截断 + \r 覆盖行解析下载字节与百分比
+	// 2. 分块截断 + \r 覆盖行解析下载字节与百分比（进入第二阶段 Downloading 后立即对外暴露完整 2 层）
 	partA := "\r\x1b[2K  6f837d52a1b9 Downloading [=========>          ]  15.00MB/"
 	parser.Feed(partA)
 	partB := "30.00MB\r"
 	p2 := parser.Feed(partB)
+	if p2.TotalLayers != 2 || p2.CompletedLayers != 1 || len(p2.Layers) != 2 || !p2.Layers[1].Cached {
+		t.Fatalf("expected 1/2 visible layers once Downloading begins, got %+v", p2)
+	}
 	if p2.Layers[0].Status != "downloading" || p2.Layers[0].Percent != 50 {
 		t.Fatalf("expected downloading 50%%, got %+v", p2.Layers[0])
 	}
@@ -132,5 +138,57 @@ func TestPortBinding_UnmarshalFlexNumberAndString(t *testing.T) {
 	}
 	if len(ports) != 1 || ports[0].HostPort != "8080" || ports[0].ContainerPort != "80" || ports[0].Protocol != "tcp" {
 		t.Fatalf("unexpected port binding: %+v", ports)
+	}
+}
+
+func TestComposeStreamParser_LayerGatePrevents100PercentCachedFlash(t *testing.T) {
+	sizes := map[string]int64{
+		"111111111111": 5_000_000,
+		"222222222222": 20_000_000,
+		"333333333333": 10_000_000,
+		"444444444444": 40_000_000,
+	}
+	parser := NewComposeStreamParserWithSizes(sizes)
+
+	// 1) 硬门槛：开局率先到达 2 层 Already exists，绝不暴露 2/2 (100%) 假满绿，也不放入 PendingLayers
+	pCached := parser.Feed(" 111111111111 Already exists\r\n 222222222222 Already exists\r\n")
+	if len(pCached.Layers) != 0 || len(pCached.PendingLayers) != 0 || pCached.TotalLayers != 0 || pCached.Percent != 0 {
+		t.Fatalf("cached-only prefix must withhold both Layers and PendingLayers, got %+v", pCached)
+	}
+
+	// 2) 第 3 层 Pulling fs layer 刚到、第 4 层尚未刷出（3 < expected 4）：暂存 PendingLayers，不提前闪出 2/3
+	pMid := parser.Feed(" 333333333333 Pulling fs layer\r\n")
+	if len(pMid.Layers) != 0 || len(pMid.PendingLayers) != 3 || pMid.TotalLayers != 0 {
+		t.Fatalf("partial registration (3/4) should stay in PendingLayers, got %+v", pMid)
+	}
+
+	// 3) 信号 2：第 4 层到达达到预读去重层数 4 -> 零延迟立即放行 2/4
+	pFull := parser.Feed(" 444444444444 Pulling fs layer\r\n")
+	if len(pFull.Layers) != 4 || pFull.TotalLayers != 4 || pFull.CompletedLayers != 2 {
+		t.Fatalf("expected immediate 2/4 unlock once seen layers match manifest count, got %+v", pFull)
+	}
+
+	// 4) 信号 3（无预读且无 Waiting 的 150ms 静默窗口兜底）与 100% 全缓存镜像流收尾放行
+	pQuiet := NewComposeStreamParser()
+	s0 := pQuiet.Feed(" aaaaaaaaaaaa Already exists\r\n bbbbbbbbbbbb Pulling fs layer\r\n")
+	if len(s0.Layers) != 0 || len(s0.PendingLayers) != 2 {
+		t.Fatalf("expected PendingLayers=2 at t=0 without Waiting, got %+v", s0)
+	}
+	time.Sleep(LayerRegistrationQuietWindow + 20*time.Millisecond)
+	s1 := pQuiet.Snapshot("")
+	if len(s1.Layers) != 2 || s1.TotalLayers != 2 || s1.CompletedLayers != 1 {
+		t.Fatalf("expected quiet window to unlock 1/2 layers, got %+v", s1)
+	}
+
+	pAllCached := NewComposeStreamParser()
+	if snap := pAllCached.Feed(" cccccccccccc Already exists\r\n dddddddddddd Already exists\r\n"); len(snap.Layers) != 0 {
+		t.Fatalf("expected 100%% cached stream withheld during pulling, got %+v", snap)
+	}
+	var flushedSnap PullProgress
+	pAllCached.FlushEmit(func(p PullProgress) {
+		flushedSnap = p
+	})
+	if len(flushedSnap.Layers) != 2 || flushedSnap.CompletedLayers != 2 || flushedSnap.TotalLayers != 2 {
+		t.Fatalf("expected FlushEmit to release 2/2 cached layers on stream completion, got %+v", flushedSnap)
 	}
 }

@@ -1319,15 +1319,20 @@ func CompactTerminalLog(raw string) string {
 
 // jobProgressTracker 维护运行中任务的单调百分比、镜像层状态快照与实时紧凑终端日志缓冲（附录 E.1 / E.3）。
 type jobProgressTracker struct {
-	svc         *Service
-	logBuf      terminalLogBuffer
-	prevPercent int
+	mu                  sync.Mutex
+	svc                 *Service
+	logBuf              terminalLogBuffer
+	prevPercent         int
 	prevPhase           string
 	prevCompletedLayers int
 	prevDownloadedBytes int64
 	prevTotalBytes      int64
 	prevMaxLayerBytes   int64
 	prevLayers          []platform.LayerProgress
+	pendingLayers       []platform.LayerProgress
+	pendingTimer        *time.Timer
+	lastSnap            Job
+	finished            bool
 	lastPersist         time.Time
 }
 
@@ -1368,7 +1373,44 @@ func newJobProgressTracker(s *Service, j *Job) *jobProgressTracker {
 		j.Logs = t.logBuf.String()
 		j.LogOffset = t.logBuf.StreamOffset()
 	}
+	t.lastSnap = *j
 	return t
+}
+
+func (t *jobProgressTracker) stopPendingTimerLocked() {
+	if t.pendingTimer != nil {
+		t.pendingTimer.Stop()
+		t.pendingTimer = nil
+	}
+}
+
+func (t *jobProgressTracker) flushPendingLayers(ctx context.Context) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pendingTimer = nil
+	if t.finished || len(t.prevLayers) > 0 || len(t.pendingLayers) == 0 {
+		return
+	}
+	t.prevLayers = cloneLayerSlice(t.pendingLayers)
+	t.pendingLayers = nil
+	done := 0
+	for _, lp := range t.prevLayers {
+		if lp.Status == "done" {
+			done++
+		}
+	}
+	if done > t.prevCompletedLayers {
+		t.prevCompletedLayers = done
+	}
+	t.lastSnap.Progress.Layers = cloneLayerSlice(t.prevLayers)
+	t.lastSnap.Progress.TotalLayers = len(t.prevLayers)
+	t.lastSnap.Progress.CompletedLayers = t.prevCompletedLayers
+	t.lastSnap.LogChunk = ""
+	if time.Since(t.lastPersist) >= 400*time.Millisecond {
+		t.svc.updateJobProgressAndLogs(ctx, t.lastSnap.ID, t.lastSnap.Progress, t.lastSnap.Logs)
+		t.lastPersist = time.Now()
+	}
+	t.svc.broadcast(t.lastSnap)
 }
 
 func formatJobHeader(j Job) string {
@@ -1414,6 +1456,12 @@ func markLayersDone(in []platform.LayerProgress) []platform.LayerProgress {
 }
 
 func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platform.PullProgress) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.finished {
+		return
+	}
+
 	// 1. 严格保持阶段与总进度百分比单调递增，禁止回退（附录 E.1）
 	if updatePhaseRank(p.Phase) < updatePhaseRank(t.prevPhase) {
 		p.Phase = t.prevPhase
@@ -1427,21 +1475,37 @@ func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platf
 	// 2. 维护镜像层状态与字节数单调保护，防止纯文本日志块或重试帧导致数值归零闪烁
 	hadExplicitLayers := len(p.Layers) > 0
 	if hadExplicitLayers {
+		t.stopPendingTimerLocked()
+		t.pendingLayers = nil
 		t.prevLayers = cloneLayerSlice(p.Layers)
-	} else if len(t.prevLayers) > 0 {
-		if p.Phase == "recreating" || p.Phase == "verifying" || p.Phase == "done" {
+	} else if p.Phase == "recreating" || p.Phase == "verifying" || p.Phase == "done" {
+		t.stopPendingTimerLocked()
+		if len(t.prevLayers) == 0 && len(t.pendingLayers) > 0 {
+			t.prevLayers = cloneLayerSlice(t.pendingLayers)
+		}
+		t.pendingLayers = nil
+		if len(t.prevLayers) > 0 {
 			t.prevLayers = markLayersDone(t.prevLayers)
 			p.Layers = cloneLayerSlice(t.prevLayers)
 			p.TotalLayers = len(t.prevLayers)
 			p.CompletedLayers = len(t.prevLayers)
-		} else {
-			p.Layers = cloneLayerSlice(t.prevLayers)
-			if p.TotalLayers == 0 {
-				p.TotalLayers = len(t.prevLayers)
-			}
-			if p.CompletedLayers < t.prevCompletedLayers {
-				p.CompletedLayers = t.prevCompletedLayers
-			}
+		}
+	} else if len(t.prevLayers) > 0 {
+		p.Layers = cloneLayerSlice(t.prevLayers)
+		if p.TotalLayers == 0 {
+			p.TotalLayers = len(t.prevLayers)
+		}
+		if p.CompletedLayers < t.prevCompletedLayers {
+			p.CompletedLayers = t.prevCompletedLayers
+		}
+	} else if len(p.PendingLayers) > 0 && p.Phase == "pulling" {
+		prevCnt := len(t.pendingLayers)
+		t.pendingLayers = cloneLayerSlice(p.PendingLayers)
+		if t.pendingTimer == nil || len(t.pendingLayers) != prevCnt {
+			t.stopPendingTimerLocked()
+			t.pendingTimer = time.AfterFunc(platform.LayerRegistrationQuietWindow, func() {
+				t.flushPendingLayers(ctx)
+			})
 		}
 	}
 	if p.CompletedLayers > t.prevCompletedLayers {
@@ -1479,11 +1543,13 @@ func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platf
 
 	progForDB := p
 	progForDB.LogChunk = ""
+	progForDB.PendingLayers = nil
 	j.Phase = p.Phase
 	j.Progress = progForDB
 	j.LogChunk = chunk
 	j.Logs = t.logBuf.String()
 	j.LogOffset = t.logBuf.StreamOffset()
+	t.lastSnap = *j
 
 	if phaseChanged || time.Since(t.lastPersist) >= 400*time.Millisecond {
 		t.svc.updateJobProgressAndLogs(ctx, j.ID, progForDB, j.Logs)
@@ -1493,6 +1559,19 @@ func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platf
 }
 
 func (t *jobProgressTracker) fail(j Job, code, msg string) {
+	t.mu.Lock()
+	t.finished = true
+	t.stopPendingTimerLocked()
+	if len(t.prevLayers) == 0 && len(t.pendingLayers) > 0 {
+		t.prevLayers = cloneLayerSlice(t.pendingLayers)
+	}
+	t.pendingLayers = nil
+	if len(j.Progress.Layers) == 0 && len(t.prevLayers) > 0 {
+		j.Progress.Layers = cloneLayerSlice(t.prevLayers)
+		j.Progress.TotalLayers = len(t.prevLayers)
+		j.Progress.CompletedLayers = t.prevCompletedLayers
+	}
+	j.Progress.PendingLayers = nil
 	hasMirror := len(j.configuredMirrors) > 0
 	diagCode := i18n.DiagnoseUpdateError(code, msg, j.Progress.DownloadedBytes, hasMirror)
 	displayErr := i18n.FormatUpdateError(i18n.ZhCN, diagCode, msg)
@@ -1510,10 +1589,19 @@ func (t *jobProgressTracker) fail(j Job, code, msg string) {
 	j.LogChunk = errChunk
 	j.Logs = t.logBuf.String()
 	j.LogOffset = t.logBuf.StreamOffset()
+	t.mu.Unlock()
 	t.svc.finishJobFailed(j, diagCode, msg, j.Logs)
 }
 
 func (t *jobProgressTracker) succeed(j *Job, extraLogs []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.finished = true
+	t.stopPendingTimerLocked()
+	if len(t.prevLayers) == 0 && len(t.pendingLayers) > 0 {
+		t.prevLayers = cloneLayerSlice(t.pendingLayers)
+	}
+	t.pendingLayers = nil
 	if len(extraLogs) > 0 && t.logBuf.Len() == 0 {
 		t.logBuf.WriteChunk(strings.Join(extraLogs, "\r\n") + "\r\n")
 	}

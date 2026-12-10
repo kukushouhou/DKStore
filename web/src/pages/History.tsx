@@ -37,6 +37,7 @@ import { useI18n } from '../i18n'
 import { mergeMonotonicJob, useUIStore } from '../store/ui'
 import {
   EXTRACT_BAR_COLOR,
+  areJobLayersReadyForDisplay,
   getExtractTextColor,
   resolveJobProgressDisplay,
 } from '../utils/pullProgress'
@@ -439,7 +440,13 @@ export default function HistoryPage() {
                         job,
                         t,
                       )
-                      const totalLayers = job.progress?.totalLayers ?? 0
+                      const rawTotalLayers = job.progress?.totalLayers ?? 0
+                      const totalLayers =
+                        rawTotalLayers > 0 &&
+                        (!(job.progress?.layers && job.progress.layers.length > 0) ||
+                          areJobLayersReadyForDisplay(job))
+                          ? rawTotalLayers
+                          : 0
                       const rightStat =
                         totalLayers > 0
                           ? `${t.home.layerStat

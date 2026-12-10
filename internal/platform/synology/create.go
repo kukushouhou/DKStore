@@ -616,7 +616,7 @@ func (a *Adapter) CreateComposeProject(
 		cancel()
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
 	}
-	parser.Flush()
+	parser.FlushEmit(emit)
 
 	if !req.StartAfter {
 		_ = a.dsmCli.StopProject(ctx, projectID)
