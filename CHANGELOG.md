@@ -7,11 +7,13 @@ All notable changes to **DKStore** are documented in this file.
 ## [开发中 / Unreleased]
 
 ### 问题修复
+- **更新队列刚开始拉取时进度条短暂显示 100% 修复**：修复更新任务刚启动、本地已有缓存分包先于待下载新分包返回时，更新队列进度条会短暂显示满格 100% 绿色或出现总分包格数回缩闪烁的问题；现统一在分层信息获取完毕前保持 `0%` 空进度槽等待，待全部分包列表就绪后一次性展开真实分层进度 ([`5dc86bf`](https://github.com/kukushouhou/DKStore/commit/5dc86bf))
 - **谨慎更新与选择版本弹窗版本对比排版优化**：修复谨慎更新确认弹窗在版本号较长时折行悬在右下角留白错位的问题，并将谨慎更新确认弹窗与选择版本弹窗顶栏统一为应用图标、角色标识加左右对称的「当前版本 → 更新至 / 目标版本」对比布局，选择版本时实时联动展示目标镜像引用与版本号 ([`2770434`](https://github.com/kukushouhou/DKStore/commit/2770434))
 
 ---
 
 ### Fixes
+- **Update Queue Progress Bar Brief 100% Flash at Task Start Fix**: Fixed the update queue progress bar briefly flashing 100% full green or shrinking its total part count at task startup when locally cached parts were reported before newly queued parts; the queue now steadily displays an empty `0%` waiting bar until the part list is ready and then expands directly into the actual layered segments ([`5dc86bf`](https://github.com/kukushouhou/DKStore/commit/5dc86bf))
 - **Caution Update & Version Picker Modal Layout Refinement**: Fixed long version numbers wrapping awkwardly to the bottom-right corner in the caution update confirmation modal, and unified both the caution update modal and version picker modal headers with the app icon, role badge, and side-by-side current vs. target version comparison panels ([`2770434`](https://github.com/kukushouhou/DKStore/commit/2770434))
 
 ## [v1.0.0-beta.5] - 2026-12-08
