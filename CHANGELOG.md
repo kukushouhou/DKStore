@@ -6,13 +6,29 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v1.0.0-beta.6] - 2026-12-14
+
+### 新功能
+- **`.env` 环境文件与本地文件一步上传**：在新增、修改及版本升级的容器配置界面提供默认收起的 `.env` 环境文件与 `env_file` 引入面板，直接显示可编辑的目标机器完整存储路径，并支持一步选择本机任意配置文件（如 `.env`、令牌文件或挂载配置）自动上传至目标机器目录并填好路径；自动识别模板中的必填变量（`${VAR:?提示}`）进行安装前提示与随机密钥生成，可视化修改变量值时同步写入 `.env` 并完整保留原始 `compose.yaml` 变量引用，后续修改配置与升级版本自动回读并保留既有 `.env` 内容 ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+- **私有镜像仓库凭证管理与安装按需引导**：支持直接粘贴完整镜像地址或拉取命令自动识别仓库类型与凭证作用范围（支持按整站仓库、命名空间或单个镜像隔离保存，同一平台下多个不同命名空间的访问令牌并存互不覆盖），并在弹窗右侧提供分步获取说明、直达官方令牌创建页与连接测试；接入多容器 Compose 项目新增、配置更新与版本升级的私有镜像拉取流程，配置过程中零打扰，点击安装或更新时若检测到私有镜像缺少凭证将自动弹窗并在保存后继续执行 ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+
 ### 问题修复
+- **带变量表达式的端口解析截断与回写破坏修复**：修复 `ports` 等映射字段中包含 `${VAR:-默认值}` 变量语法或 IPv6 地址时被按冒号错误截断（如显示为 `-3306}` 并误标为「可用」），以及在可视化界面修改端口后回写破坏原始配置或丢失宿主机绑定地址（如 `127.0.0.1`）的问题；现统一在展开变量后执行真实端口占用校验，未解析或格式无效的端口明确报错拦截 ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+- **多服务 Compose 项目默认名称推导优化**：修复导入多服务 Compose 配置时直接取首个服务名（常为 `db`、`mysql`、`redis` 等基础组件）作为默认项目名称的问题；现优先读取顶层 `name` 字段，未声明时自动跳过数据库与缓存等基础依赖服务，从主业务服务的镜像仓库名推导默认项目名称 ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+- **任务重试配置加密保存与日志敏感值脱敏修复**：修复新增与更新任务记录中可能留存明文环境参数的问题，任务重试载荷统一加密落库，并在安装与更新输出日志中自动屏蔽密码、令牌与密钥内容 ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
 - **更新队列刚开始拉取时进度条短暂显示 100% 修复**：修复更新任务刚启动、本地已有缓存分包先于待下载新分包返回时，更新队列进度条会短暂显示满格 100% 绿色或出现总分包格数回缩闪烁的问题；现统一在分层信息获取完毕前保持 `0%` 空进度槽等待，待全部分包列表就绪后一次性展开真实分层进度 ([`5dc86bf`](https://github.com/kukushouhou/DKStore/commit/5dc86bf))
 - **谨慎更新与选择版本弹窗版本对比排版优化**：修复谨慎更新确认弹窗在版本号较长时折行悬在右下角留白错位的问题，并将谨慎更新确认弹窗与选择版本弹窗顶栏统一为应用图标、角色标识加左右对称的「当前版本 → 更新至 / 目标版本」对比布局，选择版本时实时联动展示目标镜像引用与版本号 ([`2770434`](https://github.com/kukushouhou/DKStore/commit/2770434))
 
 ---
 
+### Features
+- **`.env` File Management & One-Step Local File Upload**: Added collapsible `.env` and `env_file` panels across container creation, config editing, and version update views displaying concrete editable storage paths on the target machine, with one-step local file upload (for `.env`, token files, or bind-mounted configs) that automatically uploads to the target directory and fills in the full host path; required template variables (`${VAR:?hint}`) are detected before installation with one-click random secret generation, visual edits write to `.env` while keeping `compose.yaml` variable expressions intact, and existing `.env` files are automatically loaded and preserved during subsequent edits and updates ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+- **Private Registry Credential Scopes & On-Demand Install Prompt**: Added paste-to-recognize image/registry credential setup supporting registry-wide, namespace-level, and single-image scopes so tokens from multiple namespaces on the same platform coexist without overwriting, paired with a right-hand step-by-step token guide, direct official token creation link, and connection test; integrated saved registry credentials into multi-service Compose creation, config updates, and version upgrades, staying silent during configuration and prompting on demand upon clicking Install or Update before automatically resuming ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+
 ### Fixes
+- **Port Variable Expression Truncation & Write-Back Corruption Fix**: Fixed `ports` and mount mappings containing `${VAR:-default}` expressions or IPv6 addresses being prematurely split on inner colons (e.g. rendering `-3306}` as `Available`), and fixed visual edits corrupting variable syntax or dropping host bind IPs such as `127.0.0.1`; port availability checks now run against resolved port numbers while blocking unresolved or invalid port expressions ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+- **Multi-Service Compose Default Project Name Derivation**: Fixed multi-service Compose imports defaulting the project name to the first service (often infrastructure services like `db`, `mysql`, or `redis`); project names now prefer top-level `name` and otherwise skip database/cache dependencies to derive the default name from the primary application image ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
+- **Encrypted Task Retry Payloads & Log Secret Redaction Fix**: Fixed task retry records storing plaintext environment configurations by encrypting task creation payloads at rest and redacting passwords, tokens, and secret keys in job logs ([`65efb56`](https://github.com/kukushouhou/DKStore/commit/65efb56))
 - **Update Queue Progress Bar Brief 100% Flash at Task Start Fix**: Fixed the update queue progress bar briefly flashing 100% full green or shrinking its total part count at task startup when locally cached parts were reported before newly queued parts; the queue now steadily displays an empty `0%` waiting bar until the part list is ready and then expands directly into the actual layered segments ([`5dc86bf`](https://github.com/kukushouhou/DKStore/commit/5dc86bf))
 - **Caution Update & Version Picker Modal Layout Refinement**: Fixed long version numbers wrapping awkwardly to the bottom-right corner in the caution update confirmation modal, and unified both the caution update modal and version picker modal headers with the app icon, role badge, and side-by-side current vs. target version comparison panels ([`2770434`](https://github.com/kukushouhou/DKStore/commit/2770434))
 
