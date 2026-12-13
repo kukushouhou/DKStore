@@ -310,15 +310,18 @@ func (e *ComposeServicesRemovedError) Error() string {
 	return "compose configuration removes existing services: " + strings.Join(e.RemovedServices, ", ")
 }
 
-// ComposeUpdateOptions 控制整项目 Compose 配置更新时的服务移除确认、目标配置文件路径与旧资源清理行为。
+// ComposeUpdateOptions 控制整项目 Compose 配置更新时的服务移除确认、目标配置文件路径、环境文件与旧资源清理行为。
 type ComposeUpdateOptions struct {
 	ConfirmRemoveServices bool
 	DeleteRemovedImages   bool
 	DeleteRemovedFileIDs  []string
 	LayerSizes            map[string]int64
 	MirrorPairs           []MirrorPair
+	RegistryAuths         map[string]string
 	StartAfter            *bool
 	TargetComposePath     string
+	EnvPath               string
+	EnvContent            *string
 }
 
 // SuggestedComposeDir 表示可供文件夹选择器快捷跳转的宿主机目录。
@@ -332,6 +335,8 @@ type ProjectComposeInspection struct {
 	ComposePath       string                `json:"composePath"`
 	ProjectName       string                `json:"projectName"`
 	Content           string                `json:"content"`
+	EnvPath           string                `json:"envPath,omitempty"`
+	EnvContent        string                `json:"envContent,omitempty"`
 	PathMissing       bool                  `json:"pathMissing"`
 	PathReadOnly      bool                  `json:"pathReadOnly"`
 	OrigWritable      bool                  `json:"origWritable"`
@@ -582,20 +587,24 @@ type PortCheckResult struct {
 	SelfExemptPorts []string        `json:"selfExemptPorts,omitempty"`
 }
 
-// DirCheckItem 描述目标机器上单个挂载文件夹路径的存在状态。
+// DirCheckItem 描述目标机器上单个挂载文件夹或单文件路径的存在状态。
 type DirCheckItem struct {
 	Path   string `json:"path"`
 	Exists bool   `json:"exists"`
+	IsFile bool   `json:"isFile,omitempty"`
 }
 
 // CreateProjectRequest 是新建 Compose 项目的输入参数。
 type CreateProjectRequest struct {
-	ProjectName string
-	ComposePath string
-	Content     string
-	StartAfter  bool
-	LayerSizes  map[string]int64
-	MirrorPairs []MirrorPair
+	ProjectName   string
+	ComposePath   string
+	Content       string
+	EnvPath       string
+	EnvContent    *string
+	RegistryAuths map[string]string
+	StartAfter    bool
+	LayerSizes    map[string]int64
+	MirrorPairs   []MirrorPair
 }
 
 // CreateStandaloneRequest 是新建独立单容器的输入参数。
@@ -633,4 +642,11 @@ type ContainerCreateAdapter interface {
 	Adapter
 	CreateComposeProject(ctx context.Context, req CreateProjectRequest, onProgress func(PullProgress)) (*UpdateResult, error)
 	CreateStandaloneContainer(ctx context.Context, req CreateStandaloneRequest, onProgress func(PullProgress)) (*UpdateResult, error)
+}
+
+// HostFileUploadAdapter 扩展 Adapter，支持在目标设备指定绝对路径读取与写入配置文件或用户上传文件（如 .env、令牌、证书等）。
+type HostFileUploadAdapter interface {
+	Adapter
+	ReadHostFile(ctx context.Context, filePath string) ([]byte, error)
+	WriteHostFile(ctx context.Context, filePath string, data []byte, mode uint32) error
 }

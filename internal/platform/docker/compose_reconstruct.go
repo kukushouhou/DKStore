@@ -70,6 +70,40 @@ func (a *Adapter) resolveExistingOrDefaultComposeFile(ctx context.Context, proje
 	return resolvePath(project.WorkingDir, "compose.yaml")
 }
 
+// resolveProjectEnvFileAndContent 读取项目当前生效的主 .env 文件路径与现有内容（若文件尚未创建则返回默认 <workDir>/.env 路径与空内容）。
+func (a *Adapter) resolveProjectEnvFileAndContent(ctx context.Context, project *platform.ProjectInfo, composePath string) (string, string) {
+	workDir := ""
+	if project != nil && strings.TrimSpace(project.WorkingDir) != "" {
+		workDir = normalizeComposePosixPath(project.WorkingDir)
+	}
+	if workDir == "" && composePath != "" {
+		workDir = posixDirOf(composePath)
+	}
+	var candidates []string
+	if project != nil {
+		for _, ef := range project.EnvFiles {
+			ef = strings.TrimSpace(ef)
+			if ef != "" {
+				candidates = append(candidates, resolvePath(workDir, ef))
+			}
+		}
+	}
+	defaultEnvPath := ""
+	if workDir != "" && workDir != "/" {
+		defaultEnvPath = path.Join(workDir, ".env")
+		candidates = append(candidates, defaultEnvPath)
+	}
+	for _, cand := range candidates {
+		if b, err := a.tr.ReadFile(ctx, cand); err == nil {
+			return cand, string(b)
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0], ""
+	}
+	return defaultEnvPath, ""
+}
+
 // InspectProjectComposeEdit 预检项目配置文件的存在性与读写权限；若原文件缺失或不可读，自动从当前容器运行参数反推生成等效 compose.yaml。
 func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string, project *platform.ProjectInfo) (*platform.ProjectComposeInspection, error) {
 	projName := strings.TrimSpace(appName)
@@ -104,10 +138,13 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 			if !access.Writable {
 				suggested = a.collectSuggestedComposeDirs(ctx, projName)
 			}
+			envPath, envContent := a.resolveProjectEnvFileAndContent(ctx, project, composePath)
 			return &platform.ProjectComposeInspection{
 				ComposePath:       composePath,
 				ProjectName:       projName,
 				Content:           string(b),
+				EnvPath:           envPath,
+				EnvContent:        envContent,
 				PathMissing:       false,
 				PathReadOnly:      !access.Writable,
 				OrigWritable:      access.Writable,
@@ -127,10 +164,13 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	origWritable := composePath != "" && access.Writable
 	pathReadOnly := !pathMissing && !origWritable
 
+	envPath, envContent := a.resolveProjectEnvFileAndContent(ctx, project, composePath)
 	return &platform.ProjectComposeInspection{
 		ComposePath:       composePath,
 		ProjectName:       projName,
 		Content:           reconstructed,
+		EnvPath:           envPath,
+		EnvContent:        envContent,
 		PathMissing:       pathMissing,
 		PathReadOnly:      pathReadOnly,
 		OrigWritable:      origWritable,

@@ -93,32 +93,13 @@ function extractJobStructuredError(
   return { title: fallbackTitle.replace(/[:：\s]+$/, ''), detail: raw, action: '' }
 }
 
-function extractImageRegistryDomain(imageRef?: string): string {
-  const s = (imageRef || '').trim()
-  if (!s) return 'docker.io'
-  const slash = s.indexOf('/')
-  if (slash <= 0) return 'docker.io'
-  const first = s.slice(0, slash).toLowerCase()
-  if (first.includes('.') || first.includes(':') || first === 'localhost') {
-    if (
-      first === 'index.docker.io' ||
-      first === 'registry-1.docker.io' ||
-      first === 'registry.hub.docker.com'
-    ) {
-      return 'docker.io'
-    }
-    return first
-  }
-  return 'docker.io'
-}
-
 interface AppCardProps {
   app: AppCardItem
   isChecking?: boolean
   allTags?: string[]
   activeTag?: string
   onTagClick?: (tag: string) => void
-  onOpenRegCred?: (registry?: string) => void
+  onOpenRegCred?: (imageOrRegistry?: string) => void
   onChanged: () => void
 }
 
@@ -1099,9 +1080,7 @@ export default function AppCard({
                     )}
                     {errInfo.action === 'cred' && onOpenRegCred && (
                       <Typography.Link
-                        onClick={() =>
-                          onOpenRegCred(extractImageRegistryDomain(job.targetImageRef))
-                        }
+                        onClick={() => onOpenRegCred(job.targetImageRef)}
                         style={{ fontSize: 12, fontWeight: 500, whiteSpace: 'nowrap' }}
                       >
                         {t.home.errLinkCred}

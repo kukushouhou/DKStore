@@ -5,9 +5,7 @@ import {
   Card,
   Col,
   Flex,
-  Form,
   Input,
-  List,
   Row,
   Segmented,
   Space,
@@ -22,6 +20,7 @@ import {
   CloudSyncOutlined,
   DeleteOutlined,
   DownOutlined,
+  EditOutlined,
   GithubOutlined,
   GlobalOutlined,
   KeyOutlined,
@@ -42,6 +41,9 @@ import {
 } from '../api/client'
 import MarkdownNotes from '../components/MarkdownNotes'
 import NotificationChannelsCard from '../components/NotificationChannelsCard'
+import RegistryCredentialModal, {
+  formatCredentialScopeDisplay,
+} from '../components/RegistryCredentialModal'
 import SelfUpdateSourceFields from '../components/SelfUpdateSourceFields'
 import { useI18n } from '../i18n'
 import { useUIStore, type Locale, type ThemeMode } from '../store/ui'
@@ -281,22 +283,11 @@ export default function SettingsPage() {
     }
   }, [activeJob, localSucceeded, t.selfUpdate.upgradedReloading])
 
-  const [credForm] = Form.useForm<RegistryCred>()
+  const [credModalOpen, setCredModalOpen] = useState(false)
+  const [editingCred, setEditingCred] = useState<RegistryCred | null>(null)
   const [oldPw, setOldPw] = useState('')
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
-
-  const onAddCred = async () => {
-    const vals = await credForm.validateFields()
-    try {
-      await api.saveRegCred(vals)
-      credForm.resetFields()
-      qc.invalidateQueries({ queryKey: ['regCreds'] })
-      message.success(t.settings.settingsSaved)
-    } catch (e) {
-      showApiError(e)
-    }
-  }
 
   const onUpdatePw = async () => {
     if (!oldPw || !newPw) {
@@ -917,54 +908,132 @@ export default function SettingsPage() {
             <span>{t.settings.regCredsTitle}</span>
           </Space>
         }
-      >
-        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-          <Typography.Text type="secondary">{t.settings.regCredsDesc}</Typography.Text>
-          <Form form={credForm} layout="inline" style={{ rowGap: 8 }}>
-            <Form.Item name="registry" rules={[{ required: true }]}>
-              <Input placeholder={t.settings.regDomain} />
-            </Form.Item>
-            <Form.Item name="username" rules={[{ required: true }]}>
-              <Input placeholder={t.settings.regUser} />
-            </Form.Item>
-            <Form.Item name="secret" rules={[{ required: true }]}>
-              <Input.Password placeholder={t.settings.regSecret} />
-            </Form.Item>
-            <Form.Item>
-              <Button icon={<PlusOutlined />} onClick={onAddCred}>
-                {t.settings.addCred}
-              </Button>
-            </Form.Item>
-          </Form>
-
-          <List
+        extra={
+          <Button
+            type="primary"
             size="small"
-            dataSource={credsQuery.data?.items ?? []}
-            renderItem={(item) => (
-              <List.Item
-                actions={[
+            icon={<PlusOutlined />}
+            onClick={() => {
+              setEditingCred(null)
+              setCredModalOpen(true)
+            }}
+          >
+            {t.settings.addCredBtn}
+          </Button>
+        }
+      >
+        {(credsQuery.data?.items?.length ?? 0) === 0 ? (
+          <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+            {t.settings.emptyRegCreds}
+          </Typography.Text>
+        ) : (
+          <div
+            style={{
+              borderRadius: token.borderRadius,
+              border: `1px solid ${token.colorBorderSecondary}`,
+              overflow: 'hidden',
+            }}
+          >
+            <Flex
+              align="center"
+              style={{
+                padding: '8px 14px',
+                background: token.colorFillAlter,
+                borderBottom: `1px solid ${token.colorBorderSecondary}`,
+                fontSize: 12,
+                fontWeight: 600,
+                color: token.colorTextSecondary,
+              }}
+            >
+              <span style={{ flex: 1.5, minWidth: 0 }}>{t.settings.colCredScope}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>{t.settings.colCredUser}</span>
+              <span style={{ width: 128, textAlign: 'right', flexShrink: 0 }}>
+                {t.settings.colActions}
+              </span>
+            </Flex>
+            {(credsQuery.data?.items ?? []).map((item, idx, arr) => (
+              <Flex
+                key={item.registry}
+                align="center"
+                gap={8}
+                style={{
+                  padding: '10px 14px',
+                  borderBottom:
+                    idx === arr.length - 1 ? 'none' : `1px solid ${token.colorSplit}`,
+                }}
+              >
+                <Typography.Text
+                  strong
+                  ellipsis={{ tooltip: formatCredentialScopeDisplay(item.registry) }}
+                  style={{
+                    flex: 1.5,
+                    minWidth: 0,
+                    fontFamily: token.fontFamilyCode,
+                    fontSize: 13,
+                  }}
+                >
+                  {formatCredentialScopeDisplay(item.registry)}
+                </Typography.Text>
+                <Typography.Text
+                  type="secondary"
+                  ellipsis={{ tooltip: item.username }}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontFamily: token.fontFamilyCode,
+                    fontSize: 12.5,
+                  }}
+                >
+                  {item.username}
+                </Typography.Text>
+                <Space size={4} style={{ width: 128, justifyContent: 'flex-end', flexShrink: 0 }}>
                   <Button
-                    key="del"
+                    type="text"
+                    size="small"
+                    icon={<EditOutlined />}
+                    onClick={() => {
+                      setEditingCred(item)
+                      setCredModalOpen(true)
+                    }}
+                  >
+                    {t.settings.editBtn}
+                  </Button>
+                  <Button
                     type="text"
                     danger
                     size="small"
                     icon={<DeleteOutlined />}
                     onClick={async () => {
                       await api.deleteRegCred(item.registry)
-                      qc.invalidateQueries({ queryKey: ['regCreds'] })
+                      void qc.invalidateQueries({ queryKey: ['regCreds'] })
+                      message.success(t.settings.deletedMsg)
                     }}
-                  />,
-                ]}
-              >
-                <Space>
-                  <Typography.Text strong>{item.registry}</Typography.Text>
-                  <Typography.Text type="secondary">({item.username})</Typography.Text>
+                  >
+                    {t.settings.deleteBtn}
+                  </Button>
                 </Space>
-              </List.Item>
-            )}
-          />
-        </Space>
+              </Flex>
+            ))}
+          </div>
+        )}
       </Card>
+
+      <RegistryCredentialModal
+        open={credModalOpen}
+        trigger="settings"
+        editingCred={editingCred}
+        existingCreds={credsQuery.data?.items ?? []}
+        onClose={() => {
+          setCredModalOpen(false)
+          setEditingCred(null)
+        }}
+        onSaved={() => {
+          setCredModalOpen(false)
+          setEditingCred(null)
+          void qc.invalidateQueries({ queryKey: ['regCreds'] })
+          message.success(t.settings.savedMsg)
+        }}
+      />
 
       <Card
         title={

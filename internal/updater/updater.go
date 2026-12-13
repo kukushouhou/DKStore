@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,9 +25,11 @@ import (
 	"github.com/kukushouhou/DKStore/internal/platform"
 	"github.com/kukushouhou/DKStore/internal/platform/docker"
 	"github.com/kukushouhou/DKStore/internal/registry"
+	"github.com/kukushouhou/DKStore/internal/secret"
 	"github.com/kukushouhou/DKStore/internal/store"
 	"github.com/kukushouhou/DKStore/internal/version"
 	"github.com/kukushouhou/DKStore/rules"
+	"gopkg.in/yaml.v3"
 )
 
 // Job 是对外返回与 SSE 广播的更新/回退任务模型。
@@ -67,6 +71,7 @@ type Job struct {
 	ErrorAction        string                `json:"errorAction,omitempty"`
 	rawErrorMsg        string
 	configuredMirrors  []string
+	redactSecrets      []string
 	startAfter         *bool
 	Logs               string                `json:"logs,omitempty"`
 	LogChunk           string                `json:"logChunk,omitempty"`
@@ -112,6 +117,8 @@ type ComposeUpdateRequest struct {
 	AppKey                string   `json:"appKey"`
 	Content               string   `json:"content"`
 	TargetComposePath     string   `json:"targetComposePath,omitempty"`
+	EnvPath               string   `json:"envPath,omitempty"`
+	EnvContent            *string  `json:"envContent,omitempty"`
 	ServiceKey            string   `json:"serviceKey,omitempty"`
 	PolicyMode            string   `json:"policyMode,omitempty"`
 	PolicyPrefix          string   `json:"policyPrefix,omitempty"`
@@ -159,6 +166,8 @@ type ComposeInfo struct {
 	OrigWritable      bool                           `json:"origWritable"`
 	SuggestedDirs     []platform.SuggestedComposeDir `json:"suggestedDirs,omitempty"`
 	Content           string                         `json:"content"`
+	EnvPath           string                         `json:"envPath,omitempty"`
+	EnvContent        string                         `json:"envContent,omitempty"`
 	Reason            string                         `json:"reason,omitempty"`
 	EffectiveServices []string                       `json:"effectiveServices,omitempty"`
 	ExtraFileServices []string                       `json:"extraFileServices,omitempty"`
@@ -175,6 +184,7 @@ type Service struct {
 	inv           *inventory.Service
 	reg           *registry.Client
 	ign           *ignore.Service
+	box           *secret.Box
 	onHostUpdated func(hostID string)
 
 	repairedSvcKeys []string
@@ -220,6 +230,147 @@ func (s *Service) RepairedServiceKeys() []string {
 // SetIgnore 注入忽略/版本锁定服务，用于在发起更新时一并应用用户的提醒策略。
 func (s *Service) SetIgnore(ign *ignore.Service) {
 	s.ign = ign
+}
+
+// SetCipher 注入系统主密钥盒（用于新建任务重试载荷 AES-256-GCM 密文落库）。
+func (s *Service) SetCipher(box *secret.Box) {
+	if s != nil {
+		s.box = box
+	}
+}
+
+const encPayloadPrefix = "enc:v1:"
+
+// EnsureMigrated 启动时静默把历史遗留的明文 create_payload_json 升级为密文存储。
+func (s *Service) EnsureMigrated(ctx context.Context) {
+	if s == nil || s.box == nil || s.st == nil || s.st.DB == nil {
+		return
+	}
+	rows, err := s.st.DB.QueryContext(ctx, `
+		SELECT id, create_payload_json
+		FROM update_job
+		WHERE create_payload_json IS NOT NULL
+		  AND create_payload_json <> ''
+		  AND create_payload_json NOT LIKE 'enc:v1:%'`)
+	if err != nil {
+		return
+	}
+	type item struct {
+		id, plain string
+	}
+	var pending []item
+	for rows.Next() {
+		var id, plain string
+		if rows.Scan(&id, &plain) == nil && strings.TrimSpace(plain) != "" {
+			pending = append(pending, item{id: id, plain: plain})
+		}
+	}
+	rows.Close()
+	for _, it := range pending {
+		enc := s.encryptCreatePayload(it.plain)
+		if strings.HasPrefix(enc, encPayloadPrefix) {
+			_, _ = s.st.DB.ExecContext(ctx, `UPDATE update_job SET create_payload_json=? WHERE id=?`, enc, it.id)
+		}
+	}
+}
+
+func (s *Service) encryptCreatePayload(plain string) string {
+	if plain == "" || strings.HasPrefix(plain, encPayloadPrefix) || s == nil || s.box == nil {
+		return plain
+	}
+	nonce, sealed, err := s.box.Seal([]byte(plain))
+	if err != nil {
+		return plain
+	}
+	return encPayloadPrefix + base64.StdEncoding.EncodeToString(nonce) + ":" + base64.StdEncoding.EncodeToString(sealed)
+}
+
+func (s *Service) decryptCreatePayload(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, encPayloadPrefix) {
+		return raw, nil
+	}
+	if s == nil || s.box == nil {
+		return "", errors.New("secret cipher unavailable")
+	}
+	rest := strings.TrimPrefix(trimmed, encPayloadPrefix)
+	nonceB64, cipherB64, ok := strings.Cut(rest, ":")
+	if !ok {
+		return "", errors.New("corrupted encrypted payload")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(nonceB64)
+	if err != nil {
+		return "", err
+	}
+	sealed, err := base64.StdEncoding.DecodeString(cipherB64)
+	if err != nil {
+		return "", err
+	}
+	plain, err := s.box.Open(nonce, sealed)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func redactJobText(text string, secrets []string) string {
+	if text == "" || len(secrets) == 0 {
+		return text
+	}
+	out := text
+	for _, sec := range secrets {
+		if sec != "" && strings.Contains(out, sec) {
+			out = strings.ReplaceAll(out, sec, "******")
+		}
+	}
+	return out
+}
+
+func collectEnvVarSecrets(envs []platform.EnvVar) []string {
+	pairs := make([]struct{ Key, Value string }, 0, len(envs))
+	for _, ev := range envs {
+		pairs = append(pairs, struct{ Key, Value string }{Key: ev.Key, Value: ev.Value})
+	}
+	return docker.CollectSensitiveValues("", pairs)
+}
+
+func collectComposeAndDotEnvSecrets(rawYAML string, envContent *string, envMap map[string]string) []string {
+	var dotEnv string
+	if envContent != nil {
+		dotEnv = *envContent
+	}
+	var pairs []struct{ Key, Value string }
+	for k, v := range envMap {
+		pairs = append(pairs, struct{ Key, Value string }{Key: k, Value: v})
+	}
+	var doc struct {
+		Services map[string]struct {
+			Environment any `yaml:"environment"`
+		} `yaml:"services"`
+	}
+	if yaml.Unmarshal([]byte(rawYAML), &doc) == nil {
+		for _, svc := range doc.Services {
+			switch ev := svc.Environment.(type) {
+			case []any:
+				for _, item := range ev {
+					if s, ok := item.(string); ok {
+						if k, val, has := strings.Cut(s, "="); has {
+							expVal := docker.ExpandEnv(val, envMap)
+							pairs = append(pairs, struct{ Key, Value string }{Key: k, Value: expVal})
+						}
+					}
+				}
+			case map[string]any:
+				for k, rawV := range ev {
+					if rawV != nil {
+						expVal := docker.ExpandEnv(fmt.Sprint(rawV), envMap)
+						pairs = append(pairs, struct{ Key, Value string }{Key: k, Value: expVal})
+					}
+				}
+			}
+		}
+	}
+	return docker.CollectSensitiveValues(dotEnv, pairs)
 }
 
 // SetOnHostUpdated 注入宿主机配置重建完成后的回调（用于异步任务完成后触发后台重检）。
@@ -648,6 +799,8 @@ func (s *Service) GetAppCompose(ctx context.Context, appKey string, lang i18n.La
 				OrigWritable:      insp.OrigWritable,
 				SuggestedDirs:     insp.SuggestedDirs,
 				Content:           insp.Content,
+				EnvPath:           insp.EnvPath,
+				EnvContent:        insp.EnvContent,
 				EffectiveServices: eff,
 				ExtraFileServices: insp.ExtraFileServices,
 			}, nil
@@ -688,6 +841,16 @@ func (s *Service) GetAppCompose(ctx context.Context, appKey string, lang i18n.La
 	}
 	effectiveServices = mergeUniqueStrings(effectiveServices, dbServices)
 
+	var envPath, envContent string
+	if composePath != "" {
+		envPath = path.Join(path.Dir(strings.ReplaceAll(composePath, "\\", "/")), ".env")
+		if fuAd, ok := ad.(platform.HostFileUploadAdapter); ok {
+			if b, rErr := fuAd.ReadHostFile(ctx, envPath); rErr == nil {
+				envContent = string(b)
+			}
+		}
+	}
+
 	return &ComposeInfo{
 		Key:               appKey,
 		HostID:            hostID,
@@ -699,6 +862,8 @@ func (s *Service) GetAppCompose(ctx context.Context, appKey string, lang i18n.La
 		Editable:          true,
 		OrigWritable:      true,
 		Content:           content,
+		EnvPath:           envPath,
+		EnvContent:        envContent,
 		EffectiveServices: effectiveServices,
 		ExtraFileServices: extraFileServices,
 	}, nil
@@ -834,8 +999,7 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	req.PolicyPrefix = strings.TrimSpace(req.PolicyPrefix)
 	req.SkipTargetTag = strings.TrimSpace(req.SkipTargetTag)
 
-	svcImages, err := docker.ValidateComposeYAML(req.Content)
-	if err != nil {
+	if _, err := docker.ValidateComposeYAML(req.Content); err != nil {
 		return nil, err
 	}
 	newPrimarySvcs, err := docker.ParseComposeServiceNames(req.Content)
@@ -870,6 +1034,47 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	}
 	if proj.Name == "" {
 		proj.Name = appName
+	}
+
+	var envMap map[string]string
+	if req.EnvContent != nil {
+		envMap = docker.ParseDotEnv([]byte(*req.EnvContent))
+	} else if s.hosts != nil {
+		envCandidate := strings.TrimSpace(req.EnvPath)
+		if envCandidate == "" {
+			baseCompose := strings.TrimSpace(req.TargetComposePath)
+			if baseCompose == "" && len(proj.ConfigFiles) > 0 {
+				baseCompose = proj.ConfigFiles[0]
+			}
+			if baseCompose != "" {
+				normC := strings.ReplaceAll(baseCompose, "\\", "/")
+				if strings.HasSuffix(strings.ToLower(normC), ".yaml") || strings.HasSuffix(strings.ToLower(normC), ".yml") {
+					envCandidate = path.Join(path.Dir(normC), ".env")
+				} else {
+					envCandidate = path.Join(normC, ".env")
+				}
+			} else if proj.WorkingDir != "" {
+				envCandidate = path.Join(strings.ReplaceAll(proj.WorkingDir, "\\", "/"), ".env")
+			}
+		}
+		if envCandidate != "" {
+			if ad, _, adErr := s.hosts.OpenAdapter(ctx, hostID); adErr == nil && ad != nil {
+				if fuAd, ok := ad.(platform.HostFileUploadAdapter); ok {
+					if b, rErr := fuAd.ReadHostFile(ctx, envCandidate); rErr == nil && len(b) > 0 {
+						envMap = docker.ParseDotEnv(b)
+					}
+				}
+				_ = ad.Close()
+			}
+		}
+	}
+
+	svcImages, missingReq, err := docker.ValidateComposeInterpolated(req.Content, envMap)
+	if err != nil {
+		return nil, err
+	}
+	if len(missingReq) > 0 {
+		return nil, i18n.NewEngineError(i18n.MsgComposeMissingRequired, docker.FormatMissingRequiredVars(missingReq))
 	}
 
 	// 启动异步任务前同步核对组合生效服务集合：若移除了原有服务但未显式确认，直接拒绝修改
@@ -1017,6 +1222,7 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 		RollbackRef:        rollbackRef,
 		RollbackReason:     rollbackReason,
 		RollbackReasonText: i18n.FormatRollbackReason(lang, rollbackReason),
+		redactSecrets:      collectComposeAndDotEnvSecrets(req.Content, req.EnvContent, envMap),
 		startAfter:         req.StartAfter,
 		StartedAt:          now,
 	}
@@ -1035,6 +1241,8 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 		DeleteRemovedFileIDs:  append([]string(nil), req.DeleteRemovedFileIDs...),
 		StartAfter:            req.StartAfter,
 		TargetComposePath:     strings.TrimSpace(req.TargetComposePath),
+		EnvPath:               strings.TrimSpace(req.EnvPath),
+		EnvContent:            req.EnvContent,
 	})
 	return &job, nil
 }
@@ -1159,6 +1367,7 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 	}
 	if !alreadyRunning {
 		reqCopy := cloneStandaloneConfigReq(req)
+		j.redactSecrets = collectEnvVarSecrets(reqCopy.Env)
 		go s.executeStandaloneConfigJob(j, reqCopy)
 	}
 	return &j, nil
@@ -1530,6 +1739,10 @@ func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platf
 	}
 
 	// 3. 按终端同行覆盖语义更新紧凑日志缓冲并同步 activeJobs 内存态
+	if len(j.redactSecrets) > 0 {
+		p.StatusText = redactJobText(p.StatusText, j.redactSecrets)
+		p.LogChunk = redactJobText(p.LogChunk, j.redactSecrets)
+	}
 	chunk := p.LogChunk
 	if chunk == "" && p.Phase != t.prevPhase && p.StatusText != "" {
 		chunk = fmt.Sprintf("\x1b[90m[%s]\x1b[0m %s\r\n", time.Now().Format("15:04:05"), p.StatusText)
@@ -1559,6 +1772,9 @@ func (t *jobProgressTracker) handleProgress(ctx context.Context, j *Job, p platf
 }
 
 func (t *jobProgressTracker) fail(j Job, code, msg string) {
+	if len(j.redactSecrets) > 0 {
+		msg = redactJobText(msg, j.redactSecrets)
+	}
 	t.mu.Lock()
 	t.finished = true
 	t.stopPendingTimerLocked()
@@ -1603,7 +1819,11 @@ func (t *jobProgressTracker) succeed(j *Job, extraLogs []string) {
 	}
 	t.pendingLayers = nil
 	if len(extraLogs) > 0 && t.logBuf.Len() == 0 {
-		t.logBuf.WriteChunk(strings.Join(extraLogs, "\r\n") + "\r\n")
+		joined := strings.Join(extraLogs, "\r\n") + "\r\n"
+		if len(j.redactSecrets) > 0 {
+			joined = redactJobText(joined, j.redactSecrets)
+		}
+		t.logBuf.WriteChunk(joined)
 	}
 	donePrefix := ""
 	if t.logBuf.HasUncommittedLine() {
@@ -1728,7 +1948,7 @@ func (s *Service) executeJob(j Job) {
 	var regAuth string
 	if s.reg != nil {
 		if pr, err := version.ParseImageRef(j.TargetImageRef); err == nil {
-			regAuth = s.reg.DockerAuthHeader(ctx, pr.Registry)
+			regAuth = s.reg.DockerAuthHeaderForRef(ctx, pr)
 		}
 	}
 	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)
@@ -1793,12 +2013,31 @@ func (s *Service) executeComposeJob(j Job, proj platform.ProjectInfo, newYAML st
 
 	opts.MirrorPairs = s.resolveHostMirrorPairs(ctx, j.HostID, ad)
 	j.configuredMirrors = matchingMirrorURLsForRef(opts.MirrorPairs, j.TargetImageRef)
-	if svcImgs, vErr := docker.ValidateComposeYAML(newYAML); vErr == nil && len(svcImgs) > 0 {
+	var envMap map[string]string
+	if opts.EnvContent != nil {
+		envMap = docker.ParseDotEnv([]byte(*opts.EnvContent))
+	} else if fuAd, ok := ad.(platform.HostFileUploadAdapter); ok {
+		envCand := strings.TrimSpace(opts.EnvPath)
+		if envCand == "" && proj.WorkingDir != "" {
+			envCand = path.Join(strings.ReplaceAll(proj.WorkingDir, "\\", "/"), ".env")
+		}
+		if envCand != "" {
+			if b, rErr := fuAd.ReadHostFile(ctx, envCand); rErr == nil && len(b) > 0 {
+				envMap = docker.ParseDotEnv(b)
+			}
+		}
+	}
+	if svcImgs, _, vErr := docker.ValidateComposeInterpolated(newYAML, envMap); vErr == nil && len(svcImgs) > 0 {
 		refs := make([]string, 0, len(svcImgs))
 		for _, r := range svcImgs {
-			refs = append(refs, r)
+			if strings.TrimSpace(r) != "" {
+				refs = append(refs, strings.TrimSpace(r))
+			}
 		}
 		opts.LayerSizes = s.prefetchLayerSizes(ctx, j.ServiceKey, h, refs...)
+		if s.reg != nil {
+			opts.RegistryAuths = s.reg.DockerAuthHeadersForImages(ctx, refs)
+		}
 	}
 
 	var runErr error
@@ -1944,7 +2183,7 @@ func (s *Service) executeStandaloneConfigJob(j Job, cfgReq StandaloneConfigUpdat
 	var regAuth string
 	if s.reg != nil {
 		if pr, err := version.ParseImageRef(j.TargetImageRef); err == nil {
-			regAuth = s.reg.DockerAuthHeader(ctx, pr.Registry)
+			regAuth = s.reg.DockerAuthHeaderForRef(ctx, pr)
 		}
 	}
 	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)

@@ -19,11 +19,21 @@ export interface EditableServiceConfig {
   extraHosts: string[]
   extraFlags: string[]
   cmdArgs: string[]
+  envFiles?: string[]
   envStyle?: 'list' | 'map'
   envs: ServiceEnvItem[]
   ports: ServicePortItem[]
   volumes: ServiceVolumeItem[]
   devices: ServiceDeviceItem[]
+}
+
+export interface ComposeTemplateVarInfo {
+  name: string
+  required: boolean
+  defaultValue: string
+  requiredHint: string
+  sensitive: boolean
+  usedByServices: string[]
 }
 
 export interface DiffChangedItem {
@@ -104,6 +114,7 @@ export function cloneEditableConfig(cfg: EditableServiceConfig): EditableService
     extraHosts: [...cfg.extraHosts],
     extraFlags: [...cfg.extraFlags],
     cmdArgs: [...cfg.cmdArgs],
+    envFiles: [...(cfg.envFiles ?? [])],
     envs: cfg.envs.map((e) => ({ ...e })),
     ports: cfg.ports.map((p) => ({ ...p })),
     volumes: cfg.volumes.map((v) => ({ ...v })),
@@ -184,6 +195,9 @@ export function buildDockerRunCommand(cfg: EditableServiceConfig): string {
   }
   for (const eh of cfg.extraHosts) {
     if (eh.trim()) parts.push(`--add-host ${shellQuote(eh.trim())}`)
+  }
+  for (const efPath of cfg.envFiles ?? []) {
+    if (efPath.trim()) parts.push(`--env-file ${shellQuote(efPath.trim())}`)
   }
   for (const ef of cfg.extraFlags) {
     if (ef.trim()) parts.push(ef.trim())
@@ -277,64 +291,117 @@ function tokenizeShell(raw: string): string[] {
   return tokens
 }
 
-function parsePortSpec(raw: string): ServicePortItem {
+/**
+ * 按顶层冒号切分 Compose 端口/目录/设备短语法：
+ * 自动忽略 ${...} 变量默认值/报错提示内部的冒号、[...] IPv6 方括号内部的冒号以及 Windows 盘符前缀（C:/...）。
+ */
+export function splitComposeColonFields(spec: string): string[] {
+  const s = spec.trim()
+  if (!s) return []
+  const parts: string[] = []
+  let braceDepth = 0
+  let bracketDepth = 0
+  let start = 0
+
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '$' && i + 1 < s.length && s[i + 1] === '{') {
+      braceDepth++
+      i++
+      continue
+    }
+    if (s[i] === '}' && braceDepth > 0) {
+      braceDepth--
+      continue
+    }
+    if (s[i] === '[' && braceDepth === 0) {
+      bracketDepth++
+      continue
+    }
+    if (s[i] === ']' && braceDepth === 0 && bracketDepth > 0) {
+      bracketDepth--
+      continue
+    }
+    if (s[i] === ':' && braceDepth === 0 && bracketDepth === 0) {
+      const segLen = i - start
+      if (
+        segLen === 1 &&
+        /[a-zA-Z]/.test(s[start]) &&
+        i + 1 < s.length &&
+        (s[i + 1] === '/' || s[i + 1] === '\\')
+      ) {
+        continue
+      }
+      parts.push(s.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(s.slice(start))
+  return parts
+}
+
+export function parsePortSpec(raw: string): ServicePortItem {
   let s = raw.trim().replace(/^["']|["']$/g, '')
   let protocol = 'tcp'
+  const lastBrace = s.lastIndexOf('}')
   const slashIdx = s.lastIndexOf('/')
-  if (slashIdx >= 0) {
-    protocol = s.slice(slashIdx + 1).toLowerCase() || 'tcp'
-    s = s.slice(0, slashIdx)
+  if (slashIdx > lastBrace && slashIdx >= 0) {
+    const candProto = s.slice(slashIdx + 1).trim().toLowerCase()
+    if (/^[a-z0-9_-]+$/.test(candProto)) {
+      protocol = candProto || 'tcp'
+      s = s.slice(0, slashIdx)
+    }
   }
-  const parts = s.split(':')
+  const parts = splitComposeColonFields(s)
   if (parts.length >= 3) {
     return {
-      hostIp: parts.slice(0, -2).join(':'),
-      hostPort: parts[parts.length - 2],
-      containerPort: parts[parts.length - 1],
+      hostIp: parts.slice(0, -2).join(':').trim(),
+      hostPort: parts[parts.length - 2].trim(),
+      containerPort: parts[parts.length - 1].trim(),
       protocol,
     }
   }
   if (parts.length === 2) {
-    return { hostPort: parts[0], containerPort: parts[1], protocol }
+    return { hostPort: parts[0].trim(), containerPort: parts[1].trim(), protocol }
   }
-  return { hostPort: s, containerPort: s, protocol }
+  return { hostPort: s.trim(), containerPort: s.trim(), protocol }
 }
 
-function parseVolumeSpec(raw: string): ServiceVolumeItem {
+export function parseVolumeSpec(raw: string): ServiceVolumeItem {
   const s = raw.trim().replace(/^["']|["']$/g, '')
-  const parts = s.split(':')
+  const parts = splitComposeColonFields(s)
   if (parts.length >= 3) {
-    const last = parts[parts.length - 1].toLowerCase()
-    if (last === 'ro' || last === 'rw' || last === 'z' || last === 'Z') {
+    const last = parts[parts.length - 1].trim()
+    const flags = last.toLowerCase().split(',')
+    if (flags.some((f) => f === 'ro' || f === 'rw' || f === 'z' || f === 'nocopy')) {
       return {
-        hostPath: parts.slice(0, -2).join(':'),
-        containerPath: parts[parts.length - 2],
-        mode: last === 'ro' ? 'ro' : 'rw',
+        hostPath: parts.slice(0, -2).join(':').trim(),
+        containerPath: parts[parts.length - 2].trim(),
+        mode: flags.includes('ro') ? 'ro' : 'rw',
       }
     }
   }
   if (parts.length >= 2) {
     return {
-      hostPath: parts[0],
-      containerPath: parts.slice(1).join(':'),
+      hostPath: parts[0].trim(),
+      containerPath: parts.slice(1).join(':').trim(),
       mode: 'rw',
     }
   }
   return { hostPath: '', containerPath: s, mode: 'rw' }
 }
 
-function parseDeviceSpec(raw: string): ServiceDeviceItem {
+export function parseDeviceSpec(raw: string): ServiceDeviceItem {
   const s = raw.trim().replace(/^["']|["']$/g, '')
-  const parts = s.split(':')
+  const parts = splitComposeColonFields(s)
   if (parts.length >= 3) {
     return {
-      hostPath: parts[0],
-      containerPath: parts[1],
-      permissions: parts[2],
+      hostPath: parts[0].trim(),
+      containerPath: parts[1].trim(),
+      permissions: parts[2].trim(),
     }
   }
   if (parts.length === 2) {
-    return { hostPath: parts[0], containerPath: parts[1] }
+    return { hostPath: parts[0].trim(), containerPath: parts[1].trim() }
   }
   return { hostPath: s, containerPath: s }
 }
@@ -456,6 +523,10 @@ export function parseDockerRunCommand(
       out.extraHosts.push(val)
       continue
     }
+    if ((val = readOptVal('--env-file')) !== null) {
+      out.envFiles = [...(out.envFiles ?? []), val]
+      continue
+    }
     if ((val = readOptVal('-e')) !== null || (val = readOptVal('--env')) !== null) {
       const eq = val.indexOf('=')
       if (eq >= 0) out.envs.push({ key: val.slice(0, eq), value: val.slice(eq + 1) })
@@ -509,13 +580,55 @@ function countIndent(line: string): number {
 function unquoteYamlScalar(raw: string): string {
   let s = raw.trim()
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    return s.slice(1, -1)
+    const q = s[0]
+    const inner = s.slice(1, -1)
+    return q === '"' ? inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\') : inner
   }
-  const hashIdx = s.indexOf(' #')
-  if (hashIdx >= 0) {
-    s = s.slice(0, hashIdx).trim()
+  let braceDepth = 0
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '$' && i + 1 < s.length && s[i + 1] === '{') {
+      braceDepth++
+      i++
+      continue
+    }
+    if (s[i] === '}' && braceDepth > 0) {
+      braceDepth--
+      continue
+    }
+    if (braceDepth === 0 && s[i] === '#' && i > 0 && /\s/.test(s[i - 1])) {
+      s = s.slice(0, i).trim()
+      break
+    }
   }
   return s
+}
+
+function escapeComposeLiteralDollars(val: string, preserveTemplateExpr = false): string {
+  if (!val || !val.includes('$')) return val
+  if (preserveTemplateExpr) return val
+  // 保留已转义的 $$ 以及合法的 ${VAR...} 模板引用，将裸字面量 $（如 bcrypt 哈希 $2a$12$...）转义为 $$
+  let out = ''
+  for (let i = 0; i < val.length; i++) {
+    if (val[i] !== '$') {
+      out += val[i]
+      continue
+    }
+    if (i + 1 < val.length && val[i + 1] === '$') {
+      out += '$$'
+      i++
+      continue
+    }
+    if (i + 1 < val.length && val[i + 1] === '{') {
+      const closeIdx = findMatchingComposeBrace(val, i + 1)
+      if (closeIdx > i + 2 && /^[A-Za-z_][A-Za-z0-9_]*/.test(val.slice(i + 2, closeIdx))) {
+        out += val.slice(i, closeIdx + 1)
+        i = closeIdx
+        continue
+      }
+    }
+    out += '$$'
+  }
+  return out
 }
 
 function formatYamlScalar(val: string): string {
@@ -631,6 +744,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
       extraHosts: [],
       extraFlags: [],
       cmdArgs: [],
+      envFiles: [],
       envStyle: 'list',
       envs: [],
       ports: [],
@@ -640,6 +754,46 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
 
     let curProp = ''
     let propBaseIndent = b.propIndent
+    let curObjItem: Record<string, string> | null = null
+    let curObjKind: 'ports' | 'volumes' | 'env_file' | null = null
+    let curObjIndent = -1
+
+    const flushCurObj = () => {
+      if (!curObjItem || !curObjKind) return
+      if (curObjKind === 'ports') {
+        const target = (curObjItem.target ?? '').trim()
+        const published = (curObjItem.published ?? target).trim()
+        const hostIp = (curObjItem.host_ip ?? '').trim()
+        const protocol = (curObjItem.protocol || 'tcp').trim().toLowerCase()
+        if (published || target) {
+          cfg.ports.push({
+            ...(hostIp ? { hostIp } : {}),
+            hostPort: published,
+            containerPort: target || published,
+            protocol,
+          })
+        }
+      } else if (curObjKind === 'volumes') {
+        const src = (curObjItem.source ?? '').trim()
+        const tgt = (curObjItem.target ?? '').trim()
+        const ro =
+          (curObjItem.read_only ?? '').toLowerCase() === 'true' ||
+          (curObjItem.readonly ?? '').toLowerCase() === 'true'
+        if (src || tgt) {
+          cfg.volumes.push({
+            hostPath: src,
+            containerPath: tgt,
+            mode: ro ? 'ro' : 'rw',
+          })
+        }
+      } else if (curObjKind === 'env_file') {
+        const p = (curObjItem.path ?? '').trim()
+        if (p) cfg.envFiles = [...(cfg.envFiles ?? []), p]
+      }
+      curObjItem = null
+      curObjKind = null
+      curObjIndent = -1
+    }
 
     for (let i = b.startLine; i < b.endLine; i++) {
       const raw = lines[i]
@@ -648,6 +802,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
       const ind = countIndent(raw)
 
       if (ind === b.propIndent) {
+        flushCurObj()
         curProp = ''
         const colonIdx = trimmed.indexOf(':')
         if (colonIdx < 0) continue
@@ -667,6 +822,14 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           cfg.privileged = unquoteYamlScalar(rest).toLowerCase() === 'true'
         } else if (key === 'hostname' && rest) {
           cfg.hostname = unquoteYamlScalar(rest)
+        } else if (key === 'env_file') {
+          if (rest && !rest.startsWith('#')) {
+            const singlePath = unquoteYamlScalar(rest)
+            if (singlePath) cfg.envFiles = [singlePath]
+          } else {
+            curProp = 'env_file'
+            propBaseIndent = ind
+          }
         } else if (
           key === 'environment' ||
           key === 'ports' ||
@@ -684,6 +847,19 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
       }
 
       if (ind > propBaseIndent && curProp) {
+        if (curObjItem && ind > curObjIndent && !trimmed.startsWith('-')) {
+          const col = trimmed.indexOf(':')
+          if (col > 0) {
+            const fk = unquoteYamlScalar(trimmed.slice(0, col))
+            const fv = unquoteYamlScalar(trimmed.slice(col + 1))
+            curObjItem[fk] = fv
+          }
+          continue
+        }
+        if (trimmed.startsWith('-')) {
+          flushCurObj()
+        }
+
         if (curProp === 'environment') {
           if (trimmed.startsWith('-')) {
             cfg.envStyle = 'list'
@@ -711,18 +887,42 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
               cfg.envs.push({ key: k, value: v })
             }
           }
+        } else if (curProp === 'env_file') {
+          if (trimmed.startsWith('-')) {
+            const body = trimmed.replace(/^-\s*/, '').trim()
+            if (body.startsWith('path:')) {
+              curObjKind = 'env_file'
+              curObjIndent = ind
+              curObjItem = { path: unquoteYamlScalar(body.slice(5)) }
+            } else {
+              const item = unquoteYamlScalar(body)
+              if (item) cfg.envFiles = [...(cfg.envFiles ?? []), item]
+            }
+          }
         } else if (curProp === 'ports') {
           if (trimmed.startsWith('-')) {
-            const item = unquoteYamlScalar(trimmed.replace(/^-\s*/, ''))
-            if (item && !item.includes(': ') && !item.startsWith('target:')) {
-              cfg.ports.push(parsePortSpec(item))
+            const body = trimmed.replace(/^-\s*/, '').trim()
+            const unq = unquoteYamlScalar(body)
+            const kvMatch = /^(target|published|host_ip|protocol|mode)\s*:\s*(.*)$/.exec(body)
+            if (kvMatch) {
+              curObjKind = 'ports'
+              curObjIndent = ind
+              curObjItem = { [kvMatch[1]]: unquoteYamlScalar(kvMatch[2]) }
+            } else if (unq) {
+              cfg.ports.push(parsePortSpec(unq))
             }
           }
         } else if (curProp === 'volumes') {
           if (trimmed.startsWith('-')) {
-            const item = unquoteYamlScalar(trimmed.replace(/^-\s*/, ''))
-            if (item && !item.includes(': ') && !item.startsWith('type:')) {
-              cfg.volumes.push(parseVolumeSpec(item))
+            const body = trimmed.replace(/^-\s*/, '').trim()
+            const unq = unquoteYamlScalar(body)
+            const kvMatch = /^(type|source|target|read_only|readonly)\s*:\s*(.*)$/.exec(body)
+            if (kvMatch) {
+              curObjKind = 'volumes'
+              curObjIndent = ind
+              curObjItem = { [kvMatch[1]]: unquoteYamlScalar(kvMatch[2]) }
+            } else if (unq) {
+              cfg.volumes.push(parseVolumeSpec(unq))
             }
           }
         } else if (curProp === 'devices') {
@@ -752,6 +952,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
         }
       }
     }
+    flushCurObj()
 
     return cfg
   })
@@ -898,6 +1099,19 @@ export function patchComposeServiceInYaml(
     }
   }
 
+  if (!sameJson(next.envFiles ?? [], currentParsed.envFiles ?? [])) {
+    const validEnvFiles = (next.envFiles ?? []).map((p) => p.trim()).filter(Boolean)
+    if (validEnvFiles.length === 0) {
+      applyKeyPatch(work, 'env_file', null)
+    } else {
+      const efLines = [`${pad}env_file:`]
+      for (const p of validEnvFiles) {
+        efLines.push(`${itemPad}- ${formatYamlScalar(p)}`)
+      }
+      applyKeyPatch(work, 'env_file', efLines)
+    }
+  }
+
   if (!sameJson(next.envs, currentParsed.envs)) {
     const validEnvs = next.envs.filter((e) => Boolean(e.key.trim()))
     if (validEnvs.length === 0) {
@@ -905,11 +1119,15 @@ export function patchComposeServiceInYaml(
     } else {
       const eLines = [`${pad}environment:`]
       const useMap = (currentParsed.envStyle ?? next.envStyle) === 'map'
+      const origEnvMap = new Map(currentParsed.envs.map((x) => [x.key.trim(), x.value]))
       for (const e of validEnvs) {
+        const kTrim = e.key.trim()
+        const wasOrig = origEnvMap.get(kTrim) === e.value
+        const safeVal = escapeComposeLiteralDollars(e.value, wasOrig)
         if (useMap) {
-          eLines.push(`${itemPad}${e.key.trim()}: ${formatYamlScalar(e.value)}`)
+          eLines.push(`${itemPad}${kTrim}: ${formatYamlScalar(safeVal)}`)
         } else {
-          const itemStr = `${e.key.trim()}=${e.value}`
+          const itemStr = `${kTrim}=${safeVal}`
           eLines.push(`${itemPad}- ${/[:#{}[\]]|^\s|\s$/.test(itemStr) ? `"${itemStr.replace(/"/g, '\\"')}"` : itemStr}`)
         }
       }
@@ -927,11 +1145,11 @@ export function patchComposeServiceInYaml(
         const hp = v.hostPath.trim()
         const cp = v.containerPath.trim()
         const roPart = v.mode?.toLowerCase() === 'ro' ? ':ro' : ''
-        const spec = hp ? `${hp}:${cp}${roPart}` : cp
-        vLines.push(`${itemPad}- ${spec}`)
-      }
-      applyKeyPatch(work, 'volumes', vLines)
+      const spec = hp ? `${hp}:${cp}${roPart}` : cp
+      vLines.push(`${itemPad}- ${/[:#{}[\]\s]/.test(hp) && hp.includes('${') ? `"${spec.replace(/"/g, '\\"')}"` : spec}`)
     }
+    applyKeyPatch(work, 'volumes', vLines)
+  }
   }
 
   if (!sameJson(next.devices, currentParsed.devices)) {
@@ -1073,11 +1291,19 @@ export function buildComposeYamlFromConfig(
       lines.push(`      - "${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}"`)
     }
   }
+  const validEnvFiles = (cfg.envFiles ?? []).map((p) => p.trim()).filter(Boolean)
+  if (validEnvFiles.length > 0) {
+    lines.push('    env_file:')
+    for (const p of validEnvFiles) {
+      lines.push(`      - ${formatYamlScalar(p)}`)
+    }
+  }
   const validEnvs = cfg.envs.filter((e) => e.key.trim() || e.value.trim())
   if (validEnvs.length > 0) {
     lines.push('    environment:')
     for (const e of validEnvs) {
-      const itemStr = `${e.key.trim()}=${e.value}`
+      const safeVal = escapeComposeLiteralDollars(e.value, false)
+      const itemStr = `${e.key.trim()}=${safeVal}`
       lines.push(
         `      - ${/[:#{}[\]]|^\s|\s$/.test(itemStr) ? `"${itemStr.replace(/"/g, '\\"')}"` : itemStr}`,
       )
@@ -1383,4 +1609,572 @@ export function restoreServiceChangedValues(
   }
 
   return next
+}
+
+/* ==================== .env 解析合并、Compose 变量插值与智能项目名推导 ==================== */
+
+export function isSensitiveVarName(key: string): boolean {
+  const u = key.trim().toUpperCase()
+  if (!u) return false
+  const kws = [
+    'PASSWORD',
+    'PASSWD',
+    'PWD',
+    'SECRET',
+    'TOKEN',
+    'API_KEY',
+    'APIKEY',
+    'PRIVATE_KEY',
+    'ENCRYPTION_KEY',
+    'ACCESS_KEY',
+    'CREDENTIAL',
+    'DATABASE_URL',
+    'REDIS_URL',
+    'DSN',
+  ]
+  if (kws.some((kw) => u.includes(kw))) return true
+  return u.endsWith('_KEY')
+}
+
+export function generateRandomHexSecret(varName = ''): string {
+  const u = varName.trim().toUpperCase()
+  const byteLen =
+    u.includes('PASSWORD') || u.includes('PASSWD') || u.endsWith('PWD') ? 16 : 32
+  const arr = new Uint8Array(byteLen)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(arr)
+  } else {
+    for (let i = 0; i < byteLen; i++) arr[i] = Math.floor(Math.random() * 256)
+  }
+  return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function parseSingleDotEnvVal(raw: string): string {
+  let s = raw.replace(/^[ \t]+/, '')
+  if (!s) return ''
+  if (s.startsWith("'")) {
+    const end = s.indexOf("'", 1)
+    return end >= 0 ? s.slice(1, end) : s.slice(1)
+  }
+  if (s.startsWith('"')) {
+    let out = ''
+    for (let i = 1; i < s.length; i++) {
+      const ch = s[i]
+      if (ch === '\\' && i + 1 < s.length) {
+        i++
+        const nx = s[i]
+        if (nx === 'n') out += '\n'
+        else if (nx === 'r') out += '\r'
+        else if (nx === 't') out += '\t'
+        else if (nx === '"' || nx === '\\' || nx === '$') out += nx
+        else out += '\\' + nx
+        continue
+      }
+      if (ch === '"') return out
+      out += ch
+    }
+    return out
+  }
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '#' && (i === 0 || s[i - 1] === ' ' || s[i - 1] === '\t')) {
+      s = s.slice(0, i)
+      break
+    }
+  }
+  return s.replace(/[ \t]+$/, '')
+}
+
+export function parseDotEnvText(raw: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!raw) return out
+  const clean = raw.replace(/^\uFEFF/, '')
+  for (const rawLine of clean.split(/\r?\n/)) {
+    let trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    if (trimmed.startsWith('export ') || trimmed.startsWith('export\t')) {
+      trimmed = trimmed.slice(6).trim()
+    }
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const k = trimmed.slice(0, eq).trim()
+    if (!k) continue
+    out[k] = parseSingleDotEnvVal(trimmed.slice(eq + 1))
+  }
+  return out
+}
+
+export function formatDotEnvValue(val: string): string {
+  if (!val) return ''
+  if (!/[ \t#"'$\\\r\n]/.test(val)) return val
+  if (!/['\r\n]/.test(val)) return `'${val}'`
+  return `"${val
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\$/g, '\\$')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')}"`
+}
+
+export function mergeDotEnvText(existing: string, updates: Record<string, string>): string {
+  const keys = Object.keys(updates).filter((k) => k.trim() !== '')
+  if (keys.length === 0) return existing
+  const clean = existing.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  const lines = clean.trim() ? clean.replace(/\n$/, '').split('\n') : []
+  const applied = new Set<string>()
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    let prefix = ''
+    let work = trimmed
+    if (work.startsWith('export ') || work.startsWith('export\t')) {
+      prefix = 'export '
+      work = work.slice(6).trim()
+    }
+    const eq = work.indexOf('=')
+    if (eq <= 0) continue
+    const k = work.slice(0, eq).trim()
+    if (Object.prototype.hasOwnProperty.call(updates, k)) {
+      lines[i] = `${prefix}${k}=${formatDotEnvValue(updates[k])}`
+      applied.add(k)
+    }
+  }
+
+  for (const k of keys) {
+    if (!applied.has(k)) {
+      lines.push(`${k}=${formatDotEnvValue(updates[k])}`)
+    }
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+}
+
+export function removeDotEnvKey(existing: string, targetKey: string): string {
+  const kTarget = targetKey.trim()
+  if (!existing || !kTarget) return existing
+  const clean = existing.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  const lines = clean.replace(/\n$/, '').split('\n')
+  const kept = lines.filter((line) => {
+    let trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) return true
+    if (trimmed.startsWith('export ') || trimmed.startsWith('export\t')) {
+      trimmed = trimmed.slice(6).trim()
+    }
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) return true
+    return trimmed.slice(0, eq).trim() !== kTarget
+  })
+  return kept.some((l) => l.trim() !== '') ? `${kept.join('\n')}\n` : ''
+}
+
+function findMatchingComposeBrace(s: string, openIdx: number): number {
+  let depth = 0
+  for (let i = openIdx; i < s.length; i++) {
+    if (s[i] === '$' && i + 1 < s.length && s[i + 1] === '{') {
+      depth++
+      i++
+      continue
+    }
+    if (s[i] === '{' && i === openIdx) {
+      depth++
+      continue
+    }
+    if (s[i] === '}') {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function parseBracedComposeExpr(
+  inner: string,
+): { name: string; op: string; arg: string } | null {
+  const m = /^([A-Za-z_][A-Za-z0-9_]*)(.*)$/s.exec(inner)
+  if (!m) return null
+  const name = m[1]
+  const rest = m[2]
+  if (rest === '') return { name, op: '', arg: '' }
+  for (const op of [':-', '-', ':?', '?', ':+', '+']) {
+    if (rest.startsWith(op)) {
+      return { name, op, arg: rest.slice(op.length) }
+    }
+  }
+  return null
+}
+
+/**
+ * 若字段模板由单个 ${VAR...} 控制（如 "${MYSQL_HOST_PORT:-3306}" 或 "${ENCRYPTION_KEY:?提示}"），
+ * 返回该变量绑定信息，以便可视化修改直接写入 .env 而不破坏 compose.yaml 原始引用。
+ */
+export function extractSingleVarBinding(
+  expr: string,
+): { name: string; op: string; arg: string } | null {
+  const s = expr.trim()
+  if (!s.startsWith('${') || !s.endsWith('}')) return null
+  if (findMatchingComposeBrace(s, 1) !== s.length - 1) return null
+  return parseBracedComposeExpr(s.slice(2, -1))
+}
+
+export function expandComposeValue(
+  input: string,
+  envMap: Record<string, string>,
+): {
+  value: string
+  missingRequired: { name: string; hint: string }[]
+  unresolvedVars: string[]
+} {
+  if (!input || !input.includes('$')) {
+    return { value: input, missingRequired: [], unresolvedVars: [] }
+  }
+  const missingRequired: { name: string; hint: string }[] = []
+  const seenMissing = new Set<string>()
+  const unresolvedVars: string[] = []
+  const seenUnres = new Set<string>()
+
+  const addMissing = (name: string, hint: string) => {
+    if (!seenMissing.has(name)) {
+      seenMissing.add(name)
+      missingRequired.push({ name, hint: hint.trim() })
+    }
+  }
+  const addUnres = (name: string) => {
+    if (!seenUnres.has(name)) {
+      seenUnres.add(name)
+      unresolvedVars.push(name)
+    }
+  }
+
+  const evalStr = (s: string): string => {
+    let out = ''
+    let i = 0
+    while (i < s.length) {
+      if (s[i] !== '$') {
+        out += s[i++]
+        continue
+      }
+      if (i + 1 >= s.length) {
+        out += '$'
+        i++
+        continue
+      }
+      const nx = s[i + 1]
+      if (nx === '$') {
+        out += '$'
+        i += 2
+        continue
+      }
+      if (nx === '{') {
+        const end = findMatchingComposeBrace(s, i + 1)
+        if (end < 0) {
+          out += s[i++]
+          continue
+        }
+        const parsed = parseBracedComposeExpr(s.slice(i + 2, end))
+        if (!parsed) {
+          out += s.slice(i, end + 1)
+          i = end + 1
+          continue
+        }
+        const isSet = Object.prototype.hasOwnProperty.call(envMap, parsed.name)
+        const val = isSet ? envMap[parsed.name] : ''
+        switch (parsed.op) {
+          case ':-':
+            out += isSet && val !== '' ? val : evalStr(parsed.arg)
+            break
+          case '-':
+            out += isSet ? val : evalStr(parsed.arg)
+            break
+          case ':?':
+            if (isSet && val !== '') out += val
+            else addMissing(parsed.name, evalStr(parsed.arg))
+            break
+          case '?':
+            if (isSet) out += val
+            else addMissing(parsed.name, evalStr(parsed.arg))
+            break
+          case ':+':
+            out += isSet && val !== '' ? evalStr(parsed.arg) : ''
+            break
+          case '+':
+            out += isSet ? evalStr(parsed.arg) : ''
+            break
+          default:
+            if (!isSet) addUnres(parsed.name)
+            out += val
+            break
+        }
+        i = end + 1
+        continue
+      }
+      if (/[A-Za-z_]/.test(nx)) {
+        let j = i + 2
+        while (j < s.length && /[A-Za-z0-9_]/.test(s[j])) j++
+        const name = s.slice(i + 1, j)
+        if (!Object.prototype.hasOwnProperty.call(envMap, name)) {
+          addUnres(name)
+        }
+        out += envMap[name] ?? ''
+        i = j
+        continue
+      }
+      out += '$'
+      i++
+    }
+    return out
+  }
+
+  const value = evalStr(input)
+  return { value, missingRequired, unresolvedVars }
+}
+
+/**
+ * 扫描 Compose YAML 中引用的全部项目级变量（${VAR} / ${VAR:-def} / ${VAR:?hint} / $VAR），
+ * 自动归并默认值、必填报错提示、敏感标记与引用该变量的服务列表。
+ */
+export function scanComposeTemplateVars(yamlContent: string): ComposeTemplateVarInfo[] {
+  if (!yamlContent || !yamlContent.includes('$')) return []
+  const lines = yamlContent.split(/\r?\n/)
+  const blocks = locateComposeServiceBlocks(lines)
+  const map = new Map<string, ComposeTemplateVarInfo>()
+
+  const recordVar = (
+    name: string,
+    op: string,
+    arg: string,
+    svcName: string,
+  ) => {
+    let info = map.get(name)
+    if (!info) {
+      info = {
+        name,
+        required: false,
+        defaultValue: '',
+        requiredHint: '',
+        sensitive: isSensitiveVarName(name),
+        usedByServices: [],
+      }
+      map.set(name, info)
+    }
+    if (svcName && !info.usedByServices.includes(svcName)) {
+      info.usedByServices.push(svcName)
+    }
+    if (op === ':?' || op === '?') {
+      info.required = true
+      if (arg.trim() && !info.requiredHint) {
+        info.requiredHint = arg.trim()
+      }
+    } else if ((op === ':-' || op === '-') && info.defaultValue === '' && arg !== '') {
+      info.defaultValue = arg
+    }
+  }
+
+  const scanStr = (s: string, svcName: string) => {
+    let i = 0
+    while (i < s.length) {
+      if (s[i] !== '$') {
+        i++
+        continue
+      }
+      if (i + 1 >= s.length) break
+      const nx = s[i + 1]
+      if (nx === '$') {
+        i += 2
+        continue
+      }
+      if (nx === '{') {
+        const end = findMatchingComposeBrace(s, i + 1)
+        if (end < 0) {
+          i++
+          continue
+        }
+        const parsed = parseBracedComposeExpr(s.slice(i + 2, end))
+        if (parsed) {
+          recordVar(parsed.name, parsed.op, parsed.arg, svcName)
+          if (parsed.arg.includes('$')) {
+            scanStr(parsed.arg, svcName)
+          }
+        }
+        i = end + 1
+        continue
+      }
+      if (/[A-Za-z_]/.test(nx)) {
+        let j = i + 2
+        while (j < s.length && /[A-Za-z0-9_]/.test(s[j])) j++
+        recordVar(s.slice(i + 1, j), '', '', svcName)
+        i = j
+        continue
+      }
+      i++
+    }
+  }
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const raw = lines[lineIdx]
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('$')) continue
+    // 剥离行尾不在引号和 ${...} 内的注释
+    const cleanLine = unquoteYamlScalar(trimmed)
+    const blk = blocks.find((b) => lineIdx >= b.startLine && lineIdx < b.endLine)
+    scanStr(cleanLine, blk?.name ?? '')
+  }
+
+  return Array.from(map.values())
+}
+
+export function resolveComposeServiceImages(
+  yamlContent: string,
+  envMap: Record<string, string>,
+): string[] {
+  const svcs = parseComposeServices(yamlContent)
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const s of svcs) {
+    if (!s.image.trim()) continue
+    const resolved = expandComposeValue(s.image.trim(), envMap).value.trim()
+    if (resolved && !resolved.includes('${') && !seen.has(resolved)) {
+      seen.add(resolved)
+      out.push(resolved)
+    }
+  }
+  return out
+}
+
+const INFRA_SERVICE_TOKENS = new Set([
+  'db',
+  'database',
+  'mysql',
+  'mariadb',
+  'percona',
+  'postgres',
+  'postgresql',
+  'postgis',
+  'pgvector',
+  'redis',
+  'valkey',
+  'keydb',
+  'dragonfly',
+  'memcached',
+  'mongo',
+  'mongodb',
+  'etcd',
+  'rabbitmq',
+  'kafka',
+  'zookeeper',
+  'nats',
+  'mosquitto',
+  'emqx',
+  'minio',
+  'clickhouse',
+  'influxdb',
+  'elasticsearch',
+  'opensearch',
+  'meilisearch',
+  'qdrant',
+  'milvus',
+  'traefik',
+  'caddy',
+  'watchtower',
+  'cloudflared',
+  'init',
+  'migration',
+  'migrate',
+])
+
+const GENERIC_SERVICE_NAMES = new Set([
+  'app',
+  'web',
+  'server',
+  'backend',
+  'api',
+  'frontend',
+  'main',
+  'service',
+  'worker',
+  'docker',
+  'container',
+])
+
+function extractCleanLeafFromImage(imageRef: string): string {
+  const clean = imageRef.trim().split('@')[0]
+  if (!clean) return ''
+  const lastSlash = clean.lastIndexOf('/')
+  const colonIdx = clean.indexOf(':', lastSlash + 1)
+  const repo = (colonIdx > 0 ? clean.slice(0, colonIdx) : clean)
+    .replace(/^(?:docker\.io|index\.docker\.io|ghcr\.io|lscr\.io|quay\.io|gcr\.io|mcr\.microsoft\.com)\//i, '')
+    .replace(/^library\//i, '')
+  const segs = repo.split('/').filter(Boolean)
+  let cand = segs[segs.length - 1] || ''
+  if (segs.length >= 2 && GENERIC_SERVICE_NAMES.has(cand.toLowerCase())) {
+    const parent = segs[segs.length - 2]
+    if (parent && !['linuxserver', 'bitnami', 'official'].includes(parent.toLowerCase())) {
+      cand = parent
+    }
+  }
+  return cand
+    .replace(/[^a-zA-Z0-9_.-]+/g, '-')
+    .replace(/^[^a-zA-Z0-9]+/, '')
+    .replace(/-+/g, '-')
+}
+
+function isInfraComposeService(svc: EditableServiceConfig, resolvedImage: string): boolean {
+  const sLow = svc.name.trim().toLowerCase()
+  if (INFRA_SERVICE_TOKENS.has(sLow)) return true
+  if ([...INFRA_SERVICE_TOKENS].some((tok) => sLow === `${tok}s` || sLow.endsWith(`-${tok}`) || sLow.endsWith(`_${tok}`))) {
+    // 仅当镜像本身也是基础设施镜像时判定为纯依赖组件
+    const imgLeaf = extractCleanLeafFromImage(resolvedImage).toLowerCase()
+    if (INFRA_SERVICE_TOKENS.has(imgLeaf)) return true
+  }
+  const imgLeaf = extractCleanLeafFromImage(resolvedImage).toLowerCase()
+  return INFRA_SERVICE_TOKENS.has(imgLeaf)
+}
+
+/**
+ * 智能推导多服务 Compose 项目的默认名称：
+ * 1. 优先取 Compose 顶层显式声明的 name: 字段；
+ * 2. 否则跳过 db / mysql / redis / postgres 等基础依赖组件，优先从主业务服务的镜像仓库名（展开变量默认值后）提取，避免生成 db / redis 等冲突名称。
+ */
+export function deriveComposeProjectName(
+  yamlContent: string,
+  envMap: Record<string, string> = {},
+): string {
+  const lines = yamlContent.split(/\r?\n/)
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    if (countIndent(raw) === 0 && /^name\s*:/.test(trimmed)) {
+      const val = unquoteYamlScalar(trimmed.replace(/^name\s*:/, ''))
+      const resolved = expandComposeValue(val, envMap).value.trim()
+      const sanitized = resolved
+        .replace(/[^a-zA-Z0-9_.-]+/g, '-')
+        .replace(/^[^a-zA-Z0-9]+/, '')
+        .replace(/-+/g, '-')
+      if (sanitized) return sanitized
+    }
+  }
+
+  const svcs = parseComposeServices(yamlContent)
+  if (svcs.length === 0) return 'my-app'
+
+  const withResolved = svcs.map((svc) => ({
+    svc,
+    resolvedImg: expandComposeValue(svc.image, envMap).value.trim(),
+  }))
+
+  const primary =
+    withResolved.find((item) => !isInfraComposeService(item.svc, item.resolvedImg)) ??
+    withResolved[0]
+
+  const fromImg = extractCleanLeafFromImage(primary.resolvedImg)
+  if (fromImg && !fromImg.includes('$')) {
+    return fromImg
+  }
+  const sName = primary.svc.name.trim()
+  if (sName && !GENERIC_SERVICE_NAMES.has(sName.toLowerCase())) {
+    return sName
+      .replace(/[^a-zA-Z0-9_.-]+/g, '-')
+      .replace(/^[^a-zA-Z0-9]+/, '')
+      .replace(/-+/g, '-')
+  }
+  return fromImg || sName || 'my-app'
 }

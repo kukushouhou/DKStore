@@ -221,6 +221,10 @@ func (a *Adapter) UpdateService(
 			// 同标签 digest_update：先尝试带正确 registry 地址调用 PullImage 拉取最新层；
 			// 若群晖后台尚未将该第三方仓库登记到 SYNO.Docker.Registry（返回 1202/1051/1052 等 DSMError），
 			// 不中断任务，继续交由 updateProjectService 的原生 build_stream 尝试拉取与重建校验（附录 E.1）。
+			if authUser != "" {
+				regURL, _ := splitDSMRegistryAndRepo(repo)
+				a.dsmCli.ensureRegistryRegistered(ctx, regURL)
+			}
 			if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
 				if ctx.Err() != nil {
 					return nil, &platform.UpdateError{
@@ -243,7 +247,7 @@ func (a *Adapter) UpdateService(
 				})
 			}
 		}
-		return a.updateProjectService(ctx, req, repo, tag, emit)
+		return a.updateProjectService(ctx, req, repo, tag, authUser, authPass, onProgress, emit)
 	}
 
 	containers, err := a.dsmCli.ListContainers(ctx)
@@ -290,7 +294,8 @@ func (a *Adapter) UpdateService(
 func (a *Adapter) updateProjectService(
 	ctx context.Context,
 	req platform.UpdateRequest,
-	repo, tag string,
+	repo, tag, authUser, authPass string,
+	onProgress func(platform.PullProgress),
 	emit func(platform.PullProgress),
 ) (*platform.UpdateResult, error) {
 	projectID := req.Project.DSMProjectID
@@ -324,7 +329,16 @@ func (a *Adapter) updateProjectService(
 	if oldImageID == "" {
 		oldImageID = req.ExpectedImageID
 	}
-	afterBytes, ok := docker.ReplaceServiceImageInYAML([]byte(beforeYAML), req.ServiceName, req.TargetImageRef)
+	var existingEnvPath, existingEnvStr string
+	if strings.TrimSpace(detail.Path) != "" {
+		existingEnvPath, existingEnvStr = a.resolveDSMProjectEnvFileAndContent(ctx, detail.Path)
+	}
+	afterBytes, yamlChanged, updatedEnvBytes, envVarName, ok := docker.UpdateServiceImageOrEnv(
+		[]byte(beforeYAML),
+		[]byte(existingEnvStr),
+		req.ServiceName,
+		req.TargetImageRef,
+	)
 	if !ok {
 		return nil, &platform.UpdateError{
 			Code: "recreate_failed",
@@ -333,6 +347,15 @@ func (a *Adapter) updateProjectService(
 				fmt.Sprintf("Cannot locate the image field of service %s in compose.yaml of project %s", req.ServiceName, req.Project.Name),
 			),
 		}
+	}
+	var envBackup *dsmEnvBackup
+	if envVarName != "" && strings.TrimSpace(detail.Path) != "" {
+		updatedStr := string(updatedEnvBytes)
+		bk, eErr := a.writeDSMProjectEnvWithBackup(ctx, detail.Path, existingEnvPath, &updatedStr)
+		if eErr != nil {
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(eErr)}
+		}
+		envBackup = bk
 	}
 
 	parser := platform.NewComposeStreamParserWithSizes(req.LayerSizes)
@@ -345,16 +368,31 @@ func (a *Adapter) updateProjectService(
 	streamChunk := func(chunk string) {
 		emit(parser.Feed(chunk))
 	}
-	buildErr := a.dsmCli.UpdateAndBuildProjectStream(ctx, projectID, string(afterBytes), streamChunk)
+	var buildErr error
+	if yamlChanged {
+		buildErr = a.dsmCli.UpdateAndBuildProjectStream(ctx, projectID, string(afterBytes), streamChunk)
+	} else {
+		buildErr = a.dsmCli.buildProjectWithStream(ctx, projectID, streamChunk)
+	}
+	if buildErr != nil && authUser != "" && isRegistryAuthStreamErr(buildErr) {
+		regURL, _ := splitDSMRegistryAndRepo(repo)
+		a.dsmCli.ensureRegistryRegistered(ctx, regURL)
+		if pErr := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); pErr == nil {
+			buildErr = a.dsmCli.buildProjectWithStream(ctx, projectID, streamChunk)
+		}
+	}
 	if buildErr != nil && isInvalidVolumeMountPathErr(buildErr) && !docker.ComposeHasInvalidVolumeTarget(afterBytes) {
 		if a.removeLegacyInvalidVolumeContainers(ctx, detail, req.ServiceName, emit) {
 			buildErr = a.dsmCli.buildProjectWithStream(ctx, projectID, streamChunk)
 		}
 	}
 	if buildErr != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.rollbackDSMProjectEnv(rctx, envBackup)
+		cancel()
 		var pbe *ProjectBuildError
 		restoreNote := ""
-		if !errors.As(buildErr, &pbe) || pbe.YAMLWritten {
+		if yamlChanged && (!errors.As(buildErr, &pbe) || pbe.YAMLWritten) {
 			restoreNote = a.restoreProjectYAML(ctx, projectID, beforeYAML)
 		}
 		return nil, &platform.UpdateError{
@@ -1486,10 +1524,18 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	if sum, sErr := a.InspectProjectComposeServices(ctx, project); sErr == nil && sum != nil {
 		eff = sum.EffectiveServices
 	}
+	var envPath, envContent string
+	if project != nil && strings.TrimSpace(project.WorkingDir) != "" {
+		envPath, envContent = a.resolveDSMProjectEnvFileAndContent(ctx, project.WorkingDir)
+	} else if composePath != "" {
+		envPath, envContent = a.resolveDSMProjectEnvFileAndContent(ctx, strings.TrimSuffix(composePath, "/"+strings.TrimPrefix(composePath[strings.LastIndex(composePath, "/")+1:], "")))
+	}
 	return &platform.ProjectComposeInspection{
 		ComposePath:       composePath,
 		ProjectName:       projName,
 		Content:           content,
+		EnvPath:           envPath,
+		EnvContent:        envContent,
 		OrigWritable:      true,
 		EffectiveServices: eff,
 	}, nil
@@ -1647,6 +1693,18 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		LogChunk:   fmt.Sprintf("==> Preparing DSM Project %s compose configuration update...\r\n", project.Name),
 	})
 
+	envBackup, envErr := a.writeDSMProjectEnvWithBackup(ctx, detail.Path, opts.EnvPath, opts.EnvContent)
+	if envErr != nil {
+		return &platform.UpdateError{Code: "recreate_failed", Message: biErr(envErr)}
+	}
+	var curEnvBytes []byte
+	if opts.EnvContent != nil {
+		curEnvBytes = []byte(*opts.EnvContent)
+	} else if strings.TrimSpace(detail.Path) != "" {
+		_, curEnvStr := a.resolveDSMProjectEnvFileAndContent(ctx, detail.Path)
+		curEnvBytes = []byte(curEnvStr)
+	}
+
 	parser := platform.NewComposeStreamParserWithSizes(opts.LayerSizes)
 	emit(platform.PullProgress{
 		Phase:      "pulling",
@@ -1658,12 +1716,20 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		emit(parser.Feed(chunk))
 	}
 	buildErr := a.dsmCli.UpdateAndBuildProjectStream(ctx, project.DSMProjectID, newYAML, streamChunk)
+	if buildErr != nil && len(opts.RegistryAuths) > 0 && isRegistryAuthStreamErr(buildErr) {
+		if pErr := a.prePullDSMProjectAuthenticatedImages(ctx, newYAML, curEnvBytes, opts.RegistryAuths, onProgress); pErr == nil {
+			buildErr = a.dsmCli.buildProjectWithStream(ctx, project.DSMProjectID, streamChunk)
+		}
+	}
 	if buildErr != nil && isInvalidVolumeMountPathErr(buildErr) && !docker.ComposeHasInvalidVolumeTarget([]byte(newYAML)) {
 		if a.removeLegacyInvalidVolumeContainers(ctx, detail, "", emit) {
 			buildErr = a.dsmCli.buildProjectWithStream(ctx, project.DSMProjectID, streamChunk)
 		}
 	}
 	if buildErr != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.rollbackDSMProjectEnv(rctx, envBackup)
+		cancel()
 		var pbe *ProjectBuildError
 		restoreNote := ""
 		if !errors.As(buildErr, &pbe) || pbe.YAMLWritten {
@@ -2906,7 +2972,8 @@ func parseServicesFromComposeYAML(raw string) map[string]string {
 				img = strings.TrimSpace(img[:idx])
 			}
 			img = strings.Trim(img, `"'`)
-			if img != "" {
+			img = strings.TrimSpace(docker.ExpandEnv(img, nil))
+			if img != "" && !strings.Contains(img, "$") {
 				out[curSvc] = img
 			}
 		}

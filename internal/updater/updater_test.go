@@ -936,3 +936,78 @@ func TestJobProgressTracker_QuietWindowFlushesPendingLayers(t *testing.T) {
 		t.Fatalf("expected 2/2 layers on succeed, got %+v", job.Progress)
 	}
 }
+
+func TestComposeCreateRequiredVarsPayloadEncryptionAndLogRedaction(t *testing.T) {
+	up, st := newTestUpdater(t, nil)
+	box, err := secret.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	up.SetCipher(box)
+	ctx := context.Background()
+
+	composeYAML := `services:
+  app:
+    image: ghcr.io/kukushouhou/lvyou-device-manager:${APP_VERSION:-0.1.1}
+    environment:
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?请在 .env 中设置 ENCRYPTION_KEY}
+      JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
+`
+	emptyEnv := "APP_VERSION=0.1.1\n"
+	_, err = up.StartCreateCompose(ctx, CreateComposeSubmitRequest{
+		HostID:      "local",
+		ProjectName: "lvyou-device-manager",
+		ComposePath: "/volume1/docker/lvyou-device-manager",
+		Content:     composeYAML,
+		EnvContent:  &emptyEnv,
+	}, i18n.ZhCN)
+	if err == nil || !strings.Contains(i18n.LocalizeError(i18n.ZhCN, err), "ENCRYPTION_KEY") {
+		t.Fatalf("expected missing required vars error mentioning ENCRYPTION_KEY, got %v", err)
+	}
+
+	// 验证重试载荷 AES-256-GCM 密文落库与旧明文迁移
+	secretToken := "super_secret_encryption_key_998877"
+	rawPayload := `{"mode":"compose","compose":{"envContent":"ENCRYPTION_KEY=` + secretToken + `"}}`
+	j := Job{
+		ID:             "up_enc_test",
+		Kind:           "create",
+		HostID:         "local",
+		HostName:       "Local",
+		AppKey:         "local/compose/lvyou",
+		AppName:        "lvyou",
+		ServiceKey:     "local/compose/lvyou/app",
+		ServiceName:    "app",
+		Source:         "compose",
+		Status:         "failed",
+		Phase:          "done",
+		TargetImageRef: "ghcr.io/kukushouhou/lvyou-device-manager:0.1.1",
+		redactSecrets:  []string{secretToken},
+		StartedAt:      3000,
+	}
+	if err := up.insertCreateJob(ctx, j, rawPayload); err != nil {
+		t.Fatal(err)
+	}
+	var dbStored string
+	if err := st.DB.QueryRowContext(ctx, `SELECT create_payload_json FROM update_job WHERE id=?`, j.ID).Scan(&dbStored); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(dbStored, "enc:v1:") || strings.Contains(dbStored, secretToken) {
+		t.Fatalf("expected encrypted create_payload_json without plaintext secret, got %q", dbStored)
+	}
+	dec, err := up.decryptCreatePayload(dbStored)
+	if err != nil || dec != rawPayload {
+		t.Fatalf("decrypt roundtrip mismatch: err=%v dec=%q", err, dec)
+	}
+
+	// 验证日志脱敏不会泄露敏感密钥
+	tracker := newJobProgressTracker(up, &j)
+	tracker.handleProgress(ctx, &j, platform.PullProgress{
+		Phase:      "recreating",
+		StatusText: "Applying ENCRYPTION_KEY=" + secretToken,
+		LogChunk:   "env ENCRYPTION_KEY=" + secretToken + "\r\n",
+		Percent:    60,
+	})
+	if strings.Contains(j.Logs, secretToken) || !strings.Contains(j.Logs, "******") {
+		t.Fatalf("expected job logs to redact secretToken, got %q", j.Logs)
+	}
+}

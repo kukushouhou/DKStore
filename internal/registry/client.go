@@ -73,11 +73,12 @@ type TagDigestEntry struct {
 	UpdatedAt       int64             `json:"updatedAt,omitempty"`       // Unix 秒（来自 Docker Hub last_updated）
 }
 
-// Creds 是私有仓库的用户名与密码/Token。
+// Creds 是私有仓库的作用范围（域名或 域名/命名空间[/仓库]）、用户名与密码/Token。
 type Creds struct {
-	Registry string `json:"registry"`
-	Username string `json:"username"`
-	Secret   string `json:"secret,omitempty"`
+	Registry         string `json:"registry"`
+	OriginalRegistry string `json:"originalRegistry,omitempty"`
+	Username         string `json:"username"`
+	Secret           string `json:"secret,omitempty"`
 }
 
 // Client 访问各大镜像仓库并利用 SQLite 做缓存。
@@ -2530,7 +2531,7 @@ func parseLinkNextURL(baseURL, linkHeader string) string {
 }
 
 func (c *Client) doRegistryRequest(ctx context.Context, reg, repo, method, targetURL, accept string) (*http.Response, []byte, error) {
-	creds, _ := c.getCredential(ctx, reg)
+	creds, _ := c.getCredentialForRepo(ctx, reg, repo)
 	tokenKey := reg + "/" + repo
 	tok := c.getCachedToken(tokenKey)
 
@@ -2678,7 +2679,7 @@ func (c *Client) refineAuthErrorIfUpstreamRemoved(
 		return origErr
 	}
 	regLower := strings.ToLower(strings.TrimSpace(ref.Registry))
-	if creds, _ := c.getCredential(ctx, regLower); creds != nil && creds.Username != "" {
+	if creds, _ := c.getCredentialForRepo(ctx, regLower, ref.Repository); creds != nil && creds.Username != "" {
 		return origErr
 	}
 
@@ -3072,17 +3073,24 @@ func (c *Client) ListCredentials(ctx context.Context) ([]Creds, error) {
 	return out, rows.Err()
 }
 
-// SaveCredential 保存私有仓库账号密码。
+// SaveCredential 保存私有仓库账号密码（支持域名级、命名空间级与单仓库级前缀）。
 func (c *Client) SaveCredential(ctx context.Context, in Creds) error {
-	reg := version.NormalizeRegistry(in.Registry)
-	if reg == "" || in.Username == "" || in.Secret == "" {
+	scope := NormalizeCredentialScope(in.Registry)
+	user := strings.TrimSpace(in.Username)
+	sec := strings.TrimSpace(in.Secret)
+	if sec == "" && strings.TrimSpace(in.OriginalRegistry) != "" {
+		if oldSec, err := c.ResolveExistingSecret(ctx, in.OriginalRegistry); err == nil {
+			sec = oldSec
+		}
+	}
+	if scope == "" || user == "" || sec == "" {
 		return i18n.NewEngineError(i18n.MsgRegistryCredIncomplete)
 	}
-	nonce, sealed, err := c.box.Seal([]byte(in.Secret))
+	nonce, sealed, err := c.box.Seal([]byte(sec))
 	if err != nil {
 		return err
 	}
-	secID := "regsec_" + reg
+	secID := credentialSecretID(scope)
 	if _, err := c.st.DB.ExecContext(ctx, `
 		INSERT INTO secret(id, nonce, cipher) VALUES (?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce, cipher=excluded.cipher`,
@@ -3092,44 +3100,42 @@ func (c *Client) SaveCredential(ctx context.Context, in Creds) error {
 	_, err = c.st.DB.ExecContext(ctx, `
 		INSERT INTO registry_credential(registry, username, secret_ref) VALUES (?, ?, ?)
 		ON CONFLICT(registry) DO UPDATE SET username=excluded.username, secret_ref=excluded.secret_ref`,
-		reg, in.Username, secID)
+		scope, user, secID)
 	if err == nil {
-		c.clearCachedTokens(reg)
+		if orig := NormalizeCredentialScope(in.OriginalRegistry); orig != "" && orig != scope {
+			_ = c.DeleteCredential(ctx, orig)
+		}
+		regHost, _ := SplitCredentialScope(scope)
+		c.clearCachedTokens(regHost)
+		c.clearRegistryUpstream404Cache(ctx, regHost)
 	}
 	return err
 }
 
 // DeleteCredential 删除私有仓库凭证。
 func (c *Client) DeleteCredential(ctx context.Context, reg string) error {
-	reg = version.NormalizeRegistry(reg)
-	_, _ = c.st.DB.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, "regsec_"+reg)
-	_, err := c.st.DB.ExecContext(ctx, `DELETE FROM registry_credential WHERE registry=?`, reg)
-	c.clearCachedTokens(reg)
+	scope := NormalizeCredentialScope(reg)
+	raw := strings.ToLower(strings.TrimSpace(reg))
+	var secRef string
+	_ = c.st.DB.QueryRowContext(ctx, `SELECT secret_ref FROM registry_credential WHERE registry=?`, scope).Scan(&secRef)
+	if secRef == "" && raw != "" && raw != scope {
+		_ = c.st.DB.QueryRowContext(ctx, `SELECT secret_ref FROM registry_credential WHERE registry=?`, raw).Scan(&secRef)
+	}
+	if secRef != "" {
+		_, _ = c.st.DB.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, secRef)
+	}
+	_, _ = c.st.DB.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, credentialSecretID(scope))
+	_, err := c.st.DB.ExecContext(ctx, `DELETE FROM registry_credential WHERE registry=? OR registry=?`, scope, raw)
+	regHost, _ := SplitCredentialScope(scope)
+	if regHost != "" {
+		c.clearCachedTokens(regHost)
+		c.clearRegistryUpstream404Cache(ctx, regHost)
+	}
 	return err
 }
 
 func (c *Client) getCredential(ctx context.Context, reg string) (*Creds, error) {
-	if c.st == nil || c.box == nil {
-		return nil, nil
-	}
-	norm := version.NormalizeRegistry(reg)
-	var user, secRef string
-	err := c.st.DB.QueryRowContext(ctx, `SELECT username, secret_ref FROM registry_credential WHERE registry=?`, norm).Scan(&user, &secRef)
-	if err != nil && norm != strings.ToLower(strings.TrimSpace(reg)) {
-		err = c.st.DB.QueryRowContext(ctx, `SELECT username, secret_ref FROM registry_credential WHERE registry=?`, strings.ToLower(strings.TrimSpace(reg))).Scan(&user, &secRef)
-	}
-	if err != nil {
-		return nil, err
-	}
-	var nonce, cipher []byte
-	if err := c.st.DB.QueryRowContext(ctx, `SELECT nonce, cipher FROM secret WHERE id=?`, secRef).Scan(&nonce, &cipher); err != nil {
-		return nil, err
-	}
-	plain, err := c.box.Open(nonce, cipher)
-	if err != nil {
-		return nil, err
-	}
-	return &Creds{Registry: reg, Username: user, Secret: string(plain)}, nil
+	return c.getCredentialForRepo(ctx, reg, "")
 }
 
 // DockerAuthHeader 生成供 Docker Engine POST /images/create 使用的 X-Registry-Auth Base64 编码字符串。

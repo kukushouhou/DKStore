@@ -12,16 +12,19 @@ import (
 	"github.com/kukushouhou/DKStore/internal/i18n"
 	"github.com/kukushouhou/DKStore/internal/platform"
 	"github.com/kukushouhou/DKStore/internal/platform/docker"
+	"github.com/kukushouhou/DKStore/internal/transport"
 	"github.com/kukushouhou/DKStore/internal/version"
 )
 
 // CreateComposeSubmitRequest 是前端提交的新建 Compose 项目请求体。
 type CreateComposeSubmitRequest struct {
-	HostID      string `json:"hostId"`
-	ProjectName string `json:"projectName"`
-	ComposePath string `json:"composePath"`
-	Content     string `json:"content"`
-	StartAfter  *bool  `json:"startAfter,omitempty"`
+	HostID      string  `json:"hostId"`
+	ProjectName string  `json:"projectName"`
+	ComposePath string  `json:"composePath"`
+	Content     string  `json:"content"`
+	EnvPath     string  `json:"envPath,omitempty"`
+	EnvContent  *string `json:"envContent,omitempty"`
+	StartAfter  *bool   `json:"startAfter,omitempty"`
 }
 
 // CreateStandaloneSubmitRequest 是前端提交的新建独立单容器请求体。
@@ -202,6 +205,60 @@ func (s *Service) CheckHostComposeSaveDir(ctx context.Context, hostID, projectNa
 	return locAd.CheckComposeSaveDir(ctx, strings.TrimSpace(projectName), nil, dirPath, subFolder)
 }
 
+// UploadHostFile 将用户从浏览器选择的本地配置文件或环境文件直接上传写入目标机器指定路径。
+func (s *Service) UploadHostFile(ctx context.Context, hostID, targetPath string, data []byte, mode uint32) (string, error) {
+	if len(data) > transport.MaxUploadFileBytes {
+		return "", fmt.Errorf("file size exceeds %d MiB limit", transport.MaxUploadFileBytes>>20)
+	}
+	cleanPath, err := transport.ValidateFullWriteFilePath(targetPath)
+	if err != nil {
+		return "", err
+	}
+	if mode == 0 {
+		base := strings.ToLower(path.Base(cleanPath))
+		if base == ".env" || strings.HasPrefix(base, ".env.") {
+			mode = 0o600
+		} else {
+			mode = 0o644
+		}
+	}
+	ad, _, err := s.hosts.OpenAdapter(ctx, strings.TrimSpace(hostID))
+	if err != nil {
+		return "", err
+	}
+	defer ad.Close()
+	fuAd, ok := ad.(platform.HostFileUploadAdapter)
+	if !ok {
+		return "", i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	}
+	if err := fuAd.WriteHostFile(ctx, cleanPath, data, mode); err != nil {
+		return "", err
+	}
+	return cleanPath, nil
+}
+
+// ReadHostFile 读取目标机器上指定配置文件（如 .env）的文本内容。
+func (s *Service) ReadHostFile(ctx context.Context, hostID, filePath string) (string, error) {
+	cleanPath, err := transport.ValidateFullWriteFilePath(filePath)
+	if err != nil {
+		return "", err
+	}
+	ad, _, err := s.hosts.OpenAdapter(ctx, strings.TrimSpace(hostID))
+	if err != nil {
+		return "", err
+	}
+	defer ad.Close()
+	fuAd, ok := ad.(platform.HostFileUploadAdapter)
+	if !ok {
+		return "", i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	}
+	b, err := fuAd.ReadHostFile(ctx, cleanPath)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // StartCreateCompose 校验并启动异步新建 Compose 项目任务（实时通过 SSE 广播安装进度）。
 func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmitRequest, lang i18n.Lang) (*Job, error) {
 	hostID := strings.TrimSpace(req.HostID)
@@ -218,9 +275,16 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 	if composePath == "" {
 		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
 	}
-	svcImgs, err := docker.ValidateComposeYAML(content)
+	var envMap map[string]string
+	if req.EnvContent != nil {
+		envMap = docker.ParseDotEnv([]byte(*req.EnvContent))
+	}
+	svcImgs, missingReq, err := docker.ValidateComposeInterpolated(content, envMap)
 	if err != nil {
 		return nil, err
+	}
+	if len(missingReq) > 0 {
+		return nil, i18n.NewEngineError(i18n.MsgComposeMissingRequired, docker.FormatMissingRequiredVars(missingReq))
 	}
 	svcNames, err := docker.ParseComposeServiceNames(content)
 	if err != nil {
@@ -294,6 +358,7 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 		RollbackEligible:   false,
 		RollbackReason:     "no_exact_version_tag",
 		RollbackReasonText: i18n.FormatRollbackReason(lang, "no_exact_version_tag"),
+		redactSecrets:      collectComposeAndDotEnvSecrets(content, req.EnvContent, envMap),
 		startAfter:         &startAfter,
 		StartedAt:          now,
 	}
@@ -393,6 +458,7 @@ func (s *Service) StartCreateStandalone(ctx context.Context, req CreateStandalon
 		RollbackEligible:   false,
 		RollbackReason:     "no_exact_version_tag",
 		RollbackReasonText: i18n.FormatRollbackReason(lang, "no_exact_version_tag"),
+		redactSecrets:      collectEnvVarSecrets(req.Env),
 		startAfter:         &startAfter,
 		StartedAt:          now,
 	}
@@ -420,7 +486,8 @@ func (s *Service) insertCreateJob(ctx context.Context, j Job, createPayloadJSON 
 		return err
 	}
 	if createPayloadJSON != "" && s.st != nil && s.st.DB != nil {
-		_, _ = s.st.DB.ExecContext(ctx, `UPDATE update_job SET create_payload_json=? WHERE id=?`, createPayloadJSON, j.ID)
+		stored := s.encryptCreatePayload(createPayloadJSON)
+		_, _ = s.st.DB.ExecContext(ctx, `UPDATE update_job SET create_payload_json=? WHERE id=?`, stored, j.ID)
 	}
 	return nil
 }
@@ -429,8 +496,12 @@ func (s *Service) retryCreateJob(ctx context.Context, orig Job, createPayloadJSO
 	if strings.TrimSpace(createPayloadJSON) == "" {
 		return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
 	}
+	plainPayload, err := s.decryptCreatePayload(createPayloadJSON)
+	if err != nil {
+		return nil, err
+	}
 	var stored storedCreatePayload
-	if err := json.Unmarshal([]byte(createPayloadJSON), &stored); err != nil {
+	if err := json.Unmarshal([]byte(plainPayload), &stored); err != nil {
 		return nil, err
 	}
 	switch stored.Mode {
@@ -449,38 +520,17 @@ func (s *Service) retryCreateJob(ctx context.Context, orig Job, createPayloadJSO
 	}
 }
 
-func extractComposeBindPaths(yamlContent, composePath string) []string {
+func extractComposeBindPaths(yamlContent, composePath, projName string, envMap map[string]string) []string {
 	workDir := path.Dir(strings.ReplaceAll(strings.TrimSpace(composePath), "\\", "/"))
-	var doc struct {
-		Services map[string]struct {
-			Volumes []any `yaml:"volumes"`
-		} `yaml:"services"`
-	}
-	// 使用轻量行级或通用 JSON/YAML 提取宿主机绝对路径与相对路径挂载
-	_ = doc
+	mounts := docker.ParseComposeServiceMounts([]byte(yamlContent), workDir, projName, envMap)
 	var out []string
 	seen := make(map[string]bool)
-	for _, line := range strings.Split(yamlContent, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "- ") {
-			continue
-		}
-		val := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), `"'`)
-		src, _, ok := strings.Cut(val, ":")
-		if !ok {
-			continue
-		}
-		src = strings.TrimSpace(src)
-		if strings.HasPrefix(src, "/") {
-			if !seen[src] {
-				seen[src] = true
-				out = append(out, src)
-			}
-		} else if (strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../")) && strings.HasPrefix(workDir, "/") {
-			resolved := path.Clean(path.Join(workDir, src))
-			if !seen[resolved] {
-				seen[resolved] = true
-				out = append(out, resolved)
+	for _, ms := range mounts {
+		for _, hp := range ms.HostPaths {
+			hp = strings.TrimSpace(hp)
+			if strings.HasPrefix(hp, "/") && !seen[hp] {
+				seen[hp] = true
+				out = append(out, hp)
 			}
 		}
 	}
@@ -517,13 +567,18 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 		return
 	}
 
+	var envMap map[string]string
+	if req.EnvContent != nil {
+		envMap = docker.ParseDotEnv([]byte(*req.EnvContent))
+	}
+
 	// 服务端兜底校验：确认所有宿主机目录挂载均已在目标机器存在（避免绕过前端直接提交）
 	if insAd, ok := ad.(platform.HostCreateInspectAdapter); ok {
 		normCompose := strings.ReplaceAll(strings.TrimSpace(req.ComposePath), "\\", "/")
 		if !strings.HasSuffix(strings.ToLower(normCompose), ".yaml") && !strings.HasSuffix(strings.ToLower(normCompose), ".yml") {
 			normCompose = path.Join(normCompose, "compose.yaml")
 		}
-		bindPaths := extractComposeBindPaths(req.Content, normCompose)
+		bindPaths := extractComposeBindPaths(req.Content, normCompose, req.ProjectName, envMap)
 		if len(bindPaths) > 0 {
 			if items, dErr := insAd.CheckHostDirs(ctx, bindPaths); dErr == nil {
 				for _, it := range items {
@@ -540,12 +595,18 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 	j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, j.TargetImageRef)
 
 	var layerSizes map[string]int64
-	if svcImgs, vErr := docker.ValidateComposeYAML(req.Content); vErr == nil && len(svcImgs) > 0 {
+	var regAuths map[string]string
+	if svcImgs, _, vErr := docker.ValidateComposeInterpolated(req.Content, envMap); vErr == nil && len(svcImgs) > 0 {
 		refs := make([]string, 0, len(svcImgs))
 		for _, r := range svcImgs {
-			refs = append(refs, r)
+			if strings.TrimSpace(r) != "" {
+				refs = append(refs, strings.TrimSpace(r))
+			}
 		}
 		layerSizes = s.prefetchLayerSizes(ctx, "", h, refs...)
+		if s.reg != nil {
+			regAuths = s.reg.DockerAuthHeadersForImages(ctx, refs)
+		}
 	}
 
 	startAfter := true
@@ -554,12 +615,15 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 	}
 
 	res, err := crAd.CreateComposeProject(ctx, platform.CreateProjectRequest{
-		ProjectName: req.ProjectName,
-		ComposePath: req.ComposePath,
-		Content:     req.Content,
-		StartAfter:  startAfter,
-		LayerSizes:  layerSizes,
-		MirrorPairs: mirrorPairs,
+		ProjectName:   req.ProjectName,
+		ComposePath:   req.ComposePath,
+		Content:       req.Content,
+		EnvPath:       strings.TrimSpace(req.EnvPath),
+		EnvContent:    req.EnvContent,
+		StartAfter:    startAfter,
+		LayerSizes:    layerSizes,
+		MirrorPairs:   mirrorPairs,
+		RegistryAuths: regAuths,
 	}, func(p platform.PullProgress) {
 		tracker.handleProgress(ctx, &j, p)
 	})
@@ -633,7 +697,7 @@ func (s *Service) executeCreateStandaloneJob(j Job, req CreateStandaloneSubmitRe
 	var regAuth string
 	if s.reg != nil {
 		if pr, pErr := version.ParseImageRef(req.ImageRef); pErr == nil {
-			regAuth = s.reg.DockerAuthHeader(ctx, pr.Registry)
+			regAuth = s.reg.DockerAuthHeaderForRef(ctx, pr)
 		}
 	}
 	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)

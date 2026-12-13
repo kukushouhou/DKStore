@@ -13,7 +13,6 @@ import {
   Modal,
   Row,
   Segmented,
-  Select,
   Space,
   Spin,
   Tooltip,
@@ -27,6 +26,7 @@ import { useNavigate } from 'react-router'
 import { api, showApiError, type AppCardItem, type FailedItem } from '../api/client'
 import AppCard from '../components/AppCard'
 import { formatHostEndpoint, formatShortNames } from '../components/noticeUtils'
+import RegistryCredentialModal from '../components/RegistryCredentialModal'
 import StatusNoticeBar, { type StatusNoticeRow } from '../components/StatusNoticeBar'
 import UpdateQueuePanel from '../components/UpdateQueuePanel'
 import { useIsUltrawide, useOrderedQueueJobs } from '../hooks/useUpdateQueue'
@@ -83,8 +83,6 @@ export default function HomePage() {
   // 私有仓库凭据原位设置弹窗状态
   const [regCredModalOpen, setRegCredModalOpen] = useState(false)
   const [regCredTarget, setRegCredTarget] = useState('')
-  const [regCredForm] = Form.useForm<{ registry: string; username: string; secret: string }>()
-  const [regCredSubmitting, setRegCredSubmitting] = useState(false)
 
   const regCredsQuery = useQuery({
     queryKey: ['regCreds'],
@@ -314,6 +312,20 @@ export default function HomePage() {
     [rawFailed],
   )
 
+  const authRequiredImages = useMemo(() => {
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const f of otherFailedItems) {
+      if (f.errorKind !== 'auth_required') continue
+      const img = (f.imageRef || f.registry || '').trim()
+      if (img && !seen.has(img)) {
+        seen.add(img)
+        list.push(img)
+      }
+    }
+    return list
+  }, [otherFailedItems])
+
   const authRequiredRegistries = useMemo(() => {
     const seen = new Set<string>()
     const list: string[] = []
@@ -328,52 +340,10 @@ export default function HomePage() {
     return list
   }, [otherFailedItems])
 
-  const openRegCredModal = (initialReg?: string) => {
-    const target = initialReg || authRequiredRegistries[0] || ''
-    const saved = regCredsQuery.data?.items?.find((c) => c.registry === target)
+  const openRegCredModal = (initialImgOrReg?: string) => {
+    const target = (initialImgOrReg || authRequiredImages[0] || authRequiredRegistries[0] || '').trim()
     setRegCredTarget(target)
-    regCredForm.setFieldsValue({
-      registry: target,
-      username: saved?.username ?? '',
-      secret: '',
-    })
     setRegCredModalOpen(true)
-  }
-
-  useEffect(() => {
-    if (!regCredModalOpen || !regCredTarget) return
-    const curUser = regCredForm.getFieldValue('username')
-    if (!curUser) {
-      const saved = regCredsQuery.data?.items?.find((c) => c.registry === regCredTarget)
-      if (saved?.username) {
-        regCredForm.setFieldValue('username', saved.username)
-      }
-    }
-  }, [regCredForm, regCredModalOpen, regCredTarget, regCredsQuery.data])
-
-  const handleSaveRegCredAndRecheck = async () => {
-    const raw = regCredForm.getFieldsValue()
-    const registry = (raw.registry || regCredTarget || '').trim()
-    const username = (raw.username || '').trim()
-    const secret = (raw.secret || '').trim()
-    if (!registry || !username || !secret) {
-      message.warning(t.home.regCredRequiredMsg)
-      return
-    }
-    setRegCredSubmitting(true)
-    try {
-      await api.saveRegCred({ registry, username, secret })
-      qc.invalidateQueries({ queryKey: ['regCreds'] })
-      setRegCredModalOpen(false)
-      regCredForm.setFieldValue('secret', '')
-      message.success(t.home.regCredSavedRechecking)
-      const p = await api.triggerCheck(hostFilter || undefined, true)
-      setLiveProgress(p)
-    } catch (e) {
-      showApiError(e)
-    } finally {
-      setRegCredSubmitting(false)
-    }
   }
 
   const displayFailedServiceName = (f: FailedItem): string =>
@@ -529,7 +499,7 @@ export default function HomePage() {
           sub: f.hostName,
           reason: reg ? `${t.home.failedAuthShort} (${reg})` : t.home.failedAuthShort,
           actionText: needRowCredLink ? t.home.errLinkCred : undefined,
-          onAction: needRowCredLink ? () => openRegCredModal(reg) : undefined,
+          onAction: needRowCredLink ? () => openRegCredModal(f.imageRef || reg) : undefined,
         }
       }
       if (f.errorKind === 'not_found') {
@@ -968,67 +938,20 @@ export default function HomePage() {
         </Form>
       </Modal>
 
-      {/* 私有仓库凭据原位设置弹窗 */}
-      <Modal
+      {/* 私有仓库凭据原位设置弹窗（复用两栏前缀级凭证弹窗） */}
+      <RegistryCredentialModal
         open={regCredModalOpen}
-        title={t.home.regCredModalTitle}
-        onCancel={() => setRegCredModalOpen(false)}
-        okText={t.home.hubSaveAndRecheck}
-        cancelText={t.ignoreModal.cancel}
-        confirmLoading={regCredSubmitting}
-        onOk={handleSaveRegCredAndRecheck}
-        width={420}
-        destroyOnHidden
-      >
-        <Form
-          form={regCredForm}
-          layout="vertical"
-          initialValues={{ registry: regCredTarget }}
-          style={{ paddingTop: 8 }}
-        >
-          <Form.Item name="registry" label={t.home.regCredDomainLabel}>
-            {authRequiredRegistries.length > 1 ? (
-              <Select
-                options={authRequiredRegistries.map((r) => ({ label: r, value: r }))}
-                onChange={(val) => {
-                  setRegCredTarget(val)
-                  const saved = regCredsQuery.data?.items?.find((c) => c.registry === val)
-                  regCredForm.setFieldsValue({
-                    registry: val,
-                    username: saved?.username ?? '',
-                    secret: '',
-                  })
-                }}
-                style={{ fontFamily: token.fontFamilyCode }}
-              />
-            ) : (
-              <Input
-                readOnly
-                tabIndex={-1}
-                style={{
-                  fontFamily: token.fontFamilyCode,
-                  backgroundColor: token.colorFillAlter,
-                  cursor: 'default',
-                }}
-              />
-            )}
-          </Form.Item>
-          <Form.Item name="username" label={t.home.regCredUserLabel} required>
-            <Input placeholder={t.home.regCredUserPlaceholder} autoFocus />
-          </Form.Item>
-          <Form.Item
-            name="secret"
-            label={t.home.regCredSecretLabel}
-            required
-            style={{ marginBottom: 0 }}
-          >
-            <Input.Password
-              placeholder={t.home.regCredSecretPlaceholder}
-              onPressEnter={handleSaveRegCredAndRecheck}
-            />
-          </Form.Item>
-        </Form>
-      </Modal>
+        trigger="check"
+        pendingImage={regCredTarget.includes('/') ? regCredTarget : undefined}
+        existingCreds={regCredsQuery.data?.items ?? []}
+        onClose={() => setRegCredModalOpen(false)}
+        onSaved={() => {
+          setRegCredModalOpen(false)
+          void qc.invalidateQueries({ queryKey: ['regCreds'] })
+          message.success(t.home.regCredSavedRechecking)
+          void api.triggerCheck(hostFilter || undefined, true).then(setLiveProgress).catch(showApiError)
+        }}
+      />
     </Flex>
   )
 }

@@ -25,7 +25,7 @@ import {
   CheckOutlined,
   PlusOutlined,
 } from '@ant-design/icons'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ApiError,
   api,
@@ -46,7 +46,10 @@ import {
 } from '../api/client'
 import { useI18n } from '../i18n'
 import { useUIStore } from '../store/ui'
-import { detectComposeOverwriteRisks, replaceComposeImageTag } from './composeGuard'
+import {
+  detectComposeOverwriteRisks,
+  replaceComposeImageTagOrEnv,
+} from './composeGuard'
 import ComposeSaveLocationBar, { type ComposeSaveMode } from './ComposeSaveLocationBar'
 import ConfigVisualEditor from './ConfigVisualEditor'
 import {
@@ -57,12 +60,16 @@ import {
   normalizeRestart,
   parseComposeServices,
   parseDockerRunCommand,
+  parseDotEnvText,
   patchComposeServiceInYaml,
+  resolveComposeServiceImages,
+  scanComposeTemplateVars,
   type EditableServiceConfig,
 } from './configSync'
 import AppIconAvatar from './AppIconAvatar'
 import DeleteAppModal from './DeleteAppModal'
 import LockableVersionBar from './LockableVersionBar'
+import RegistryCredentialModal from './RegistryCredentialModal'
 import StoppedUpdateModal from './StoppedUpdateModal'
 import VersionCompareGrid, { ServiceRoleTag } from './VersionCompareGrid'
 import {
@@ -343,7 +350,13 @@ function VersionPickerModalBody({
   const { token } = theme.useToken()
   const { t } = useI18n()
   const screens = Grid.useBreakpoint()
+  const qc = useQueryClient()
   const upsertUpdateJob = useUIStore((s) => s.upsertUpdateJob)
+  const regCredsQuery = useQuery({
+    queryKey: ['regCreds'],
+    queryFn: api.listRegCreds,
+    staleTime: 30000,
+  })
   const userPickedVersionRef = useRef<boolean>(false)
   const userChangedPolicyRef = useRef<boolean>(false)
 
@@ -399,6 +412,13 @@ function VersionPickerModalBody({
   const [yamlReason, setYamlReason] = useState('')
   const [origYaml, setOrigYaml] = useState('')
   const [yamlText, setYamlText] = useState('')
+  const [origEnvText, setOrigEnvText] = useState('')
+  const [envText, setEnvText] = useState('')
+  const [envPath, setEnvPath] = useState('')
+  const [pendingAuthResume, setPendingAuthResume] = useState<{
+    image: string
+    resume: () => void
+  } | null>(null)
   const [yamlComposePath, setYamlComposePath] = useState('')
   const [yamlProjectName, setYamlProjectName] = useState('')
   const [yamlHostName, setYamlHostName] = useState('')
@@ -513,7 +533,9 @@ function VersionPickerModalBody({
     setSelectedTag(tag)
 
     if (yamlLoaded && yamlEditable) {
-      setYamlText((prev) => replaceComposeImageTag(prev, service.imageRef, tag))
+      const updated = replaceComposeImageTagOrEnv(yamlText, envText, service.imageRef, tag)
+      setYamlText(updated.yaml)
+      setEnvText(updated.env)
     }
     if (standaloneLoaded && standaloneEditable && cmdCfg) {
       const nextCfg = cloneEditableConfig(cmdCfg)
@@ -622,7 +644,10 @@ function VersionPickerModalBody({
         setYamlEditable(res.editable)
         setYamlReason(res.reason || '')
         const raw = res.content || ''
+        const rawEnv = res.envContent || ''
         setOrigYaml(raw)
+        setOrigEnvText(rawEnv)
+        setEnvPath(res.envPath || '')
         setYamlComposePath(res.composePath || '')
         setYamlProjectName(res.projectName || app.projectName || app.name)
         setYamlHostName(res.hostName || app.hostName)
@@ -636,10 +661,14 @@ function VersionPickerModalBody({
         setYamlSaveMode((pMissing || pReadOnly) && !oWritable ? 'new' : 'orig')
         setEffectiveOrigServices(res.effectiveServices ?? [])
         setExtraFileServices(res.extraFileServices ?? [])
-        const initialYaml = userPickedVersionRef.current
-          ? replaceComposeImageTag(raw, service.imageRef, selectedTag)
-          : raw
-        setYamlText(initialYaml)
+        if (userPickedVersionRef.current) {
+          const updated = replaceComposeImageTagOrEnv(raw, rawEnv, service.imageRef, selectedTag)
+          setYamlText(updated.yaml)
+          setEnvText(updated.env)
+        } else {
+          setYamlText(raw)
+          setEnvText(rawEnv)
+        }
         setYamlLoaded(true)
       } catch (e) {
         if (!cancelled) {
@@ -1039,10 +1068,18 @@ function VersionPickerModalBody({
     if (!app) return
     const policyPrefixVal = effectivePolicy === 'prefix' ? lockedPrefix : undefined
     const skipTargetVal = effectiveSkipTargetTag
+    const shouldSendEnv =
+      envText !== origEnvText ||
+      envText.trim() !== '' ||
+      scanComposeTemplateVars(yamlText).length > 0
+    const finalEnvPath =
+      envPath.trim() || (composeBaseDir ? `${composeBaseDir}/.env` : undefined)
     const res = await api.updateAppCompose({
       appKey: app.key,
       content: yamlText,
       targetComposePath: needYamlSaveChoice ? effectiveYamlTargetFile || undefined : undefined,
+      envPath: shouldSendEnv ? finalEnvPath : undefined,
+      envContent: shouldSendEnv ? envText : undefined,
       serviceKey: service.key,
       policyMode: effectivePolicy,
       policyPrefix: policyPrefixVal,
@@ -1071,6 +1108,24 @@ function VersionPickerModalBody({
     deleteRemovedImages?: boolean
     deleteRemovedFileIds?: string[]
   }) => {
+    if (app?.hostId) {
+      const targetImages = resolveComposeServiceImages(yamlText, parseDotEnvText(envText))
+      if (targetImages.length > 0) {
+        try {
+          const authCheck = await api.checkImagesAuth(app.hostId, targetImages)
+          const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
+          if (missingAuth) {
+            setPendingAuthResume({
+              image: missingAuth.image,
+              resume: () => void executeYamlConfigOrPrompt(opts),
+            })
+            return
+          }
+        } catch {
+          // ignore precheck network error
+        }
+      }
+    }
     if (isSvcStopped) {
       setStoppedPending({ kind: 'yaml', opts })
       return
@@ -1222,6 +1277,22 @@ function VersionPickerModalBody({
       capAdd: cmdCfg.capAdd,
       hostname: cmdCfg.hostname.trim(),
       extraHosts: cmdCfg.extraHosts,
+    }
+
+    if (app.hostId && targetImg) {
+      try {
+        const authCheck = await api.checkImagesAuth(app.hostId, [targetImg])
+        const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
+        if (missingAuth) {
+          setPendingAuthResume({
+            image: missingAuth.image,
+            resume: () => void handleSubmitConfig(),
+          })
+          return
+        }
+      } catch {
+        // ignore precheck network error
+      }
     }
 
     if (isSvcStopped) {
@@ -1995,6 +2066,12 @@ function VersionPickerModalBody({
                 hostName={yamlHostName || app?.hostName}
                 excludeAppKey={app?.key}
                 composeBaseDir={composeBaseDir}
+                defaultUploadDir={composeBaseDir}
+                envPath={envPath || (composeBaseDir ? `${composeBaseDir}/.env` : '.env')}
+                onChangeEnvPath={setEnvPath}
+                envText={envText}
+                origEnvText={origEnvText}
+                onChangeEnvText={setEnvText}
                 textValue={yamlText}
                 origTextValue={origYaml}
                 origConfigs={origYamlConfigs}
@@ -2015,7 +2092,10 @@ function VersionPickerModalBody({
                     ),
                   )
                 }}
-                onResetAll={() => setYamlText(origYaml)}
+                onResetAll={() => {
+                  setYamlText(origYaml)
+                  setEnvText(origEnvText)
+                }}
               />
 
               {overwriteRisks.missingServices.length > 0 && (
@@ -2068,6 +2148,7 @@ function VersionPickerModalBody({
                 hostId={app?.hostId}
                 hostName={app?.hostName}
                 excludeAppKey={app?.key}
+                defaultUploadDir={`/volume1/docker/${app?.name || appName || 'app'}`}
                 textValue={cmdText}
                 origTextValue={origCmdText}
                 origConfigs={[origCmdCfg]}
@@ -2221,6 +2302,20 @@ function VersionPickerModalBody({
           }
         }}
         onCancel={() => setStoppedPending(null)}
+      />
+
+      <RegistryCredentialModal
+        open={Boolean(pendingAuthResume)}
+        trigger="update"
+        pendingImage={pendingAuthResume?.image}
+        existingCreds={regCredsQuery.data?.items ?? []}
+        onClose={() => setPendingAuthResume(null)}
+        onSaved={() => {
+          const cb = pendingAuthResume?.resume
+          setPendingAuthResume(null)
+          void qc.invalidateQueries({ queryKey: ['regCreds'] })
+          cb?.()
+        }}
       />
     </Flex>
   )

@@ -548,6 +548,8 @@ export interface AppComposeResponse {
   editable: boolean
   content: string
   composePath?: string
+  envPath?: string
+  envContent?: string
   projectName?: string
   hostName?: string
   pathMissing?: boolean
@@ -577,6 +579,8 @@ export interface UpdateAppComposePayload {
   appKey: string
   content: string
   targetComposePath?: string
+  envPath?: string
+  envContent?: string
   serviceKey?: string
   policyMode?: string
   policyPrefix?: string
@@ -769,8 +773,19 @@ export interface NotificationDraft {
 
 export interface RegistryCred {
   registry: string
+  originalRegistry?: string
   username: string
   secret?: string
+}
+
+export interface ImageAuthCheckItem {
+  image: string
+  registry: string
+  repository: string
+  authRequired: boolean
+  hasCred: boolean
+  matchedScope?: string
+  error?: string
 }
 
 export interface LayerProgress {
@@ -993,6 +1008,7 @@ export interface PortCheckResult {
 export interface DirCheckItem {
   path: string
   exists: boolean
+  isFile?: boolean
 }
 
 export interface CreateComposePayload {
@@ -1000,6 +1016,8 @@ export interface CreateComposePayload {
   projectName: string
   composePath: string
   content: string
+  envPath?: string
+  envContent?: string
   startAfter?: boolean
 }
 
@@ -1184,6 +1202,46 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ projectName, path, subFolder }),
     }),
+  uploadHostFile: async (
+    hostId: string,
+    file: File,
+    opts: { targetPath?: string; targetDir?: string; fileName?: string; mode?: string },
+  ) => {
+    const locale = useUIStore.getState().locale
+    const fd = new FormData()
+    fd.append('file', file)
+    if (opts.targetPath) fd.append('targetPath', opts.targetPath)
+    if (opts.targetDir) fd.append('targetDir', opts.targetDir)
+    if (opts.fileName) fd.append('fileName', opts.fileName)
+    if (opts.mode) fd.append('mode', opts.mode)
+    const res = await fetch(`${apiBase()}/hosts/${encodeURIComponent(hostId)}/files/upload`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'X-DKStore-Lang': locale,
+        'Accept-Language': locale,
+      },
+      body: fd,
+    })
+    const body = await res.json().catch(() => null)
+    if (!res.ok) {
+      const err = body?.error
+      const apiErr = new ApiError(
+        res.status,
+        err?.code ?? 'http_error',
+        err?.message ?? `HTTP ${res.status}`,
+      )
+      if (isAuthExpiredError(apiErr)) {
+        for (const listener of unauthorizedListeners) listener(apiErr)
+      }
+      throw apiErr
+    }
+    return body as { ok: boolean; path: string; size: number }
+  },
+  readHostFile: (hostId: string, path: string) =>
+    request<{ path: string; content: string }>(
+      `/hosts/${encodeURIComponent(hostId)}/files/read?path=${encodeURIComponent(path)}`,
+    ),
   previewDeleteApp: (appKey: string) =>
     request<DeleteAppPreviewResponse>(`/apps/delete-preview?key=${encodeURIComponent(appKey)}`),
   previewComposeRemoval: (payload: PreviewComposeRemovalPayload) =>
@@ -1314,7 +1372,20 @@ export const api = {
 
   listRegCreds: () => request<{ items: RegistryCred[] }>('/registry-credentials'),
   saveRegCred: (cred: RegistryCred) =>
-    request<{ ok: boolean }>('/registry-credentials', { method: 'POST', body: JSON.stringify(cred) }),
+    request<{ ok: boolean; registry?: string }>('/registry-credentials', {
+      method: 'POST',
+      body: JSON.stringify(cred),
+    }),
+  testRegCred: (payload: RegistryCred & { sampleImage?: string }) =>
+    request<{ ok: boolean; registry: string }>('/registry-credentials/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  checkImagesAuth: (hostId: string, images: string[]) =>
+    request<{ items: ImageAuthCheckItem[] }>('/registry-credentials/check-images', {
+      method: 'POST',
+      body: JSON.stringify({ hostId, images }),
+    }),
   deleteRegCred: (registry: string) =>
     request<{ ok: boolean }>(`/registry-credentials?registry=${encodeURIComponent(registry)}`, {
       method: 'DELETE',

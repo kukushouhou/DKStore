@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -889,10 +890,39 @@ func (a *Adapter) enrichComposeSource(ctx context.Context, app *platform.App) {
 	app.Project.SourceReadable = readable
 	for i := range app.Services {
 		svc := &app.Services[i]
-		if img, ok := declaredImages[svc.Name]; ok && !strings.HasPrefix(svc.ImageRef, "sha256:") {
+		if img, ok := declaredImages[svc.Name]; ok && img != "" && !strings.Contains(img, "$") && !strings.HasPrefix(svc.ImageRef, "sha256:") {
 			svc.ImageRef = img
 		}
 	}
+}
+
+// ReadHostFile 读取目标主机指定绝对路径的文件内容（供 .env 读取等调用）。
+func (a *Adapter) ReadHostFile(ctx context.Context, filePath string) ([]byte, error) {
+	clean, err := transport.ValidateFullWriteFilePath(filePath)
+	if err != nil {
+		return nil, err
+	}
+	return a.tr.ReadFile(ctx, clean)
+}
+
+// WriteHostFile 将单文件按指定权限原子写入目标主机指定绝对路径（自动创建缺失父目录）。
+func (a *Adapter) WriteHostFile(ctx context.Context, filePath string, data []byte, mode uint32) error {
+	clean, err := transport.ValidateFullWriteFilePath(filePath)
+	if err != nil {
+		return err
+	}
+	perm := os.FileMode(mode)
+	if perm == 0 {
+		perm = 0o644
+	}
+	if fwTr, ok := a.tr.(transport.HostFileWriteTransport); ok {
+		return fwTr.WriteFileWithPerm(ctx, clean, data, perm)
+	}
+	execTr, ok := a.tr.(transport.ExecutableTransport)
+	if !ok {
+		return i18n.NewEngineError(i18n.MsgDockerNoExec)
+	}
+	return execTr.WriteFileAtomic(ctx, clean, data, "")
 }
 
 func (a *Adapter) getJSON(ctx context.Context, path string, out any) error {
@@ -994,47 +1024,10 @@ func parseComposeImages(yamlBytes []byte, env map[string]string) map[string]stri
 	return out
 }
 
-var reVar = regexp.MustCompile(`\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
-
 func expandEnv(s string, env map[string]string) string {
-	return reVar.ReplaceAllStringFunc(s, func(match string) string {
-		if strings.HasPrefix(match, "${") {
-			inner := match[2 : len(match)-1]
-			if k, def, ok := strings.Cut(inner, ":-"); ok {
-				if v := env[k]; v != "" {
-					return v
-				}
-				return def
-			}
-			if k, def, ok := strings.Cut(inner, "-"); ok {
-				if v, exists := env[k]; exists {
-					return v
-				}
-				return def
-			}
-			return env[inner]
-		}
-		return env[match[1:]]
-	})
+	return ExpandEnv(s, env)
 }
 
 func parseDotEnv(b []byte) map[string]string {
-	out := make(map[string]string)
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		line = strings.TrimPrefix(line, "export ")
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		v = strings.Trim(v, `"'`)
-		out[k] = v
-	}
-	return out
+	return ParseDotEnv(b)
 }

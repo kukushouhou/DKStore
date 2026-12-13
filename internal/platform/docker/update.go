@@ -94,6 +94,10 @@ func (a *Adapter) UpdateService(
 		origComposeSHA   string // 更新前的 SHA256（L11：old_compose_sha256 记录的是更新前的值）
 		writtenSHA       string // 写入新内容后的 SHA256（为空表示未改写文件）
 		composeRewritten bool
+		svcEnvPath       string
+		svcOrigEnvBytes  []byte
+		svcEnvExisted    bool
+		svcEnvRewritten  bool
 	)
 	if (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) &&
 		req.Project != nil && len(req.Project.ConfigFiles) > 0 {
@@ -107,15 +111,33 @@ func (a *Adapter) UpdateService(
 				break
 			}
 		}
+		svcEnvPath, _ = a.resolveProjectEnvFileAndContent(ctx, req.Project, composePath)
+		if svcEnvPath != "" {
+			if eb, eErr := a.tr.ReadFile(ctx, svcEnvPath); eErr == nil {
+				svcOrigEnvBytes = eb
+				svcEnvExisted = true
+			}
+		}
 	}
 
-	// restoreCompose 在 Compose 文件已改写、但后续重建或校验失败时写回原内容（审计 M5），返回附带回写结果的错误详情。
+	// restoreCompose 在 Compose 文件或 .env 已改写、但后续重建或校验失败时写回原内容（审计 M5），返回附带回写结果的错误详情。
 	restoreCompose := func(detail string) string {
-		if !composeRewritten {
+		if !composeRewritten && !svcEnvRewritten {
 			return detail
 		}
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
 		defer cancel()
+		if svcEnvRewritten && svcEnvPath != "" {
+			if svcEnvExisted {
+				_ = a.WriteHostFile(rctx, svcEnvPath, svcOrigEnvBytes, 0o600)
+			} else if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+				_ = cleanTr.RemoveHostPaths(rctx, []string{svcEnvPath})
+			}
+			svcEnvRewritten = false
+		}
+		if !composeRewritten {
+			return i18n.EngineDetail(i18n.MsgDockerComposeRestored, detail)
+		}
 		if err := execTr.WriteFileAtomic(rctx, composePath, composeBytes, writtenSHA); err != nil {
 			addLog("restore compose file %s failed: %v", composePath, err)
 			return i18n.EngineDetail(i18n.MsgDockerComposeRestoreErr, detail, err.Error())
@@ -150,10 +172,19 @@ func (a *Adapter) UpdateService(
 	usedComposeCLI := false
 	if (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) &&
 		composePath != "" && req.Project != nil {
-		// 若镜像引用发生变化（如版本标签升级或回退），原子更新 YAML 中对应服务的 image 行
+		// 若镜像引用发生变化（如版本标签升级或回退），优先检查标签是否由 .env 变量控制，否则原子更新 YAML 中对应服务的 image 行
 		if req.OldImageRef != "" && req.TargetImageRef != "" && req.OldImageRef != req.TargetImageRef {
-			updatedYAML, changed := replaceServiceImageInYAML(composeBytes, req.ServiceName, req.TargetImageRef)
-			if changed {
+			updatedYAML, yamlChanged, updatedEnv, envVarName, ok := UpdateServiceImageOrEnv(composeBytes, svcOrigEnvBytes, req.ServiceName, req.TargetImageRef)
+			if ok && envVarName != "" && svcEnvPath != "" {
+				if err := a.WriteHostFile(ctx, svcEnvPath, updatedEnv, 0o600); err != nil {
+					return nil, &platform.UpdateError{
+						Code:    "recreate_failed",
+						Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, svcEnvPath, err.Error()),
+					}
+				}
+				svcEnvRewritten = true
+				addLog("updated %s in env file %s", envVarName, svcEnvPath)
+			} else if ok && yamlChanged {
 				if err := execTr.WriteFileAtomic(ctx, composePath, updatedYAML, origComposeSHA); err != nil {
 					if errors.Is(err, transport.ErrFileConflict) {
 						return nil, &platform.UpdateError{
@@ -1027,15 +1058,11 @@ func ParseComposeServiceMounts(yamlBytes []byte, workDir, projectName string, en
 				if expanded == "" {
 					continue
 				}
-				searchFrom := 0
-				if len(expanded) >= 3 && expanded[1] == ':' && (expanded[2] == '/' || expanded[2] == '\\') {
-					searchFrom = 2
-				}
-				relColon := strings.Index(expanded[searchFrom:], ":")
-				if relColon < 0 {
+				fields := SplitComposeColonFields(expanded)
+				if len(fields) < 2 {
 					continue
 				}
-				src := strings.TrimSpace(expanded[:searchFrom+relColon])
+				src := strings.TrimSpace(fields[0])
 				if src == "" {
 					continue
 				}
@@ -1092,28 +1119,14 @@ func ComposeHasInvalidVolumeTarget(yamlBytes []byte) bool {
 				if s == "" {
 					continue
 				}
-				searchFrom := 0
-				if len(s) >= 3 && s[1] == ':' && (s[2] == '/' || s[2] == '\\') {
-					searchFrom = 2
-				}
-				relColon := strings.Index(s[searchFrom:], ":")
-				if relColon < 0 {
-					if checkTarget(s) {
+				fields := SplitComposeColonFields(s)
+				if len(fields) == 1 {
+					if checkTarget(fields[0]) {
 						return true
 					}
 					continue
 				}
-				rest := s[searchFrom+relColon+1:]
-				tgtSearch := 0
-				if len(rest) >= 3 && rest[1] == ':' && (rest[2] == '/' || rest[2] == '\\') {
-					tgtSearch = 2
-				}
-				modeColon := strings.Index(rest[tgtSearch:], ":")
-				target := rest
-				if modeColon >= 0 {
-					target = rest[:tgtSearch+modeColon]
-				}
-				if checkTarget(target) {
+				if len(fields) >= 2 && checkTarget(fields[1]) {
 					return true
 				}
 			case map[string]any:
@@ -1398,8 +1411,56 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		LogChunk:   fmt.Sprintf("Writing updated Compose configuration to %s ...\r\n", composePath),
 	})
 
+	defaultEnvPath := effectiveWorkDir + "/.env"
+	targetEnvPath := defaultEnvPath
+	if strings.TrimSpace(opts.EnvPath) != "" {
+		cleanEnv, vErr := transport.ValidateFullWriteFilePath(opts.EnvPath)
+		if vErr != nil {
+			return vErr
+		}
+		targetEnvPath = cleanEnv
+	} else if len(project.EnvFiles) > 0 && strings.TrimSpace(project.EnvFiles[0]) != "" && !relocated {
+		targetEnvPath = resolvePath(effectiveWorkDir, strings.TrimSpace(project.EnvFiles[0]))
+	}
+	var (
+		wroteEnvFile     bool
+		envExistedBefore bool
+		prevEnvBytes     []byte
+		curEnvBytes      []byte
+	)
+	if oldEnv, rErr := a.tr.ReadFile(ctx, targetEnvPath); rErr == nil {
+		envExistedBefore = true
+		prevEnvBytes = oldEnv
+		curEnvBytes = oldEnv
+	}
+	if opts.EnvContent != nil {
+		curEnvBytes = []byte(*opts.EnvContent)
+		if envExistedBefore || strings.TrimSpace(*opts.EnvContent) != "" || targetEnvPath != defaultEnvPath {
+			if err := a.WriteHostFile(ctx, targetEnvPath, curEnvBytes, 0o600); err != nil {
+				return &platform.UpdateError{
+					Code:    "recreate_failed",
+					Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, targetEnvPath, err.Error()),
+				}
+			}
+			wroteEnvFile = true
+		}
+	}
+	rollbackEnv := func(rctx context.Context) {
+		if !wroteEnvFile {
+			return
+		}
+		if envExistedBefore {
+			_ = a.WriteHostFile(rctx, targetEnvPath, prevEnvBytes, 0o600)
+		} else if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+			_ = cleanTr.RemoveHostPaths(rctx, []string{targetEnvPath})
+		}
+	}
+
 	newBytes := []byte(newYAML)
 	if err := execTr.WriteFileAtomic(ctx, composePath, newBytes, expectedSHA); err != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+		rollbackEnv(rctx)
+		cancel()
 		if errors.Is(err, transport.ErrFileConflict) {
 			return &platform.UpdateError{
 				Code:    "external_conflict",
@@ -1431,6 +1492,18 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			envFiles = nil
 		}
 	}
+	if targetEnvPath != defaultEnvPath && (wroteEnvFile || envExistedBefore) {
+		hasTargetEnv := false
+		for _, ef := range envFiles {
+			if resolvePath(effectiveWorkDir, ef) == targetEnvPath {
+				hasTargetEnv = true
+				break
+			}
+		}
+		if !hasTargetEnv {
+			envFiles = append([]string{targetEnvPath}, envFiles...)
+		}
+	}
 
 	removeOrphans := len(removedSvcs) > 0 && opts.ConfirmRemoveServices
 	preserveStopped := opts.StartAfter != nil && !*opts.StartAfter
@@ -1455,42 +1528,50 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 
 	var runErr error
 	pullViaCompose := true
-	if len(opts.MirrorPairs) > 0 {
-		if svcImgs, vErr := ValidateComposeYAML(newYAML); vErr == nil && len(svcImgs) > 0 {
-			hasCustomMatch := false
-			allConcrete := true
-			for _, ref := range svcImgs {
-				if strings.Contains(ref, "$") {
-					allConcrete = false
-					break
-				}
-				regHost, _, _ := splitImageRegistryAndRepoPath(ref)
-				if regHost != "" && regHost != "docker.io" {
-					for _, mp := range opts.MirrorPairs {
-						if NormalizeRegistrySource(mp.Source) == regHost && len(mp.URLs) > 0 {
-							hasCustomMatch = true
-							break
-						}
-					}
-				}
+	if svcImgs, vErr := ValidateComposeYAML(newYAML); vErr == nil && len(svcImgs) > 0 {
+		envMap := ParseDotEnv(curEnvBytes)
+		resolvedRefs := make([]string, 0, len(svcImgs))
+		hasAuthOrMirror := false
+		allConcrete := true
+		for _, rawRef := range svcImgs {
+			ref := strings.TrimSpace(ExpandEnv(rawRef, envMap))
+			if ref == "" {
+				continue
 			}
-			if hasCustomMatch && allConcrete {
-				prePullOK := true
-				seenRef := make(map[string]bool)
-				for _, ref := range svcImgs {
-					if seenRef[ref] {
-						continue
-					}
-					seenRef[ref] = true
-					if _, _, pErr := a.pullImageWithMirrorPairs(ctx, execTr, ref, "", opts.LayerSizes, opts.MirrorPairs, emit); pErr != nil {
-						prePullOK = false
-						runErr = fmt.Errorf("compose pull: %w", pErr)
+			if strings.Contains(ref, "$") {
+				allConcrete = false
+				break
+			}
+			resolvedRefs = append(resolvedRefs, ref)
+			if opts.RegistryAuths[ref] != "" {
+				hasAuthOrMirror = true
+			}
+			regHost, _, _ := splitImageRegistryAndRepoPath(ref)
+			if regHost != "" && regHost != "docker.io" {
+				for _, mp := range opts.MirrorPairs {
+					if NormalizeRegistrySource(mp.Source) == regHost && len(mp.URLs) > 0 {
+						hasAuthOrMirror = true
 						break
 					}
 				}
-				if prePullOK {
-					pullViaCompose = false
+			}
+		}
+		if hasAuthOrMirror && allConcrete && len(resolvedRefs) > 0 {
+			prePullOK := true
+			seenRef := make(map[string]bool)
+			for _, ref := range resolvedRefs {
+				if seenRef[ref] {
+					continue
 				}
+				seenRef[ref] = true
+				if _, _, pErr := a.pullImageWithMirrorPairs(ctx, execTr, ref, opts.RegistryAuths[ref], opts.LayerSizes, opts.MirrorPairs, emit); pErr != nil {
+					prePullOK = false
+					runErr = fmt.Errorf("compose pull: %w", pErr)
+					break
+				}
+			}
+			if prePullOK {
+				pullViaCompose = false
 			}
 		}
 	}
@@ -1549,6 +1630,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			errCode = "pull_failed"
 		}
 
+		rollbackEnv(rctx)
 		if targetExistedBefore {
 			if rErr := execTr.WriteFileAtomic(rctx, composePath, prevTargetBytes, writtenSHA); rErr != nil {
 				return &platform.UpdateError{

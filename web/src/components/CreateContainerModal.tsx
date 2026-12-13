@@ -49,12 +49,17 @@ import {
   buildComposeYamlFromConfig,
   buildDockerRunCommand,
   cloneEditableConfig,
+  deriveComposeProjectName,
   parseComposeServices,
   parseDockerRunCommand,
+  parseDotEnvText,
   patchComposeServiceInYaml,
+  resolveComposeServiceImages,
+  scanComposeTemplateVars,
   type EditableServiceConfig,
 } from './configSync'
 import HostCard from './HostCard'
+import RegistryCredentialModal from './RegistryCredentialModal'
 import {
   EXTRACT_BAR_COLOR,
   areJobLayersReadyForDisplay,
@@ -191,6 +196,11 @@ function CreateContainerModalBody({
     queryKey: ['host-metrics'],
     queryFn: () => api.listHostMetrics(),
     staleTime: 10000,
+  })
+  const regCredsQuery = useQuery({
+    queryKey: ['regCreds'],
+    queryFn: api.listRegCreds,
+    staleTime: 30000,
   })
 
   const hosts = useMemo(() => hostsQuery.data?.items ?? [], [hostsQuery.data?.items])
@@ -430,6 +440,12 @@ function CreateContainerModalBody({
   // Step 4: 参数配置状态
   const [yamlText, setYamlText] = useState('')
   const [origYamlText, setOrigYamlText] = useState('')
+  const [envText, setEnvText] = useState('')
+  const [origEnvText, setOrigEnvText] = useState('')
+  const [envPath, setEnvPath] = useState('')
+  const [envPathDirty, setEnvPathDirty] = useState(false)
+  const lastPreparedRawRef = useRef<string>('')
+  const [pendingAuthImage, setPendingAuthImage] = useState('')
   const [cmdCfg, setCmdCfg] = useState<EditableServiceConfig | null>(null)
   const [origCmdCfg, setOrigCmdCfg] = useState<EditableServiceConfig | null>(null)
   const [cmdText, setCmdText] = useState('')
@@ -480,8 +496,7 @@ function CreateContainerModalBody({
       }
       setRunMode('compose')
       if (!entityNameDirty || !entityName.trim()) {
-        const firstSvc = parsedComposePreview[0]
-        setEntityName(deriveEntityNameFromImage(firstSvc.name || firstSvc.image))
+        setEntityName(deriveComposeProjectName(trimmed))
       }
     } else if (sourceKind === 'docker_run') {
       const parsedRun = parseDockerRunCommand(trimmed, '')
@@ -542,8 +557,17 @@ function CreateContainerModalBody({
 
     setLoadingStep4(true)
     try {
+      const curRaw = rawSource.trim()
+      if (effectiveMode === 'compose' && (!envPathDirty || !envPath.trim())) {
+        setEnvPath(`${cleanDir}/.env`)
+      }
+      if (lastPreparedRawRef.current !== curRaw) {
+        lastPreparedRawRef.current = curRaw
+        setEnvText('')
+        setOrigEnvText('')
+      }
       if (sourceKind === 'compose') {
-        const initYaml = rawSource.trim()
+        const initYaml = curRaw
         setYamlText(initYaml)
         setOrigYamlText(initYaml)
       } else if (sourceKind === 'docker_run') {
@@ -643,13 +667,37 @@ function CreateContainerModalBody({
 
     setSubmittingInstall(true)
     try {
+      const targetImages =
+        effectiveMode === 'compose'
+          ? resolveComposeServiceImages(yamlText, parseDotEnvText(envText))
+          : cmdCfg?.image.trim()
+            ? [cmdCfg.image.trim()]
+            : []
+      if (targetImages.length > 0) {
+        try {
+          const authCheck = await api.checkImagesAuth(selectedHostId, targetImages)
+          const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
+          if (missingAuth) {
+            setPendingAuthImage(missingAuth.image)
+            return
+          }
+        } catch {
+          // 网络抖动无法预检时放行交由安装任务执行兜底
+        }
+      }
+
       if (effectiveMode === 'compose') {
         const cleanDir = composeDir.trim().replace(/\/+$/, '')
+        const shouldSendEnv =
+          envText.trim() !== '' || scanComposeTemplateVars(yamlText).length > 0
+        const finalEnvPath = (envPath.trim() || `${cleanDir}/.env`).trim()
         const res = await api.createAppCompose({
           hostId: selectedHostId,
           projectName: cleanName,
           composePath: `${cleanDir}/compose.yaml`,
           content: yamlText,
+          envPath: shouldSendEnv ? finalEnvPath : undefined,
+          envContent: shouldSendEnv ? envText : undefined,
           startAfter: startAfterCreate,
         })
         if (res.job) {
@@ -1825,6 +1873,15 @@ function CreateContainerModalBody({
                 hostId={selectedHostId}
                 hostName={selectedHost?.name}
                 composeBaseDir={cleanComposeDir}
+                defaultUploadDir={cleanComposeDir}
+                envPath={envPath || `${cleanComposeDir}/.env`}
+                onChangeEnvPath={(nextPath) => {
+                  setEnvPath(nextPath)
+                  setEnvPathDirty(true)
+                }}
+                envText={envText}
+                origEnvText={origEnvText}
+                onChangeEnvText={setEnvText}
                 textValue={yamlText}
                 origTextValue={origYamlText}
                 origConfigs={origYamlConfigs}
@@ -1847,7 +1904,10 @@ function CreateContainerModalBody({
                     ),
                   )
                 }}
-                onResetAll={() => setYamlText(origYamlText)}
+                onResetAll={() => {
+                  setYamlText(origYamlText)
+                  setEnvText(origEnvText)
+                }}
               />
             ) : (
               cmdCfg &&
@@ -1857,6 +1917,7 @@ function CreateContainerModalBody({
                   scene="create"
                   hostId={selectedHostId}
                   hostName={selectedHost?.name}
+                  defaultUploadDir={`/volume1/docker/${entityName.trim() || 'app'}`}
                   textValue={cmdText}
                   origTextValue={origCmdText}
                   origConfigs={[origCmdCfg]}
@@ -1944,6 +2005,20 @@ function CreateContainerModalBody({
           const dir = filePath.replace(/\/compose\.ya?ml$/i, '').replace(/\/docker-compose\.ya?ml$/i, '')
           setComposeDir(dir || '/')
           setFolderPickerOpen(false)
+        }}
+      />
+
+      {/* 点击「立即安装」时按需弹出的私有镜像仓库凭证窗口，保存后自动继续安装 */}
+      <RegistryCredentialModal
+        open={Boolean(pendingAuthImage)}
+        trigger="install"
+        pendingImage={pendingAuthImage || undefined}
+        existingCreds={regCredsQuery.data?.items ?? []}
+        onClose={() => setPendingAuthImage('')}
+        onSaved={() => {
+          setPendingAuthImage('')
+          void qc.invalidateQueries({ queryKey: ['regCreds'] })
+          void handleInstallSubmit()
         }}
       />
     </>

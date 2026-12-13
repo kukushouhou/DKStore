@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kukushouhou/DKStore/internal/auth"
@@ -134,6 +135,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/hosts/{id}/dirs", s.requireAuth(s.handleListHostDirs))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/sub-mkdir", s.requireAuth(s.handleCreateHostSubDir))
 	mux.HandleFunc("POST /api/v1/hosts/{id}/check-compose-dir", s.requireAuth(s.handleCheckHostComposeDir))
+	mux.HandleFunc("POST /api/v1/hosts/{id}/files/upload", s.requireAuth(s.handleUploadHostFile))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/files/read", s.requireAuth(s.handleReadHostFile))
 	mux.HandleFunc("POST /api/v1/hosts/test", s.requireAuth(s.handleTestHost))
 	mux.HandleFunc("POST /api/v1/hosts/keygen", s.requireAuth(s.handleKeygen))
 
@@ -149,6 +152,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/registry-credentials", s.requireAuth(s.handleListRegCreds))
 	mux.HandleFunc("POST /api/v1/registry-credentials", s.requireAuth(s.handleSaveRegCred))
+	mux.HandleFunc("POST /api/v1/registry-credentials/test", s.requireAuth(s.handleTestRegCred))
+	mux.HandleFunc("POST /api/v1/registry-credentials/check-images", s.requireAuth(s.handleCheckImagesAuth))
 	mux.HandleFunc("DELETE /api/v1/registry-credentials", s.requireAuth(s.handleDeleteRegCred))
 
 	mux.HandleFunc("GET /api/v1/updates", s.requireAuth(s.handleListUpdates))
@@ -962,17 +967,95 @@ func (s *Server) handleListRegCreds(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveRegCred(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
 	var in registry.Creds
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", err.Error())
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	normScope := registry.NormalizeCredentialScope(in.Registry)
+	regHost, repoPrefix := registry.SplitCredentialScope(normScope)
+	if regHost != "" && registry.IsMultiTenantPublicRegistry(regHost) && repoPrefix == "" {
+		msg := fmt.Sprintf("%s 为多用户公共平台，请指定命名空间或镜像路径（如 %s/%s）", regHost, regHost, strings.TrimSpace(in.Username))
+		if lang == i18n.EnUS {
+			msg = fmt.Sprintf("%s is a public multi-tenant registry; please include a namespace or repository path (e.g. %s/%s)", regHost, regHost, strings.TrimSpace(in.Username))
+		}
+		writeError(w, lang, http.StatusBadRequest, "bad_request", msg)
+		return
+	}
+	in.Registry = normScope
 	if err := s.d.Reg.SaveCredential(r.Context(), in); err != nil {
-		lang := s.langOf(r)
 		writeError(w, lang, http.StatusBadRequest, "bad_request", i18n.LocalizeError(lang, err))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "registry": normScope})
+}
+
+func (s *Server) handleTestRegCred(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	var body struct {
+		Registry         string `json:"registry"`
+		OriginalRegistry string `json:"originalRegistry"`
+		Username         string `json:"username"`
+		Secret           string `json:"secret"`
+		SampleImage      string `json:"sampleImage"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	normScope := registry.NormalizeCredentialScope(body.Registry)
+	regHost, repoPrefix := registry.SplitCredentialScope(normScope)
+	if regHost != "" && registry.IsMultiTenantPublicRegistry(regHost) && repoPrefix == "" {
+		msg := fmt.Sprintf("%s 为多用户公共平台，请指定命名空间或镜像路径（如 %s/%s）", regHost, regHost, strings.TrimSpace(body.Username))
+		if lang == i18n.EnUS {
+			msg = fmt.Sprintf("%s is a public multi-tenant registry; please include a namespace or repository path (e.g. %s/%s)", regHost, regHost, strings.TrimSpace(body.Username))
+		}
+		writeError(w, lang, http.StatusBadRequest, "bad_request", msg)
+		return
+	}
+	err := s.d.Reg.TestCredential(r.Context(), registry.Creds{
+		Registry:         normScope,
+		OriginalRegistry: body.OriginalRegistry,
+		Username:         body.Username,
+		Secret:           body.Secret,
+	}, body.SampleImage)
+	if err != nil {
+		writeError(w, lang, http.StatusBadRequest, "auth_failed", i18n.LocalizeError(lang, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "registry": normScope})
+}
+
+func (s *Server) handleCheckImagesAuth(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		HostID string   `json:"hostId"`
+		Images []string `json:"images"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	var skipFn func(string) bool
+	if hid := strings.TrimSpace(body.HostID); hid != "" && s.d.Hosts != nil {
+		if ad, _, err := s.d.Hosts.OpenAdapter(r.Context(), hid); err == nil {
+			defer ad.Close()
+			if upAd, ok := ad.(platform.UpdateCapableAdapter); ok {
+				var mu sync.Mutex
+				skipFn = func(img string) bool {
+					pr, pErr := version.ParseImageRef(img)
+					if pErr == nil && (pr.Tag == "" || strings.EqualFold(pr.Tag, "latest")) && pr.Digest == "" {
+						return false
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					return upAd.HasLocalImage(r.Context(), img)
+				}
+			}
+		}
+	}
+	items := s.d.Reg.CheckImagesAuth(r.Context(), body.Images, skipFn)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) handleDeleteRegCred(w http.ResponseWriter, r *http.Request) {
@@ -1281,6 +1364,8 @@ func (s *Server) handleUpdateAppCompose(w http.ResponseWriter, r *http.Request) 
 		Content               string   `json:"content"`
 		YAML                  string   `json:"yaml"`
 		TargetComposePath     string   `json:"targetComposePath"`
+		EnvPath               string   `json:"envPath"`
+		EnvContent            *string  `json:"envContent"`
 		ServiceKey            string   `json:"serviceKey"`
 		PolicyMode            string   `json:"policyMode"`
 		PolicyPrefix          string   `json:"policyPrefix"`
@@ -1313,6 +1398,8 @@ func (s *Server) handleUpdateAppCompose(w http.ResponseWriter, r *http.Request) 
 		AppKey:                key,
 		Content:               yamlContent,
 		TargetComposePath:     body.TargetComposePath,
+		EnvPath:               body.EnvPath,
+		EnvContent:            body.EnvContent,
 		ServiceKey:            body.ServiceKey,
 		PolicyMode:            body.PolicyMode,
 		PolicyPrefix:          body.PolicyPrefix,

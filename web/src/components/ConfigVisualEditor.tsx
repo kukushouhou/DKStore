@@ -22,9 +22,11 @@ import {
   CaretRightOutlined,
   DeleteOutlined,
   FolderOpenOutlined,
+  KeyOutlined,
   PlusOutlined,
   QuestionCircleOutlined,
   RollbackOutlined,
+  UploadOutlined,
 } from '@ant-design/icons'
 import { useQuery } from '@tanstack/react-query'
 import { api, showApiError } from '../api/client'
@@ -33,10 +35,18 @@ import { HostFolderPickerModal } from './ComposeSaveLocationBar'
 import {
   cloneEditableConfig,
   diffConfigLists,
+  expandComposeValue,
+  extractSingleVarBinding,
+  generateRandomHexSecret,
   isBindMountPath,
+  isSensitiveVarName,
+  mergeDotEnvText,
   normalizeNetMode,
   normalizeRestart,
+  parseDotEnvText,
+  removeDotEnvKey,
   restoreServiceChangedValues,
+  scanComposeTemplateVars,
   type DiffChangedItem,
   type EditableServiceConfig,
 } from './configSync'
@@ -48,6 +58,12 @@ export interface ConfigVisualEditorProps {
   hostName?: string
   excludeAppKey?: string
   composeBaseDir?: string
+  defaultUploadDir?: string
+  envPath?: string
+  onChangeEnvPath?: (nextPath: string) => void
+  envText?: string
+  origEnvText?: string
+  onChangeEnvText?: (nextEnvText: string) => void
   startAfterCreate?: boolean
   onChangeStartAfterCreate?: (next: boolean) => void
   onValidationChange?: (hasBlockers: boolean, summaryText: string) => void
@@ -135,6 +151,49 @@ function computeLineDiff(oldText: string, newText: string) {
   return { oldLines, newLines, oldFlags, newFlags }
 }
 
+function isValidResolvedPortSpec(raw: string): boolean {
+  const s = raw.trim()
+  if (!s) return false
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    return n >= 1 && n <= 65535
+  }
+  const rangeMatch = /^(\d+)-(\d+)$/.exec(s)
+  if (rangeMatch) {
+    const a = Number(rangeMatch[1])
+    const b = Number(rangeMatch[2])
+    return a >= 1 && b <= 65535 && a <= b
+  }
+  return false
+}
+
+function buildUploadTargetPath(
+  currentInputPath: string,
+  fallbackBaseDir: string,
+  fileName: string,
+): string {
+  const cleanFile = fileName.replace(/\\/g, '/').split('/').pop()?.trim() || 'uploaded.conf'
+  const base = (fallbackBaseDir || '/volume1/docker').trim().replace(/\\/g, '/').replace(/\/+$/, '') || '/volume1/docker'
+  const cur = currentInputPath.trim().replace(/\\/g, '/')
+  if (!cur) {
+    return `${base}/${cleanFile}`
+  }
+  if (cur.endsWith('/')) {
+    return `${cur.replace(/\/+$/, '')}/${cleanFile}`
+  }
+  const resolved = cur.startsWith('/') ? cur : resolveCheckBindPath(cur, base) || base
+  if (resolved === base) {
+    return `${base}/${cleanFile}`
+  }
+  const leaf = resolved.split('/').pop() || ''
+  if (leaf.startsWith('.') || leaf.includes('.')) {
+    const idx = resolved.lastIndexOf('/')
+    const parent = idx > 0 ? resolved.slice(0, idx) : base
+    return `${parent}/${cleanFile}`
+  }
+  return `${resolved.replace(/\/+$/, '')}/${cleanFile}`
+}
+
 export default function ConfigVisualEditor({
   mode,
   scene = 'update',
@@ -142,6 +201,12 @@ export default function ConfigVisualEditor({
   hostName,
   excludeAppKey,
   composeBaseDir,
+  defaultUploadDir,
+  envPath,
+  onChangeEnvPath,
+  envText = '',
+  origEnvText = '',
+  onChangeEnvText,
   startAfterCreate = true,
   onChangeStartAfterCreate,
   onValidationChange,
@@ -160,12 +225,95 @@ export default function ConfigVisualEditor({
   const isUpdateScene = scene === 'update'
   const [selectedSvcName, setSelectedSvcName] = useState<string>('')
   const [createTextExpanded, setCreateTextExpanded] = useState<boolean>(false)
+  const [dotEnvExpanded, setDotEnvExpanded] = useState<boolean>(false)
+  const [dotEnvTab, setDotEnvTab] = useState<'kv' | 'raw'>('kv')
+  const [newDotEnvKey, setNewDotEnvKey] = useState<string>('')
+  const [newDotEnvVal, setNewDotEnvVal] = useState<string>('')
   const [updateCodeTab, setUpdateCodeTab] = useState<'current' | 'diff'>('current')
   const [customUserForceOpen, setCustomUserForceOpen] = useState<Record<string, boolean>>({})
   const [volKindOverrides, setVolKindOverrides] = useState<Record<string, 'bind' | 'volume'>>({})
   const [rolledPortRows, setRolledPortRows] = useState<Record<string, boolean>>({})
   const [folderPickerRowIdx, setFolderPickerRowIdx] = useState<number | null>(null)
+  const [specialFolderPicker, setSpecialFolderPicker] = useState<'dotenv' | 'envfile' | null>(null)
+  const [uploadingKey, setUploadingKey] = useState<string | null>(null)
   const [hoveredTrashKey, setHoveredTrashKey] = useState<string | null>(null)
+
+  const dotEnvUploadInputRef = useRef<HTMLInputElement | null>(null)
+  const envFileUploadInputRef = useRef<HTMLInputElement | null>(null)
+  const volFileUploadInputRef = useRef<HTMLInputElement | null>(null)
+  const pendingVolUploadIdxRef = useRef<number | null>(null)
+
+  const hasDotEnvSupport = mode === 'yaml' && Boolean(onChangeEnvText)
+  const effectiveEnvPath = useMemo(() => {
+    const explicit = (envPath ?? '').trim()
+    if (explicit) return explicit
+    const base = (composeBaseDir ?? defaultUploadDir ?? '').trim().replace(/\/+$/, '')
+    return base ? `${base}/.env` : '.env'
+  }, [composeBaseDir, defaultUploadDir, envPath])
+
+  const envMap = useMemo(() => parseDotEnvText(envText), [envText])
+  const templateVars = useMemo(
+    () => (mode === 'yaml' ? scanComposeTemplateVars(textValue) : []),
+    [mode, textValue],
+  )
+  const requiredTemplateVars = useMemo(
+    () => templateVars.filter((v) => v.required),
+    [templateVars],
+  )
+  const missingRequiredVars = useMemo(
+    () => requiredTemplateVars.filter((v) => !(envMap[v.name] ?? '').trim()),
+    [envMap, requiredTemplateVars],
+  )
+
+  const allDotEnvRows = useMemo(() => {
+    const seen = new Set<string>()
+    const rows: Array<{
+      name: string
+      value: string
+      defaultValue: string
+      required: boolean
+      requiredHint: string
+      sensitive: boolean
+      fromTemplate: boolean
+    }> = []
+    for (const tv of templateVars) {
+      seen.add(tv.name)
+      rows.push({
+        name: tv.name,
+        value: Object.prototype.hasOwnProperty.call(envMap, tv.name)
+          ? envMap[tv.name]
+          : tv.defaultValue,
+        defaultValue: tv.defaultValue,
+        required: tv.required,
+        requiredHint: tv.requiredHint,
+        sensitive: tv.sensitive,
+        fromTemplate: true,
+      })
+    }
+    for (const [k, v] of Object.entries(envMap)) {
+      if (!seen.has(k)) {
+        seen.add(k)
+        rows.push({
+          name: k,
+          value: v,
+          defaultValue: '',
+          required: false,
+          requiredHint: '',
+          sensitive: isSensitiveVarName(k),
+          fromTemplate: false,
+        })
+      }
+    }
+    return rows
+  }, [envMap, templateVars])
+
+  const updateDotEnvVar = useCallback(
+    (key: string, val: string) => {
+      if (!onChangeEnvText || !key.trim()) return
+      onChangeEnvText(mergeDotEnvText(envText, { [key.trim()]: val }))
+    },
+    [envText, onChangeEnvText],
+  )
 
   const envQuery = useQuery({
     queryKey: ['host-create-env', hostId],
@@ -251,25 +399,36 @@ export default function ConfigVisualEditor({
 
   const svcDiff = activeSvc ? diff.byService[activeSvc.name] : undefined
 
-  // 汇总全部服务的待检测端口
+  // 汇总全部服务的待检测端口（Compose 模式下自动结合 .env / 模板默认值解析端口表达式）
   const allCandidatePorts = useMemo(() => {
-    const out: { hostPort: string; containerPort: string; protocol: string }[] = []
+    const out: { hostIp?: string; hostPort: string; containerPort: string; protocol: string }[] = []
     for (const s of effectiveConfigs) {
       const nm = normalizeNetMode(s.networkMode)
       if (nm === 'host' || nm === 'none') continue
       for (const p of s.ports) {
-        const hp = p.hostPort.trim()
-        if (/^\d+$/.test(hp)) {
+        const rawHp = p.hostPort.trim()
+        const resolvedHp =
+          mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
+        const resolvedCp =
+          mode === 'yaml'
+            ? expandComposeValue(p.containerPort.trim(), envMap).value.trim()
+            : p.containerPort.trim()
+        const resolvedIp =
+          mode === 'yaml' && p.hostIp
+            ? expandComposeValue(p.hostIp.trim(), envMap).value.trim()
+            : p.hostIp?.trim()
+        if (/^\d+$/.test(resolvedHp)) {
           out.push({
-            hostPort: hp,
-            containerPort: p.containerPort.trim() || hp,
+            ...(resolvedIp ? { hostIp: resolvedIp } : {}),
+            hostPort: resolvedHp,
+            containerPort: resolvedCp || resolvedHp,
             protocol: (p.protocol || 'tcp').toLowerCase(),
           })
         }
       }
     }
     return out
-  }, [effectiveConfigs])
+  }, [effectiveConfigs, envMap, mode])
 
   const portsSig = useMemo(
     () => allCandidatePorts.map((p) => `${p.hostPort}/${p.protocol}`).join(','),
@@ -294,22 +453,25 @@ export default function ConfigVisualEditor({
     return () => window.clearTimeout(timer)
   }, [allCandidatePorts, excludeAppKey, hostId, isUpdateScene, origConfigs, portsSig])
 
-  // 汇总全部服务的 bind 目录路径并防抖检测是否存在
+  // 汇总全部服务的 bind 目录路径并防抖检测是否存在（自动展开 ${VAR:-./data}）
   const allBindPaths = useMemo(() => {
     const set = new Set<string>()
     effectiveConfigs.forEach((s) => {
       s.volumes.forEach((v, idx) => {
         const rowKey = `${s.name}:${idx}`
+        const resolvedHostExpr =
+          mode === 'yaml' ? expandComposeValue(v.hostPath, envMap).value.trim() : v.hostPath.trim()
         const kind =
           volKindOverrides[rowKey] ??
-          (v.hostPath.trim() === '' ? 'bind' : isBindMountPath(v.hostPath) ? 'bind' : 'volume')
+          (resolvedHostExpr === '' ? 'bind' : isBindMountPath(resolvedHostExpr) ? 'bind' : 'volume')
         if (kind !== 'bind') return
-        const resolved = resolveCheckBindPath(v.hostPath, composeBaseDir)
+        if (resolvedHostExpr.includes('$')) return
+        const resolved = resolveCheckBindPath(resolvedHostExpr, composeBaseDir)
         if (resolved) set.add(resolved)
       })
     })
     return Array.from(set)
-  }, [composeBaseDir, effectiveConfigs, volKindOverrides])
+  }, [composeBaseDir, effectiveConfigs, envMap, mode, volKindOverrides])
 
   const bindPathsSig = allBindPaths.join('|')
 
@@ -340,18 +502,21 @@ export default function ConfigVisualEditor({
     return () => window.clearTimeout(timer)
   }, [allBindPaths, bindPathsSig, hostId, refreshDirCheck])
 
-  // 表单内重复端口检测与总阻断项统计
+  // 表单内重复端口检测、未解析/非法端口拦截、必填变量缺失拦截与总阻断项统计
   const validationState = useMemo(() => {
     let portConflicts = 0
     let missingDirs = 0
+    const missingReqCount = hasDotEnvSupport ? missingRequiredVars.length : 0
     const portFreq = new Map<string, number>()
 
     for (const s of effectiveConfigs) {
       const nm = normalizeNetMode(s.networkMode)
       if (nm !== 'host' && nm !== 'none') {
         for (const p of s.ports) {
-          const hp = p.hostPort.trim()
-          if (!hp) continue
+          const rawHp = p.hostPort.trim()
+          if (!rawHp) continue
+          const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
+          if (!isValidResolvedPortSpec(hp)) continue
           const proto = (p.protocol || 'tcp').toLowerCase()
           const k = `${hp}/${proto}`
           portFreq.set(k, (portFreq.get(k) ?? 0) + 1)
@@ -363,8 +528,14 @@ export default function ConfigVisualEditor({
       const nm = normalizeNetMode(s.networkMode)
       if (nm !== 'host' && nm !== 'none') {
         for (const p of s.ports) {
-          const hp = p.hostPort.trim()
-          if (!hp) continue
+          const rawHp = p.hostPort.trim()
+          const rawCp = p.containerPort.trim()
+          if (!rawHp && !rawCp) continue
+          const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
+          if (!rawHp || !isValidResolvedPortSpec(hp)) {
+            portConflicts++
+            continue
+          }
           const proto = (p.protocol || 'tcp').toLowerCase()
           const k = `${hp}/${proto}`
           if ((portFreq.get(k) ?? 0) > 1 || portOccupiedMap[k]) {
@@ -374,11 +545,13 @@ export default function ConfigVisualEditor({
       }
       s.volumes.forEach((v, idx) => {
         const rowKey = `${s.name}:${idx}`
+        const resolvedHostExpr =
+          mode === 'yaml' ? expandComposeValue(v.hostPath, envMap).value.trim() : v.hostPath.trim()
         const kind =
           volKindOverrides[rowKey] ??
-          (v.hostPath.trim() === '' ? 'bind' : isBindMountPath(v.hostPath) ? 'bind' : 'volume')
+          (resolvedHostExpr === '' ? 'bind' : isBindMountPath(resolvedHostExpr) ? 'bind' : 'volume')
         if (kind !== 'bind') return
-        const resolved = resolveCheckBindPath(v.hostPath, composeBaseDir)
+        const resolved = resolveCheckBindPath(resolvedHostExpr, composeBaseDir)
         if (resolved && dirExistsMap[resolved] === false) {
           missingDirs++
         }
@@ -386,24 +559,50 @@ export default function ConfigVisualEditor({
     }
 
     let summary = ''
-    if (portConflicts > 0 && missingDirs > 0) {
+    if (missingReqCount === 0 && portConflicts > 0 && missingDirs > 0) {
       summary = t.configEditor.blockerSummaryPortsAndDirs
         .replace('{p}', String(portConflicts))
         .replace('{d}', String(missingDirs))
-    } else if (portConflicts > 0) {
+    } else if (missingReqCount === 0 && portConflicts > 0) {
       summary = t.configEditor.blockerSummaryPortsOnly.replace('{p}', String(portConflicts))
-    } else if (missingDirs > 0) {
+    } else if (missingReqCount === 0 && missingDirs > 0) {
       summary = t.configEditor.blockerSummaryDirsOnly.replace('{d}', String(missingDirs))
+    } else if (missingReqCount > 0 && portConflicts === 0 && missingDirs === 0) {
+      summary = t.configEditor.blockerSummaryReqVars.replace('{r}', String(missingReqCount))
+    } else if (missingReqCount > 0 || portConflicts > 0 || missingDirs > 0) {
+      const parts: string[] = []
+      if (missingReqCount > 0) {
+        parts.push(t.configEditor.blockerPartReqVars.replace('{n}', String(missingReqCount)))
+      }
+      if (portConflicts > 0) {
+        parts.push(t.configEditor.blockerPartPorts.replace('{n}', String(portConflicts)))
+      }
+      if (missingDirs > 0) {
+        parts.push(t.configEditor.blockerPartDirs.replace('{n}', String(missingDirs)))
+      }
+      summary = `${t.configEditor.blockerSummaryCombinedPrefix}${parts.join('、')}`
     }
 
     return {
+      missingReqCount,
       portConflicts,
       missingDirs,
       portFreq,
-      hasBlockers: portConflicts > 0 || missingDirs > 0,
+      hasBlockers: missingReqCount > 0 || portConflicts > 0 || missingDirs > 0,
       summary,
     }
-  }, [composeBaseDir, dirExistsMap, effectiveConfigs, portOccupiedMap, t.configEditor, volKindOverrides])
+  }, [
+    composeBaseDir,
+    dirExistsMap,
+    effectiveConfigs,
+    envMap,
+    hasDotEnvSupport,
+    missingRequiredVars.length,
+    mode,
+    portOccupiedMap,
+    t.configEditor,
+    volKindOverrides,
+  ])
 
   const prevValidationRef = useRef<string>('')
   useEffect(() => {
@@ -542,7 +741,11 @@ export default function ConfigVisualEditor({
     const usedSet = new Set<number>(isUdp ? allOccupiedUdp : allOccupiedTcp)
     for (const s of effectiveConfigs) {
       for (const p of s.ports) {
-        const n = Number.parseInt(p.hostPort.trim(), 10)
+        const effHp =
+          mode === 'yaml'
+            ? expandComposeValue(p.hostPort.trim(), envMap).value.trim()
+            : p.hostPort.trim()
+        const n = Number.parseInt(effHp, 10)
         if (!Number.isNaN(n) && n > 0) usedSet.add(n)
       }
     }
@@ -556,11 +759,120 @@ export default function ConfigVisualEditor({
     }
     const rowKey = `${activeSvc.name}:${rowIdx}`
     setRolledPortRows((prev) => ({ ...prev, [rowKey]: true }))
+    const targetPortObj = activeSvc.ports[rowIdx]
+    const boundVar =
+      hasDotEnvSupport && targetPortObj ? extractSingleVarBinding(targetPortObj.hostPort) : null
+    if (boundVar) {
+      updateDotEnvVar(boundVar.name, String(picked))
+      return
+    }
     updateActiveSvc((d) => {
       if (d.ports[rowIdx]) {
         d.ports[rowIdx].hostPort = String(picked)
       }
     })
+  }
+
+  const handleImportLocalDotEnvFile = async (file: File) => {
+    if (!onChangeEnvText) return
+    try {
+      const text = await file.text()
+      const importedMap = parseDotEnvText(text)
+      // 若当前已有用户填写的变量值则合并覆盖，否则直接载入完整注释与键值
+      const nextText =
+        envText.trim() === '' ? text : mergeDotEnvText(text, parseDotEnvText(envText))
+      // 但用户刚主动导入文件时，以导入文件中的非空值为准覆盖默认空值
+      const finalMerged =
+        envText.trim() === ''
+          ? text
+          : mergeDotEnvText(
+              nextText,
+              Object.fromEntries(
+                Object.entries(importedMap).filter(([, v]) => v.trim() !== ''),
+              ),
+            )
+      onChangeEnvText(finalMerged)
+      if (hostId && effectiveEnvPath.startsWith('/')) {
+        setUploadingKey('dotenv')
+        try {
+          const uploaded = await api.uploadHostFile(hostId, new File([finalMerged], '.env'), {
+            targetPath: effectiveEnvPath,
+            mode: '0600',
+          })
+          onChangeEnvPath?.(uploaded.path)
+          message.success(t.configEditor.uploadedFileMsg.replace('{path}', uploaded.path))
+          return
+        } catch {
+          // 创建阶段目标目录可能尚未建立，将在点击立即安装时连同目录一并写入
+        } finally {
+          setUploadingKey(null)
+        }
+      }
+      message.success(t.configEditor.uploadedFileMsg.replace('{path}', effectiveEnvPath))
+    } catch (e) {
+      showApiError(e)
+    }
+  }
+
+  const handleUploadEnvFileToHost = async (file: File) => {
+    if (!hostId || !activeSvc) return
+    const curPath = activeSvc.envFiles?.[0] || ''
+    const baseDir =
+      composeBaseDir ||
+      defaultUploadDir ||
+      `/volume1/docker/${activeSvc.name.trim() || 'app'}`
+    const targetPath =
+      curPath.trim().startsWith('/')
+        ? curPath.trim()
+        : buildUploadTargetPath('', baseDir, file.name || '.env')
+    setUploadingKey('envfile')
+    try {
+      const res = await api.uploadHostFile(hostId, file, {
+        targetPath,
+        mode: '0600',
+      })
+      updateActiveSvc((d) => {
+        const rest = (d.envFiles ?? []).slice(1)
+        d.envFiles = [res.path, ...rest]
+      })
+      message.success(t.configEditor.uploadedFileMsg.replace('{path}', res.path))
+    } catch (e) {
+      showApiError(e)
+    } finally {
+      setUploadingKey(null)
+    }
+  }
+
+  const handleUploadVolumeFileToHost = async (file: File, rowIdx: number) => {
+    if (!hostId || !activeSvc) return
+    const curRow = activeSvc.volumes[rowIdx]
+    if (!curRow) return
+    const baseDir =
+      composeBaseDir ||
+      defaultUploadDir ||
+      `/volume1/docker/${activeSvc.name.trim() || 'app'}`
+    const targetPath = buildUploadTargetPath(curRow.hostPath, baseDir, file.name)
+    const rowKey = `${activeSvc.name}:${rowIdx}`
+    setUploadingKey(`vol:${rowKey}`)
+    try {
+      const res = await api.uploadHostFile(hostId, file, { targetPath })
+      setDirExistsMap((prev) => ({ ...prev, [res.path]: true }))
+      setVolKindOverrides((prev) => ({ ...prev, [rowKey]: 'bind' }))
+      updateActiveSvc((d) => {
+        if (d.volumes[rowIdx]) {
+          d.volumes[rowIdx].hostPath = res.path
+          if (!d.volumes[rowIdx].containerPath.trim()) {
+            const cleanLeaf = file.name.replace(/\\/g, '/').split('/').pop() || 'config'
+            d.volumes[rowIdx].containerPath = `/app/${cleanLeaf}`
+          }
+        }
+      })
+      message.success(t.configEditor.uploadedFileMsg.replace('{path}', res.path))
+    } catch (e) {
+      showApiError(e)
+    } finally {
+      setUploadingKey(null)
+    }
   }
 
   const handleCreateSingleDir = async (resolvedPath: string) => {
@@ -583,18 +895,21 @@ export default function ConfigVisualEditor({
     const seen = new Set<string>()
     activeSvc.volumes.forEach((v, idx) => {
       const rowKey = `${activeSvc.name}:${idx}`
+      const resolvedHostExpr =
+        mode === 'yaml' ? expandComposeValue(v.hostPath, envMap).value.trim() : v.hostPath.trim()
       const kind =
         volKindOverrides[rowKey] ??
-        (v.hostPath.trim() === '' ? 'bind' : isBindMountPath(v.hostPath) ? 'bind' : 'volume')
+        (resolvedHostExpr === '' ? 'bind' : isBindMountPath(resolvedHostExpr) ? 'bind' : 'volume')
       if (kind !== 'bind') return
-      const resolved = resolveCheckBindPath(v.hostPath, composeBaseDir)
+      if (resolvedHostExpr.includes('$')) return
+      const resolved = resolveCheckBindPath(resolvedHostExpr, composeBaseDir)
       if (resolved && dirExistsMap[resolved] === false && !seen.has(resolved)) {
         seen.add(resolved)
         out.push(resolved)
       }
     })
     return out
-  }, [activeSvc, composeBaseDir, dirExistsMap, volKindOverrides])
+  }, [activeSvc, composeBaseDir, dirExistsMap, envMap, mode, volKindOverrides])
 
   const handleCreateAllActiveDirs = async () => {
     if (!hostId || activeMissingBindDirs.length === 0) return
@@ -756,8 +1071,14 @@ export default function ConfigVisualEditor({
     if (nm === 'host' || nm === 'none') return 0
     let cnt = 0
     for (const p of activeSvc.ports) {
-      const hp = p.hostPort.trim()
-      if (!hp) continue
+      const rawHp = p.hostPort.trim()
+      const rawCp = p.containerPort.trim()
+      if (!rawHp && !rawCp) continue
+      const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
+      if (!rawHp || !isValidResolvedPortSpec(hp)) {
+        cnt++
+        continue
+      }
       const proto = (p.protocol || 'tcp').toLowerCase()
       const k = `${hp}/${proto}`
       if ((validationState.portFreq.get(k) ?? 0) > 1 || portOccupiedMap[k]) {
@@ -765,7 +1086,7 @@ export default function ConfigVisualEditor({
       }
     }
     return cnt
-  }, [activeSvc, portOccupiedMap, validationState.portFreq])
+  }, [activeSvc, envMap, mode, portOccupiedMap, validationState.portFreq])
 
   const activeVolErrorsCount = activeMissingBindDirs.length
 
@@ -1018,6 +1339,20 @@ export default function ConfigVisualEditor({
                   : t.configEditor.expandCmdBtn}
             </Typography.Link>
           )}
+
+          {hasDotEnvSupport && (
+            <Typography.Link
+              onClick={() => setDotEnvExpanded((v) => !v)}
+              style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            >
+              {dotEnvExpanded ? <CaretDownOutlined /> : <CaretRightOutlined />}
+              {dotEnvExpanded
+                ? t.configEditor.collapseDotEnvBtn
+                : allDotEnvRows.length > 0
+                  ? t.configEditor.expandDotEnvBtn.replace('{n}', String(allDotEnvRows.length))
+                  : t.configEditor.expandDotEnvEmptyBtn}
+            </Typography.Link>
+          )}
         </Flex>
 
         {isUpdateScene ? (
@@ -1070,7 +1405,7 @@ export default function ConfigVisualEditor({
 
             <Button
               size="small"
-              disabled={textValue === origTextValue}
+              disabled={textValue === origTextValue && envText === origEnvText}
               onClick={() => {
                 setVisualDrafts({})
                 onResetAll()
@@ -1091,6 +1426,40 @@ export default function ConfigVisualEditor({
           )
         )}
       </Flex>
+
+      {/* 隐藏的本地文件选择器（供 .env 导入、env_file 上传、目录挂载单文件一步上传复用） */}
+      <input
+        ref={dotEnvUploadInputRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0]
+          e.target.value = ''
+          if (f) void handleImportLocalDotEnvFile(f)
+        }}
+      />
+      <input
+        ref={envFileUploadInputRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0]
+          e.target.value = ''
+          if (f) void handleUploadEnvFileToHost(f)
+        }}
+      />
+      <input
+        ref={volFileUploadInputRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.target.files?.[0]
+          const rowIdx = pendingVolUploadIdxRef.current
+          pendingVolUploadIdxRef.current = null
+          e.target.value = ''
+          if (f && rowIdx !== null) void handleUploadVolumeFileToHost(f, rowIdx)
+        }}
+      />
 
       {/* 代码编辑框或双栏对比视图 */}
       {(isUpdateScene || createTextExpanded) && (
@@ -1210,6 +1579,345 @@ export default function ConfigVisualEditor({
             />
           )}
         </>
+      )}
+
+      {/* 默认折叠的 .env 环境文件面板（顶部显示具体可编辑存储路径 + 浏览目录 + 一步上传本地文件） */}
+      {hasDotEnvSupport && dotEnvExpanded && (
+        <div
+          style={{
+            borderRadius: token.borderRadiusLG,
+            border: `1px solid ${token.colorBorderSecondary}`,
+            background: token.colorBgContainer,
+            overflow: 'hidden',
+          }}
+        >
+          <Flex
+            wrap="wrap"
+            align="center"
+            justify="space-between"
+            gap={8}
+            style={{
+              padding: '8px 12px',
+              background: token.colorFillAlter,
+              borderBottom: `1px solid ${token.colorBorderSecondary}`,
+            }}
+          >
+            <Space size={8} wrap>
+              <Segmented
+                size="small"
+                value={dotEnvTab}
+                onChange={(v) => setDotEnvTab(v as 'kv' | 'raw')}
+                options={[
+                  { value: 'kv', label: `${t.configEditor.dotEnvTabKv} (${allDotEnvRows.length})` },
+                  { value: 'raw', label: t.configEditor.dotEnvTabRaw },
+                ]}
+              />
+            </Space>
+
+            <Flex align="center" gap={6} style={{ flex: '1 1 320px', maxWidth: 480 }}>
+              <Typography.Text
+                type="secondary"
+                style={{ fontSize: 12, flexShrink: 0 }}
+              >
+                {t.configEditor.storagePathLabel}
+              </Typography.Text>
+              <Input
+                size="small"
+                value={effectiveEnvPath}
+                onChange={(e) => onChangeEnvPath?.(e.target.value)}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontFamily: token.fontFamilyCode,
+                  fontSize: 12,
+                }}
+                suffix={
+                  hostId ? (
+                    <Tooltip title={t.configEditor.volPickFolderTip}>
+                      <FolderOpenOutlined
+                        onClick={() => setSpecialFolderPicker('dotenv')}
+                        style={{ color: token.colorTextSecondary, cursor: 'pointer' }}
+                      />
+                    </Tooltip>
+                  ) : null
+                }
+              />
+              <Tooltip title={t.configEditor.uploadLocalEnvTip}>
+                <Button
+                  size="small"
+                  icon={<UploadOutlined />}
+                  loading={uploadingKey === 'dotenv'}
+                  onClick={() => dotEnvUploadInputRef.current?.click()}
+                >
+                  {t.configEditor.uploadFileShortBtn}
+                </Button>
+              </Tooltip>
+            </Flex>
+          </Flex>
+
+          {dotEnvTab === 'raw' ? (
+            <div style={{ padding: 10 }}>
+              <Input.TextArea
+                rows={6}
+                spellCheck={false}
+                value={envText}
+                onChange={(e) => onChangeEnvText?.(e.target.value)}
+                placeholder="APP_VERSION=0.1.1&#10;MYSQL_HOST_PORT=13306"
+                style={{
+                  fontFamily: token.fontFamilyCode,
+                  fontSize: 12.5,
+                  lineHeight: 1.55,
+                }}
+              />
+            </div>
+          ) : (
+            <div>
+              {allDotEnvRows.length > 0 && (
+                <Flex align="center" gap={8} style={colHeaderStyle}>
+                  <span style={{ flex: 0.9, minWidth: 0 }}>{t.configEditor.dotEnvColName}</span>
+                  <span style={{ flex: 1.3, minWidth: 0 }}>{t.configEditor.dotEnvColVal}</span>
+                  <span style={{ flex: 1, minWidth: 0 }}>{t.configEditor.dotEnvColDefault}</span>
+                  <span style={{ width: 28, flexShrink: 0 }} />
+                </Flex>
+              )}
+              <div style={{ padding: 10, maxHeight: 220, overflowY: 'auto' }}>
+                <Flex vertical gap={8}>
+                  {allDotEnvRows.length === 0 && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {t.configEditor.dotEnvEmptyHint}
+                    </Typography.Text>
+                  )}
+                  {allDotEnvRows.map((row) => (
+                    <Flex key={row.name} align="center" gap={8}>
+                      <Typography.Text
+                        ellipsis={{ tooltip: row.name }}
+                        style={{
+                          flex: 0.9,
+                          minWidth: 0,
+                          fontFamily: token.fontFamilyCode,
+                          fontSize: 12.5,
+                          fontWeight: row.required ? 600 : 500,
+                        }}
+                      >
+                        {row.name}
+                        {row.required && <span style={{ color: token.colorError }}> *</span>}
+                      </Typography.Text>
+                      <Flex gap={4} style={{ flex: 1.3, minWidth: 0 }}>
+                        <Input
+                          size="small"
+                          status={row.required && !row.value.trim() ? 'error' : undefined}
+                          value={row.value}
+                          placeholder={row.requiredHint || row.defaultValue}
+                          onChange={(e) => updateDotEnvVar(row.name, e.target.value)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            fontFamily: token.fontFamilyCode,
+                            fontSize: 12.5,
+                          }}
+                        />
+                        {row.sensitive && (
+                          <Button
+                            size="small"
+                            icon={<KeyOutlined />}
+                            onClick={() =>
+                              updateDotEnvVar(row.name, generateRandomHexSecret(row.name))
+                            }
+                          >
+                            {t.configEditor.reqVarGenRandomBtn}
+                          </Button>
+                        )}
+                      </Flex>
+                      <Typography.Text
+                        type="secondary"
+                        ellipsis={{ tooltip: row.requiredHint || row.defaultValue || '-' }}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: 12,
+                          fontFamily: row.defaultValue ? token.fontFamilyCode : undefined,
+                        }}
+                      >
+                        {row.requiredHint || row.defaultValue || '-'}
+                      </Typography.Text>
+                      {!row.fromTemplate ? (
+                        renderTrashBtn(`dotenv-${row.name}`, () =>
+                          onChangeEnvText?.(removeDotEnvKey(envText, row.name)),
+                        )
+                      ) : (
+                        <span style={{ width: 28, flexShrink: 0 }} />
+                      )}
+                    </Flex>
+                  ))}
+
+                  <Flex align="center" gap={8} style={{ paddingTop: 4 }}>
+                    <Input
+                      size="small"
+                      value={newDotEnvKey}
+                      onChange={(e) => setNewDotEnvKey(e.target.value)}
+                      placeholder="NEW_VAR_NAME"
+                      style={{ flex: 0.9, fontFamily: token.fontFamilyCode, fontSize: 12 }}
+                    />
+                    <Input
+                      size="small"
+                      value={newDotEnvVal}
+                      onChange={(e) => setNewDotEnvVal(e.target.value)}
+                      onPressEnter={() => {
+                        if (!newDotEnvKey.trim()) return
+                        updateDotEnvVar(newDotEnvKey.trim(), newDotEnvVal)
+                        setNewDotEnvKey('')
+                        setNewDotEnvVal('')
+                      }}
+                      placeholder={t.configEditor.envValPh}
+                      style={{ flex: 1.3, fontFamily: token.fontFamilyCode, fontSize: 12 }}
+                    />
+                    <div style={{ flex: 1 }}>
+                      <Button
+                        size="small"
+                        icon={<PlusOutlined />}
+                        disabled={!newDotEnvKey.trim()}
+                        onClick={() => {
+                          if (!newDotEnvKey.trim()) return
+                          updateDotEnvVar(newDotEnvKey.trim(), newDotEnvVal)
+                          setNewDotEnvKey('')
+                          setNewDotEnvVal('')
+                        }}
+                      >
+                        {t.configEditor.dotEnvAddVarBtn}
+                      </Button>
+                    </div>
+                    <span style={{ width: 28, flexShrink: 0 }} />
+                  </Flex>
+                </Flex>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 仅当 Compose 模板声明了 ${VAR:?提示} 必填变量时出现的紧凑必填项卡片（右上角直接显示具体 .env 存储路径与上传入口） */}
+      {hasDotEnvSupport && requiredTemplateVars.length > 0 && (
+        <div
+          style={{
+            borderRadius: token.borderRadiusLG,
+            border: `1px solid ${
+              missingRequiredVars.length > 0 ? token.colorErrorBorder : token.colorBorderSecondary
+            }`,
+            background:
+              missingRequiredVars.length > 0 ? token.colorErrorBg : token.colorFillAlter,
+            overflow: 'hidden',
+          }}
+        >
+          <Flex
+            wrap="wrap"
+            align="center"
+            justify="space-between"
+            gap={8}
+            style={{
+              padding: '8px 12px',
+              borderBottom: `1px solid ${
+                missingRequiredVars.length > 0 ? token.colorErrorBorder : token.colorSplit
+              }`,
+            }}
+          >
+            <Tag
+              color={missingRequiredVars.length > 0 ? 'error' : 'success'}
+              variant="filled"
+              style={{ margin: 0, fontWeight: 600 }}
+            >
+              {missingRequiredVars.length > 0
+                ? t.configEditor.reqVarsCardTitle
+                    .replace('{remain}', String(missingRequiredVars.length))
+                    .replace('{total}', String(requiredTemplateVars.length))
+                : t.configEditor.reqVarsAllFilledTitle.replaceAll(
+                    '{total}',
+                    String(requiredTemplateVars.length),
+                  )}
+            </Tag>
+
+            <Flex align="center" gap={6} style={{ flex: '1 1 300px', maxWidth: 460 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12, flexShrink: 0 }}>
+                {t.configEditor.storagePathLabel}
+              </Typography.Text>
+              <Input
+                size="small"
+                value={effectiveEnvPath}
+                onChange={(e) => onChangeEnvPath?.(e.target.value)}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontFamily: token.fontFamilyCode,
+                  fontSize: 12,
+                }}
+                suffix={
+                  hostId ? (
+                    <Tooltip title={t.configEditor.volPickFolderTip}>
+                      <FolderOpenOutlined
+                        onClick={() => setSpecialFolderPicker('dotenv')}
+                        style={{ color: token.colorTextSecondary, cursor: 'pointer' }}
+                      />
+                    </Tooltip>
+                  ) : null
+                }
+              />
+              <Tooltip title={t.configEditor.uploadLocalEnvTip}>
+                <Button
+                  size="small"
+                  icon={<UploadOutlined />}
+                  loading={uploadingKey === 'dotenv'}
+                  onClick={() => dotEnvUploadInputRef.current?.click()}
+                >
+                  {t.configEditor.uploadFileShortBtn}
+                </Button>
+              </Tooltip>
+            </Flex>
+          </Flex>
+
+          <div style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {requiredTemplateVars.map((rv) => {
+              const curVal = envMap[rv.name] ?? ''
+              const isEmpty = !curVal.trim()
+              return (
+                <Flex key={rv.name} align="center" gap={8} wrap="wrap">
+                  <Typography.Text
+                    strong
+                    style={{
+                      width: 210,
+                      maxWidth: '100%',
+                      flexShrink: 0,
+                      fontFamily: token.fontFamilyCode,
+                      fontSize: 12.5,
+                    }}
+                  >
+                    {rv.name} <span style={{ color: token.colorError }}>*</span>
+                  </Typography.Text>
+                  <Flex gap={6} style={{ flex: '1 1 260px', minWidth: 0 }}>
+                    <Input
+                      status={isEmpty ? 'error' : undefined}
+                      value={curVal}
+                      placeholder={rv.requiredHint || t.configEditor.reqVarDefaultHint}
+                      onChange={(e) => updateDotEnvVar(rv.name, e.target.value)}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        fontFamily: token.fontFamilyCode,
+                        fontSize: 12.5,
+                      }}
+                    />
+                    {rv.sensitive && (
+                      <Button
+                        icon={<KeyOutlined />}
+                        onClick={() => updateDotEnvVar(rv.name, generateRandomHexSecret(rv.name))}
+                      >
+                        {t.configEditor.reqVarGenRandomBtn}
+                      </Button>
+                    )}
+                  </Flex>
+                </Flex>
+              )
+            })}
+          </div>
+        </div>
       )}
 
       {/* 多容器项目可视化切换器 */}
@@ -1560,17 +2268,46 @@ export default function ConfigVisualEditor({
                     ) : (
                       <Flex vertical gap={10}>
                         {activeSvc.ports.map((p, idx) => {
-                          const hpTrim = p.hostPort.trim()
+                          const rawHp = p.hostPort.trim()
+                          const rawCp = p.containerPort.trim()
+                          const boundPortVar = hasDotEnvSupport
+                            ? extractSingleVarBinding(rawHp)
+                            : null
+                          const resolvedHp =
+                            mode === 'yaml'
+                              ? expandComposeValue(rawHp, envMap).value.trim()
+                              : rawHp
+                          const displayHp = boundPortVar ? resolvedHp : p.hostPort
+                          const resolvedCp =
+                            mode === 'yaml'
+                              ? expandComposeValue(rawCp, envMap).value.trim()
+                              : p.containerPort
                           const proto = (p.protocol || 'tcp').toLowerCase()
-                          const pk = `${p.containerPort.trim()}/${proto}`
-                          const freqKey = `${hpTrim}/${proto}`
+                          const pk = `${rawCp}/${proto}`
+                          const isUnresolved =
+                            (rawHp !== '' || rawCp !== '') &&
+                            rawHp.includes('$') &&
+                            !isValidResolvedPortSpec(resolvedHp)
+                          const isInvalidFormat =
+                            !isUnresolved &&
+                            (rawHp !== '' || rawCp !== '') &&
+                            !isValidResolvedPortSpec(resolvedHp)
+                          const freqKey = `${resolvedHp}/${proto}`
                           const isDup =
-                            hpTrim !== '' && (validationState.portFreq.get(freqKey) ?? 0) > 1
-                          const isOccupied = hpTrim !== '' && Boolean(portOccupiedMap[freqKey])
-                          const hasPortError = isDup || isOccupied
+                            !isUnresolved &&
+                            !isInvalidFormat &&
+                            resolvedHp !== '' &&
+                            (validationState.portFreq.get(freqKey) ?? 0) > 1
+                          const isOccupied =
+                            !isUnresolved &&
+                            !isInvalidFormat &&
+                            resolvedHp !== '' &&
+                            Boolean(portOccupiedMap[freqKey])
+                          const hasPortError =
+                            isUnresolved || isInvalidFormat || isDup || isOccupied
                           const rowKey = `${activeSvc.name}:${idx}`
                           const showRandomIcon =
-                            hasPortError || hpTrim === '' || Boolean(rolledPortRows[rowKey])
+                            hasPortError || resolvedHp === '' || Boolean(rolledPortRows[rowKey])
 
                           const origPort = origActiveSvc?.ports.find(
                             (x) =>
@@ -1578,15 +2315,43 @@ export default function ConfigVisualEditor({
                               `${x.containerPort.trim()}/${(x.protocol || 'tcp').toLowerCase()}` ===
                                 pk,
                           )
-                          const isChanged = Boolean(origPort && origPort.hostPort.trim() !== hpTrim)
+                          const isChanged = Boolean(origPort && origPort.hostPort.trim() !== rawHp)
 
                           return (
                             <div key={`port-${idx}`}>
                               <Flex align="center" gap={6}>
+                                {p.hostIp !== undefined && p.hostIp !== '' && (
+                                  <>
+                                    <Input
+                                      value={p.hostIp}
+                                      placeholder={t.configEditor.portIpPh}
+                                      title={p.hostIp}
+                                      style={{
+                                        width: 102,
+                                        flexShrink: 0,
+                                        fontFamily: token.fontFamilyCode,
+                                        fontSize: 12,
+                                      }}
+                                      onChange={(e) =>
+                                        updateActiveSvc((d) => {
+                                          d.ports[idx].hostIp = e.target.value
+                                        })
+                                      }
+                                    />
+                                    <Typography.Text
+                                      type="secondary"
+                                      style={{ width: 6, textAlign: 'center', flexShrink: 0 }}
+                                    >
+                                      :
+                                    </Typography.Text>
+                                  </>
+                                )}
                                 <Input
                                   status={hasPortError ? 'error' : undefined}
-                                  value={p.hostPort}
-                                  placeholder={t.configEditor.portHostPh}
+                                  value={displayHp}
+                                  placeholder={
+                                    boundPortVar ? `\${${boundPortVar.name}}` : t.configEditor.portHostPh
+                                  }
                                   style={{
                                     flex: 1,
                                     minWidth: 0,
@@ -1596,43 +2361,73 @@ export default function ConfigVisualEditor({
                                     ...(!hasPortError ? modifiedInputStyle(isChanged) : {}),
                                   }}
                                   suffix={
-                                    showRandomIcon ? (
-                                      <Tooltip title={t.configEditor.portRandomTip}>
-                                        <span
-                                          role="button"
-                                          tabIndex={0}
-                                          aria-label={t.configEditor.portRandomTip}
-                                          onClick={(e) => {
-                                            e.stopPropagation()
-                                            rollRandomFreePort(idx, proto)
-                                          }}
-                                          onKeyDown={(e) => {
-                                            if (e.key === 'Enter' || e.key === ' ') {
-                                              e.preventDefault()
-                                              rollRandomFreePort(idx, proto)
-                                            }
-                                          }}
-                                          style={{
-                                            display: 'inline-flex',
-                                            alignItems: 'center',
-                                            justifyContent: 'center',
-                                            color: hasPortError
-                                              ? token.colorError
-                                              : token.colorPrimary,
-                                            cursor: 'pointer',
-                                            padding: 2,
-                                          }}
+                                    <Space size={4}>
+                                      {boundPortVar && (
+                                        <Tooltip
+                                          title={t.configEditor.varBoundTip.replace(
+                                            '{name}',
+                                            boundPortVar.name,
+                                          )}
                                         >
-                                          <RandomPortSvgIcon />
-                                        </span>
-                                      </Tooltip>
-                                    ) : null
+                                          <span
+                                            style={{
+                                              fontSize: 10.5,
+                                              fontFamily: token.fontFamilyCode,
+                                              color: token.colorTextSecondary,
+                                              background: token.colorFillSecondary,
+                                              borderRadius: 4,
+                                              padding: '0 4px',
+                                              lineHeight: '16px',
+                                              cursor: 'help',
+                                            }}
+                                          >
+                                            $
+                                          </span>
+                                        </Tooltip>
+                                      )}
+                                      {showRandomIcon ? (
+                                        <Tooltip title={t.configEditor.portRandomTip}>
+                                          <span
+                                            role="button"
+                                            tabIndex={0}
+                                            aria-label={t.configEditor.portRandomTip}
+                                            onClick={(e) => {
+                                              e.stopPropagation()
+                                              rollRandomFreePort(idx, proto)
+                                            }}
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter' || e.key === ' ') {
+                                                e.preventDefault()
+                                                rollRandomFreePort(idx, proto)
+                                              }
+                                            }}
+                                            style={{
+                                              display: 'inline-flex',
+                                              alignItems: 'center',
+                                              justifyContent: 'center',
+                                              color: hasPortError
+                                                ? token.colorError
+                                                : token.colorPrimary,
+                                              cursor: 'pointer',
+                                              padding: 2,
+                                            }}
+                                          >
+                                            <RandomPortSvgIcon />
+                                          </span>
+                                        </Tooltip>
+                                      ) : null}
+                                    </Space>
                                   }
-                                  onChange={(e) =>
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value
+                                    if (boundPortVar) {
+                                      updateDotEnvVar(boundPortVar.name, nextVal)
+                                      return
+                                    }
                                     updateActiveSvc((d) => {
-                                      d.ports[idx].hostPort = e.target.value
+                                      d.ports[idx].hostPort = nextVal
                                     })
-                                  }
+                                  }}
                                 />
                                 <Typography.Text
                                   type="secondary"
@@ -1641,7 +2436,7 @@ export default function ConfigVisualEditor({
                                   :
                                 </Typography.Text>
                                 <Input
-                                  value={p.containerPort}
+                                  value={rawCp.includes('$') ? resolvedCp : p.containerPort}
                                   placeholder={t.configEditor.portCtrPh}
                                   style={{
                                     flex: 1,
@@ -1675,6 +2470,20 @@ export default function ConfigVisualEditor({
                                 )}
                               </Flex>
 
+                              {boundPortVar && (
+                                <div
+                                  style={{
+                                    marginTop: 3,
+                                    fontSize: 11,
+                                    fontFamily: token.fontFamilyCode,
+                                    color: token.colorTextTertiary,
+                                    lineHeight: 1.35,
+                                  }}
+                                >
+                                  ${boundPortVar.name}
+                                </div>
+                              )}
+
                               {hasPortError && (
                                 <div
                                   style={{
@@ -1684,9 +2493,16 @@ export default function ConfigVisualEditor({
                                     lineHeight: 1.45,
                                   }}
                                 >
-                                  {isDup
-                                    ? t.configEditor.portDupInFormMsg.replace('{port}', hpTrim)
-                                    : t.configEditor.portOccupiedMsg.replace('{port}', hpTrim)}
+                                  {isUnresolved
+                                    ? t.configEditor.portUnresolvedMsg.replace('{expr}', rawHp || '?')
+                                    : isInvalidFormat
+                                      ? t.configEditor.portInvalidNumMsg.replace(
+                                          '{port}',
+                                          resolvedHp || rawHp || '?',
+                                        )
+                                      : isDup
+                                        ? t.configEditor.portDupInFormMsg.replace('{port}', resolvedHp)
+                                        : t.configEditor.portOccupiedMsg.replace('{port}', resolvedHp)}
                                 </div>
                               )}
 
@@ -1808,12 +2624,22 @@ export default function ConfigVisualEditor({
                     {activeSvc.volumes.map((v, idx) => {
                       const rowKey = `${activeSvc.name}:${idx}`
                       const hpTrim = v.hostPath.trim()
+                      const resolvedHostExpr =
+                        mode === 'yaml'
+                          ? expandComposeValue(hpTrim, envMap).value.trim()
+                          : hpTrim
                       const inferredKind: 'bind' | 'volume' =
-                        hpTrim === '' ? 'bind' : isBindMountPath(hpTrim) ? 'bind' : 'volume'
+                        resolvedHostExpr === ''
+                          ? 'bind'
+                          : isBindMountPath(resolvedHostExpr)
+                            ? 'bind'
+                            : 'volume'
                       const curKind = volKindOverrides[rowKey] ?? inferredKind
 
                       const resolvedBindPath =
-                        curKind === 'bind' ? resolveCheckBindPath(hpTrim, composeBaseDir) : ''
+                        curKind === 'bind' && !resolvedHostExpr.includes('$')
+                          ? resolveCheckBindPath(resolvedHostExpr, composeBaseDir)
+                          : ''
                       const isMissingDir =
                         Boolean(hostId) &&
                         curKind === 'bind' &&
@@ -1873,15 +2699,32 @@ export default function ConfigVisualEditor({
                                 }}
                                 suffix={
                                   hostId ? (
-                                    <Tooltip title={t.configEditor.volPickFolderTip}>
-                                      <FolderOpenOutlined
-                                        onClick={() => setFolderPickerRowIdx(idx)}
-                                        style={{
-                                          color: token.colorTextSecondary,
-                                          cursor: 'pointer',
-                                        }}
-                                      />
-                                    </Tooltip>
+                                    <Space size={6}>
+                                      <Tooltip title={t.configEditor.uploadLocalMountTip}>
+                                        <UploadOutlined
+                                          onClick={() => {
+                                            pendingVolUploadIdxRef.current = idx
+                                            volFileUploadInputRef.current?.click()
+                                          }}
+                                          style={{
+                                            color:
+                                              uploadingKey === `vol:${rowKey}`
+                                                ? token.colorPrimary
+                                                : token.colorTextSecondary,
+                                            cursor: 'pointer',
+                                          }}
+                                        />
+                                      </Tooltip>
+                                      <Tooltip title={t.configEditor.volPickFolderTip}>
+                                        <FolderOpenOutlined
+                                          onClick={() => setFolderPickerRowIdx(idx)}
+                                          style={{
+                                            color: token.colorTextSecondary,
+                                            cursor: 'pointer',
+                                          }}
+                                        />
+                                      </Tooltip>
+                                    </Space>
                                   ) : null
                                 }
                                 onChange={(e) => {
@@ -2083,6 +2926,80 @@ export default function ConfigVisualEditor({
                 </Space>
               </Flex>
 
+              {/* 可选引入环境文件 (env_file / --env-file)：直接显示具体存储路径、目录浏览与一步上传本地文件 */}
+              <div
+                style={{
+                  padding: '7px 12px',
+                  borderBottom: `1px solid ${token.colorSplit}`,
+                  background: token.colorFillQuaternary,
+                }}
+              >
+                <Flex align="center" gap={8} wrap="wrap">
+                  <Checkbox
+                    checked={(activeSvc.envFiles?.length ?? 0) > 0}
+                    onChange={(e) => {
+                      const checked = e.target.checked
+                      updateActiveSvc((d) => {
+                        d.envFiles = checked
+                          ? [
+                              effectiveEnvPath ||
+                                (composeBaseDir ? `${composeBaseDir}/.env` : '.env'),
+                            ]
+                          : []
+                      })
+                    }}
+                    style={{ fontSize: 12 }}
+                  >
+                    {t.configEditor.envFileCheckboxLabel}
+                  </Checkbox>
+
+                  {(activeSvc.envFiles?.length ?? 0) > 0 && (
+                    <Flex align="center" gap={6} style={{ flex: '1 1 220px', minWidth: 0 }}>
+                      <Input
+                        size="small"
+                        value={activeSvc.envFiles?.[0] ?? ''}
+                        placeholder={t.configEditor.envFilePathPh}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          updateActiveSvc((d) => {
+                            const rest = (d.envFiles ?? []).slice(1)
+                            d.envFiles = [val, ...rest]
+                          })
+                        }}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontFamily: token.fontFamilyCode,
+                          fontSize: 12,
+                        }}
+                        suffix={
+                          hostId ? (
+                            <Tooltip title={t.configEditor.volPickFolderTip}>
+                              <FolderOpenOutlined
+                                onClick={() => setSpecialFolderPicker('envfile')}
+                                style={{ color: token.colorTextSecondary, cursor: 'pointer' }}
+                              />
+                            </Tooltip>
+                          ) : null
+                        }
+                      />
+                      {hostId && (
+                        <Tooltip title={t.configEditor.uploadLocalEnvTip}>
+                          <Button
+                            size="small"
+                            icon={<UploadOutlined />}
+                            loading={uploadingKey === 'envfile'}
+                            onClick={() => envFileUploadInputRef.current?.click()}
+                          >
+                            {t.configEditor.uploadFileShortBtn}
+                          </Button>
+                        </Tooltip>
+                      )}
+                    </Flex>
+                  )}
+                </Flex>
+              </div>
+
               {activeSvc.envs.length > 0 && (
                 <Flex align="center" gap={6} style={colHeaderStyle}>
                   <span style={{ flex: 0.9, minWidth: 0 }}>{t.configEditor.colEnvKey}</span>
@@ -2100,6 +3017,25 @@ export default function ConfigVisualEditor({
                 ) : (
                   <Flex vertical gap={10}>
                     {activeSvc.envs.map((env, idx) => {
+                      const boundEnvVar = hasDotEnvSupport
+                        ? extractSingleVarBinding(env.value)
+                        : null
+                      const expandedEnv =
+                        mode === 'yaml' && env.value.includes('$')
+                          ? expandComposeValue(env.value, envMap).value
+                          : env.value
+                      const displayEnvVal = boundEnvVar ? expandedEnv : env.value
+                      const isBoundMissingReq = Boolean(
+                        boundEnvVar &&
+                          (boundEnvVar.op === ':?' || boundEnvVar.op === '?') &&
+                          !displayEnvVal.trim(),
+                      )
+                      const showCompositePreview =
+                        mode === 'yaml' &&
+                        !boundEnvVar &&
+                        env.value.includes('${') &&
+                        expandedEnv !== env.value
+
                       const origEnv = origActiveSvc?.envs.find(
                         (x) => env.key.trim() !== '' && x.key.trim() === env.key.trim(),
                       )
@@ -2131,21 +3067,54 @@ export default function ConfigVisualEditor({
                               =
                             </Typography.Text>
                             <Input
-                              value={env.value}
-                              title={env.value || undefined}
-                              placeholder={t.configEditor.envValPh}
+                              status={isBoundMissingReq ? 'error' : undefined}
+                              value={displayEnvVal}
+                              title={displayEnvVal || undefined}
+                              placeholder={
+                                boundEnvVar &&
+                                (boundEnvVar.op === ':?' || boundEnvVar.op === '?') &&
+                                boundEnvVar.arg
+                                  ? boundEnvVar.arg
+                                  : t.configEditor.envValPh
+                              }
+                              suffix={
+                                boundEnvVar ? (
+                                  <Tooltip
+                                    title={t.configEditor.varBoundTip.replace(
+                                      '{name}',
+                                      boundEnvVar.name,
+                                    )}
+                                  >
+                                    <Typography.Text
+                                      type="secondary"
+                                      style={{
+                                        fontSize: 10.5,
+                                        fontFamily: token.fontFamilyCode,
+                                        cursor: 'help',
+                                      }}
+                                    >
+                                      ${boundEnvVar.name}
+                                    </Typography.Text>
+                                  </Tooltip>
+                                ) : undefined
+                              }
                               style={{
                                 flex: 1.2,
                                 minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
                                 fontSize: 12.5,
-                                ...modifiedInputStyle(isChanged),
+                                ...(!isBoundMissingReq ? modifiedInputStyle(isChanged) : {}),
                               }}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextVal = e.target.value
+                                if (boundEnvVar) {
+                                  updateDotEnvVar(boundEnvVar.name, nextVal)
+                                  return
+                                }
                                 updateActiveSvc((d) => {
-                                  d.envs[idx].value = e.target.value
+                                  d.envs[idx].value = nextVal
                                 })
-                              }
+                              }}
                             />
                             {renderTrashBtn(`env-${idx}`, () =>
                               updateActiveSvc((d) => {
@@ -2153,6 +3122,21 @@ export default function ConfigVisualEditor({
                               }),
                             )}
                           </Flex>
+
+                          {showCompositePreview && (
+                            <Typography.Text
+                              type="secondary"
+                              ellipsis={{ tooltip: expandedEnv }}
+                              style={{
+                                display: 'block',
+                                marginTop: 3,
+                                fontSize: 11,
+                                fontFamily: token.fontFamilyCode,
+                              }}
+                            >
+                              → {expandedEnv}
+                            </Typography.Text>
+                          )}
 
                           {isChanged &&
                             origEnv &&
@@ -2355,6 +3339,36 @@ export default function ConfigVisualEditor({
                 d.volumes[targetIdx].hostPath = dirPath
               }
             })
+          }}
+        />
+      )}
+      {hostId && specialFolderPicker !== null && (
+        <HostFolderPickerModal
+          open={specialFolderPicker !== null}
+          hostId={hostId}
+          pickMode="directory"
+          hostName={hostName}
+          suggestedDirs={suggestedDirs}
+          initialFile={
+            specialFolderPicker === 'dotenv'
+              ? effectiveEnvPath.replace(/\/[^/]+$/, '') || '/'
+              : (activeSvc?.envFiles?.[0] || effectiveEnvPath).replace(/\/[^/]+$/, '') || '/'
+          }
+          onClose={() => setSpecialFolderPicker(null)}
+          onConfirmFile={(dirPath) => {
+            const target = specialFolderPicker
+            setSpecialFolderPicker(null)
+            const cleanDir = dirPath.replace(/\/+$/, '') || ''
+            if (target === 'dotenv') {
+              const curLeaf = effectiveEnvPath.split('/').pop() || '.env'
+              onChangeEnvPath?.(`${cleanDir}/${curLeaf}`)
+            } else if (target === 'envfile') {
+              const curLeaf = (activeSvc?.envFiles?.[0] || '.env').split('/').pop() || '.env'
+              updateActiveSvc((d) => {
+                const rest = (d.envFiles ?? []).slice(1)
+                d.envFiles = [`${cleanDir}/${curLeaf}`, ...rest]
+              })
+            }
           }}
         />
       )}

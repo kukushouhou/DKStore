@@ -62,6 +62,51 @@ type HostDirInspectTransport interface {
 	EnsureDirectoryPath(ctx context.Context, dirPath string) error
 }
 
+// HostFileWriteTransport 扩展 Transport，支持按指定文件权限将单文件原子写入目标主机指定绝对路径（自动创建缺失父目录）。
+type HostFileWriteTransport interface {
+	Transport
+	WriteFileWithPerm(ctx context.Context, filePath string, data []byte, perm os.FileMode) error
+}
+
+const MaxUploadFileBytes = 32 << 20 // 32 MiB
+
+// ValidateFullWriteFilePath 校验写入目标主机单文件的完整绝对路径是否安全。
+func ValidateFullWriteFilePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) || strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, "\\") {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	normSlash := strings.ReplaceAll(trimmed, "\\", "/")
+	if len(normSlash) >= 3 && normSlash[1] == ':' && normSlash[2] == '/' {
+		dirPart := path.Dir(normSlash[2:])
+		cleanDir, err := validateFullCreateDirPath(normSlash[:2] + dirPart)
+		if err != nil {
+			return "", err
+		}
+		base := path.Base(normSlash)
+		if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t:*?\"<>|") {
+			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+		}
+		return cleanDir + "/" + base, nil
+	}
+	if !strings.HasPrefix(normSlash, "/") {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	clean := path.Clean(normSlash)
+	if clean == "/" || clean == "." {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	dir := path.Dir(clean)
+	if _, err := validateFullCreateDirPath(dir); err != nil {
+		return "", err
+	}
+	base := path.Base(clean)
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t") {
+		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	return clean, nil
+}
+
 func isForbiddenCreateDir(p string) bool {
 	clean := normalizePosixDir(p)
 	if clean == "/" || isPseudoReadOnlyDir(clean) {
@@ -265,6 +310,30 @@ func (l *LocalTransport) EnsureDirectoryPath(_ context.Context, dirPath string) 
 		return err
 	}
 	return os.MkdirAll(filepath.FromSlash(clean), 0o755)
+}
+
+// WriteFileWithPerm 在本机创建缺失父目录并以指定权限原子写入目标文件。
+func (l *LocalTransport) WriteFileWithPerm(_ context.Context, filePath string, data []byte, perm os.FileMode) error {
+	if len(data) > MaxUploadFileBytes {
+		return fmt.Errorf("file size exceeds %d MiB limit", MaxUploadFileBytes>>20)
+	}
+	clean, err := ValidateFullWriteFilePath(filePath)
+	if err != nil {
+		return err
+	}
+	if perm == 0 {
+		perm = 0o644
+	}
+	native := filepath.FromSlash(clean)
+	if err := os.MkdirAll(filepath.Dir(native), 0o755); err != nil {
+		return err
+	}
+	tmp := native + ".dkstore.tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, perm)
+	return os.Rename(tmp, native)
 }
 
 func (t *SSHTransport) runHostProbeWithSudoFallback(ctx context.Context, script string, escalate func(out string, err error) bool) (string, error) {
@@ -534,6 +603,43 @@ func (t *SSHTransport) EnsureDirectoryPath(ctx context.Context, dirPath string) 
 	}
 	cmd := "mkdir -p -- " + shellQuote(clean)
 	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(cmd), nil)
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%w (%s)", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+// WriteFileWithPerm 在远端主机上自动创建父目录并以指定权限原子写入单文件（支持自动 sudo 提权）。
+func (t *SSHTransport) WriteFileWithPerm(ctx context.Context, filePath string, data []byte, perm os.FileMode) error {
+	if len(data) > MaxUploadFileBytes {
+		return fmt.Errorf("file size exceeds %d MiB limit", MaxUploadFileBytes>>20)
+	}
+	clean, err := ValidateFullWriteFilePath(filePath)
+	if err != nil {
+		return err
+	}
+	if err := t.ensureClient(ctx); err != nil {
+		return err
+	}
+	if perm == 0 {
+		perm = 0o644
+	}
+	dir := path.Dir(clean)
+	tmp := clean + ".dkstore.tmp"
+	modeOctal := fmt.Sprintf("%04o", perm.Perm())
+	script := fmt.Sprintf(
+		"mkdir -p -- %s && umask 077 && cat > %s && chmod %s -- %s && mv -f -- %s %s",
+		shellQuote(dir),
+		shellQuote(tmp),
+		modeOctal,
+		shellQuote(tmp),
+		shellQuote(tmp),
+		shellQuote(clean),
+	)
+	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(script), data)
 	if err != nil {
 		if msg := strings.TrimSpace(string(out)); msg != "" {
 			return fmt.Errorf("%w (%s)", err, msg)

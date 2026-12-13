@@ -320,7 +320,7 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 	}, nil
 }
 
-// CheckHostDirs 检查群晖目标机器上的目录路径是否存在。
+// CheckHostDirs 检查群晖目标机器上的目录或单文件路径是否存在。
 func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform.DirCheckItem, error) {
 	if a.dock != nil {
 		return a.dock.CheckHostDirs(ctx, paths)
@@ -339,13 +339,12 @@ func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform
 			out = append(out, platform.DirCheckItem{Path: p, Exists: false})
 			continue
 		}
-		// 若恰为顶层共享文件夹自身则存在；否则通过列父目录确认子目录存在
-		if strings.Count(strings.Trim(sp, "/"), "/") == 0 {
-			out = append(out, platform.DirCheckItem{Path: p, Exists: true})
-			continue
-		}
-		_, err := a.dsmCli.listSubDirs(ctx, sp)
-		out = append(out, platform.DirCheckItem{Path: p, Exists: err == nil})
+		exists, isDir, _ := a.dsmCli.statDSMPath(ctx, sp)
+		out = append(out, platform.DirCheckItem{
+			Path:   p,
+			Exists: exists,
+			IsFile: exists && !isDir,
+		})
 	}
 	return out, nil
 }
@@ -574,6 +573,23 @@ func (a *Adapter) CreateComposeProject(
 
 	_ = a.EnsureHostDir(ctx, realPath)
 
+	envBackup, envErr := a.writeDSMProjectEnvWithBackup(ctx, realPath, req.EnvPath, req.EnvContent)
+	if envErr != nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(envErr)}
+	}
+	var envBytes []byte
+	if req.EnvContent != nil {
+		envBytes = []byte(*req.EnvContent)
+	}
+	if len(req.RegistryAuths) > 0 {
+		if pErr := a.prePullDSMProjectAuthenticatedImages(ctx, req.Content, envBytes, req.RegistryAuths, onProgress); pErr != nil {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			a.rollbackDSMProjectEnv(rctx, envBackup)
+			cancel()
+			return nil, pErr
+		}
+	}
+
 	var crData struct {
 		ID string `json:"id"`
 	}
@@ -583,6 +599,9 @@ func (a *Adapter) CreateComposeProject(
 		"content":               jsonParam(req.Content),
 		"service_portal_enable": "false",
 	}, &crData); err != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.rollbackDSMProjectEnv(rctx, envBackup)
+		cancel()
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
 	}
 
@@ -598,6 +617,9 @@ func (a *Adapter) CreateComposeProject(
 		}
 	}
 	if projectID == "" {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.rollbackDSMProjectEnv(rctx, envBackup)
+		cancel()
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: "DSM Project created without ID"}
 	}
 
@@ -613,6 +635,7 @@ func (a *Adapter) CreateComposeProject(
 	}); err != nil {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		_ = a.dsmCli.CleanAndDeleteProject(rctx, projectID)
+		a.rollbackDSMProjectEnv(rctx, envBackup)
 		cancel()
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
 	}

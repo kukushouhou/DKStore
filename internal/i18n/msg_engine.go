@@ -31,6 +31,7 @@ const (
 	MsgComposeNotEditable     = "compose.not_editable"     // 当前项目不支持直接编辑配置
 	MsgComposeServicesRemoved = "compose.services_removed" // 新配置移除了原有容器: %s
 	MsgComposeTargetInUse     = "compose.target_in_use"    // 目标目录正被其他运行中容器占用
+	MsgComposeMissingRequired = "compose.missing_required" // 存在未填写的必填变量: %s
 	MsgDeleteAppNotFound     = "delete.app_not_found"     // 未找到目标应用: %s
 	MsgDeleteUnsupported     = "delete.unsupported"       // 当前设备连接方式不支持删除操作
 	MsgCreateNameExists      = "create.name_exists"       // 目标机器已存在同名容器或项目: %s
@@ -106,6 +107,7 @@ var engineMessages = map[string][2]string{
 	MsgComposeNotEditable:     {"当前应用不支持直接编辑 Compose 配置", "Direct Compose configuration editing is not supported for this app"},
 	MsgComposeServicesRemoved: {"新配置不再包含原有容器（%s），请先确认移除后再更新", "The new configuration removes existing container(s) (%s); please confirm before updating"},
 	MsgComposeTargetInUse:     {"该文件夹下的配置文件正被运行中的容器（%s）使用，不能覆盖", "The configuration file in this folder is currently in use by running container(s) (%s) and cannot be overwritten"},
+	MsgComposeMissingRequired: {"请先填写必填变量：%s", "Please fill in required variables first: %s"},
 	MsgDeleteAppNotFound:      {"未找到目标容器或项目：%s", "Target container or project not found: %s"},
 	MsgDeleteUnsupported:     {"当前设备的连接方式暂不支持执行删除操作", "The current connection mode of this device does not support deletion"},
 	MsgCreateNameExists:      {"目标机器已存在同名容器或项目（%s），请更换名称", "A container or project named %s already exists on the target machine; please choose another name"},

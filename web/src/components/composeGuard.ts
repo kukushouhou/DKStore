@@ -1,3 +1,10 @@
+import {
+  expandComposeValue,
+  extractSingleVarBinding,
+  mergeDotEnvText,
+  parseDotEnvText,
+} from './configSync'
+
 const SAMPLE_PLACEHOLDERS = new Set([
   'password',
   'secret',
@@ -12,10 +19,31 @@ const SAMPLE_PLACEHOLDERS = new Set([
   'root',
 ])
 
+function findTopLevelTagColon(ref: string): number {
+  let braceDepth = 0
+  let lastSlash = -1
+  let lastColon = -1
+  for (let i = 0; i < ref.length; i++) {
+    if (ref[i] === '$' && i + 1 < ref.length && ref[i + 1] === '{') {
+      braceDepth++
+      i++
+      continue
+    }
+    if (ref[i] === '}' && braceDepth > 0) {
+      braceDepth--
+      continue
+    }
+    if (braceDepth === 0) {
+      if (ref[i] === '/') lastSlash = i
+      else if (ref[i] === ':') lastColon = i
+    }
+  }
+  return lastColon > lastSlash ? lastColon : -1
+}
+
 export function normalizeImageRepo(imageRef: string): string {
   const withoutDigest = imageRef.trim().split('@')[0]
-  const lastSlash = withoutDigest.lastIndexOf('/')
-  const colonAfterSlash = withoutDigest.indexOf(':', lastSlash + 1)
+  const colonAfterSlash = findTopLevelTagColon(withoutDigest)
   const repoPath = colonAfterSlash >= 0 ? withoutDigest.slice(0, colonAfterSlash) : withoutDigest
   return repoPath
     .replace(/^docker\.io\/library\//, '')
@@ -26,14 +54,19 @@ export function normalizeImageRepo(imageRef: string): string {
     .toLowerCase()
 }
 
-/** 将 YAML 配置中对应容器的 image: 标签同步替换为当前选定的版本号，保留原有注释与缩进 */
-export function replaceComposeImageTag(
+/**
+ * 将 YAML 配置中对应容器的 image: 标签同步替换为当前选定的版本号：
+ * 若该行 image 的 :tag 由单个 ${VAR} 或 ${VAR:-default} 控制，则优先更新 .env 中的变量值以保留原始模板引用。
+ */
+export function replaceComposeImageTagOrEnv(
   yamlContent: string,
+  envContent: string,
   serviceImageRef: string,
   nextTag: string,
-): string {
-  if (!yamlContent || !nextTag.trim()) return yamlContent
+): { yaml: string; env: string } {
+  if (!yamlContent || !nextTag.trim()) return { yaml: yamlContent, env: envContent }
   const targetTag = nextTag.trim()
+  const envMap = parseDotEnvText(envContent)
   const targetRepo = normalizeImageRepo(serviceImageRef)
   const lines = yamlContent.split('\n')
   const imgRegex = /^(\s*image\s*:\s*)(["']?)([^\s#"']+)(["']?)(\s*(?:#.*)?\r?)$/i
@@ -45,7 +78,11 @@ export function replaceComposeImageTag(
     const m = imgRegex.exec(lines[i])
     if (!m) continue
     allImageIndices.push(i)
-    if (targetRepo && normalizeImageRepo(m[3]) === targetRepo) {
+    const expandedImg = expandComposeValue(m[3], envMap).value
+    if (
+      targetRepo &&
+      (normalizeImageRepo(m[3]) === targetRepo || normalizeImageRepo(expandedImg) === targetRepo)
+    ) {
       matchIndices.push(i)
     }
   }
@@ -57,21 +94,38 @@ export function replaceComposeImageTag(
         ? allImageIndices
         : []
 
-  if (indicesToUpdate.length === 0) return yamlContent
+  if (indicesToUpdate.length === 0) return { yaml: yamlContent, env: envContent }
 
   const nextLines = [...lines]
+  let nextEnv = envContent
   for (const idx of indicesToUpdate) {
     const m = imgRegex.exec(nextLines[idx])
     if (!m) continue
     const [, prefix, openQuote, rawRef, closeQuote, trailing] = m
     const withoutDigest = rawRef.split('@')[0]
-    const lastSlash = withoutDigest.lastIndexOf('/')
-    const colonAfterSlash = withoutDigest.indexOf(':', lastSlash + 1)
-    const repoPart = colonAfterSlash >= 0 ? withoutDigest.slice(0, colonAfterSlash) : withoutDigest
+    const colonIdx = findTopLevelTagColon(withoutDigest)
+    if (colonIdx >= 0) {
+      const tagExpr = withoutDigest.slice(colonIdx + 1).trim()
+      const bound = extractSingleVarBinding(tagExpr)
+      if (bound) {
+        nextEnv = mergeDotEnvText(nextEnv, { [bound.name]: targetTag })
+        continue
+      }
+    }
+    const repoPart = colonIdx >= 0 ? withoutDigest.slice(0, colonIdx) : withoutDigest
     nextLines[idx] = `${prefix}${openQuote}${repoPart}:${targetTag}${closeQuote}${trailing}`
   }
 
-  return nextLines.join('\n')
+  return { yaml: nextLines.join('\n'), env: nextEnv }
+}
+
+/** 将 YAML 配置中对应容器的 image: 标签同步替换为当前选定的版本号，保留原有注释与缩进 */
+export function replaceComposeImageTag(
+  yamlContent: string,
+  serviceImageRef: string,
+  nextTag: string,
+): string {
+  return replaceComposeImageTagOrEnv(yamlContent, '', serviceImageRef, nextTag).yaml
 }
 
 function countYamlIndent(line: string): number {

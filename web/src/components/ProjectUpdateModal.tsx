@@ -17,6 +17,7 @@ import {
   message,
   theme,
 } from 'antd'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRightOutlined, DownOutlined } from '@ant-design/icons'
 import {
   ApiError,
@@ -31,8 +32,15 @@ import { useUIStore } from '../store/ui'
 import { detectComposeOverwriteRisks } from './composeGuard'
 import ComposeSaveLocationBar, { type ComposeSaveMode } from './ComposeSaveLocationBar'
 import ConfigVisualEditor from './ConfigVisualEditor'
-import { parseComposeServices, patchComposeServiceInYaml } from './configSync'
+import {
+  parseComposeServices,
+  parseDotEnvText,
+  patchComposeServiceInYaml,
+  resolveComposeServiceImages,
+  scanComposeTemplateVars,
+} from './configSync'
 import DeleteAppModal from './DeleteAppModal'
+import RegistryCredentialModal from './RegistryCredentialModal'
 import SameVersionHelpIcon from './SameVersionHelpIcon'
 import StoppedUpdateModal from './StoppedUpdateModal'
 import { ServiceRoleTag } from './VersionCompareGrid'
@@ -112,7 +120,13 @@ function ProjectUpdateModalBody({
 }: ProjectUpdateModalProps & { onTabChange?: (next: 'direct' | 'yaml') => void }) {
   const { token } = theme.useToken()
   const { locale, t } = useI18n()
+  const qc = useQueryClient()
   const upsertUpdateJob = useUIStore((s) => s.upsertUpdateJob)
+  const regCredsQuery = useQuery({
+    queryKey: ['regCreds'],
+    queryFn: api.listRegCreds,
+    staleTime: 30000,
+  })
 
   const services = useMemo(
     () => (app.allServices && app.allServices.length > 0 ? app.allServices : app.services),
@@ -146,6 +160,17 @@ function ProjectUpdateModalBody({
   const [yamlReason, setYamlReason] = useState('')
   const [origYaml, setOrigYaml] = useState('')
   const [yamlText, setYamlText] = useState('')
+  const [origEnvText, setOrigEnvText] = useState('')
+  const [envText, setEnvText] = useState('')
+  const [envPath, setEnvPath] = useState('')
+  const [pendingAuthCtx, setPendingAuthCtx] = useState<{
+    image: string
+    opts?: {
+      confirmRemoveServices?: boolean
+      deleteRemovedImages?: boolean
+      deleteRemovedFileIds?: string[]
+    }
+  } | null>(null)
   const [yamlComposePath, setYamlComposePath] = useState('')
   const [yamlProjectName, setYamlProjectName] = useState('')
   const [yamlHostName, setYamlHostName] = useState('')
@@ -190,6 +215,9 @@ function ProjectUpdateModalBody({
         setYamlReason(res.reason || '')
         setOrigYaml(res.content || '')
         setYamlText(res.content || '')
+        setOrigEnvText(res.envContent || '')
+        setEnvText(res.envContent || '')
+        setEnvPath(res.envPath || '')
         setYamlComposePath(res.composePath || '')
         setYamlProjectName(res.projectName || app.projectName || app.name)
         setYamlHostName(res.hostName || app.hostName)
@@ -374,10 +402,18 @@ function ProjectUpdateModalBody({
     deleteRemovedFileIds?: string[]
     startAfter?: boolean
   }) => {
+    const shouldSendEnv =
+      envText !== origEnvText ||
+      envText.trim() !== '' ||
+      scanComposeTemplateVars(yamlText).length > 0
+    const finalEnvPath =
+      envPath.trim() || (composeBaseDir ? `${composeBaseDir}/.env` : undefined)
     const res = await api.updateAppCompose({
       appKey: app.key,
       content: yamlText,
       targetComposePath: needYamlSaveChoice ? effectiveYamlTargetFile || undefined : undefined,
+      envPath: shouldSendEnv ? finalEnvPath : undefined,
+      envContent: shouldSendEnv ? envText : undefined,
       confirmRemoveServices: opts?.confirmRemoveServices,
       deleteRemovedImages: opts?.deleteRemovedImages,
       deleteRemovedFileIds: opts?.deleteRemovedFileIds,
@@ -402,6 +438,19 @@ function ProjectUpdateModalBody({
     deleteRemovedImages?: boolean
     deleteRemovedFileIds?: string[]
   }) => {
+    const targetImages = resolveComposeServiceImages(yamlText, parseDotEnvText(envText))
+    if (app.hostId && targetImages.length > 0) {
+      try {
+        const authCheck = await api.checkImagesAuth(app.hostId, targetImages)
+        const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
+        if (missingAuth) {
+          setPendingAuthCtx({ image: missingAuth.image, opts })
+          return
+        }
+      } catch {
+        // ignore precheck network error
+      }
+    }
     const stoppedAll = services.filter(isSvcStopped)
     if (stoppedAll.length > 0) {
       const allStopped = stoppedAll.length === services.length
@@ -818,6 +867,12 @@ function ProjectUpdateModalBody({
                   hostName={yamlHostName || app.hostName}
                   excludeAppKey={app.key}
                   composeBaseDir={composeBaseDir}
+                  defaultUploadDir={composeBaseDir}
+                  envPath={envPath || (composeBaseDir ? `${composeBaseDir}/.env` : '.env')}
+                  onChangeEnvPath={setEnvPath}
+                  envText={envText}
+                  origEnvText={origEnvText}
+                  onChangeEnvText={setEnvText}
                   textValue={yamlText}
                   origTextValue={origYaml}
                   origConfigs={origYamlConfigs}
@@ -838,7 +893,10 @@ function ProjectUpdateModalBody({
                       ),
                     )
                   }}
-                  onResetAll={() => setYamlText(origYaml)}
+                  onResetAll={() => {
+                    setYamlText(origYaml)
+                    setEnvText(origEnvText)
+                  }}
                 />
 
                 {overwriteRisks.missingServices.length > 0 && (
@@ -1027,6 +1085,20 @@ function ProjectUpdateModalBody({
           }
         }}
         onCancel={() => setStoppedModal(null)}
+      />
+
+      <RegistryCredentialModal
+        open={Boolean(pendingAuthCtx)}
+        trigger="update"
+        pendingImage={pendingAuthCtx?.image}
+        existingCreds={regCredsQuery.data?.items ?? []}
+        onClose={() => setPendingAuthCtx(null)}
+        onSaved={() => {
+          const resumeOpts = pendingAuthCtx?.opts
+          setPendingAuthCtx(null)
+          void qc.invalidateQueries({ queryKey: ['regCreds'] })
+          void executeYamlWithOptionalPrompt(resumeOpts)
+        }}
       />
     </>
   )

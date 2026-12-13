@@ -3,7 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,6 +16,7 @@ import (
 	"github.com/kukushouhou/DKStore/internal/platform"
 	"github.com/kukushouhou/DKStore/internal/platform/docker"
 	"github.com/kukushouhou/DKStore/internal/registry"
+	"github.com/kukushouhou/DKStore/internal/transport"
 	"github.com/kukushouhou/DKStore/internal/updater"
 	"github.com/kukushouhou/DKStore/internal/version"
 )
@@ -324,6 +330,89 @@ func (s *Server) handleCheckHostComposeDir(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUploadHostFile(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	if s.d.Updater == nil {
+		writeError(w, lang, http.StatusInternalServerError, "updater_unavailable", "")
+		return
+	}
+	hostID := strings.TrimSpace(r.PathValue("id"))
+	r.Body = http.MaxBytesReader(w, r.Body, transport.MaxUploadFileBytes+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	f, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", "missing file")
+		return
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, transport.MaxUploadFileBytes+1))
+	if err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if int64(len(data)) > transport.MaxUploadFileBytes {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", "file size exceeds 32 MiB")
+		return
+	}
+
+	targetPath := strings.ReplaceAll(strings.TrimSpace(r.FormValue("targetPath")), "\\", "/")
+	if targetPath == "" {
+		targetDir := strings.ReplaceAll(strings.TrimSpace(r.FormValue("targetDir")), "\\", "/")
+		fileName := strings.TrimSpace(r.FormValue("fileName"))
+		if fileName == "" && hdr != nil {
+			fileName = path.Base(strings.ReplaceAll(strings.TrimSpace(hdr.Filename), "\\", "/"))
+		}
+		if targetDir != "" && fileName != "" {
+			targetPath = path.Join(targetDir, fileName)
+		}
+	}
+	if targetPath == "" {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", "missing targetPath")
+		return
+	}
+
+	var mode uint32
+	if modeStr := strings.TrimSpace(r.FormValue("mode")); modeStr != "" {
+		if parsed, pErr := strconv.ParseUint(modeStr, 8, 32); pErr == nil {
+			mode = uint32(parsed)
+		}
+	}
+	savedPath, err := s.d.Updater.UploadHostFile(r.Context(), hostID, targetPath, data, mode)
+	if err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", i18n.LocalizeError(lang, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": savedPath, "size": len(data)})
+}
+
+func (s *Server) handleReadHostFile(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	if s.d.Updater == nil {
+		writeError(w, lang, http.StatusInternalServerError, "updater_unavailable", "")
+		return
+	}
+	hostID := strings.TrimSpace(r.PathValue("id"))
+	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if filePath == "" {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", "missing path")
+		return
+	}
+	content, err := s.d.Updater.ReadHostFile(r.Context(), hostID, filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(strings.ToLower(err.Error()), "no such file or directory") {
+			writeJSON(w, http.StatusOK, map[string]any{"path": filePath, "content": "", "exists": false})
+			return
+		}
+		writeError(w, lang, http.StatusBadRequest, "bad_request", i18n.LocalizeError(lang, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": filePath, "content": content, "exists": true})
 }
 
 func (s *Server) handleCreateAppCompose(w http.ResponseWriter, r *http.Request) {

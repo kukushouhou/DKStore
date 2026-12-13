@@ -456,8 +456,60 @@ func (a *Adapter) CreateComposeProject(
 		fileExistedBefore = true
 	}
 
+	defaultEnvPath := path.Join(workDir, ".env")
+	targetEnvPath := defaultEnvPath
+	if strings.TrimSpace(req.EnvPath) != "" {
+		cleanEnv, vErr := transport.ValidateFullWriteFilePath(req.EnvPath)
+		if vErr != nil {
+			return nil, vErr
+		}
+		targetEnvPath = cleanEnv
+	}
+	var (
+		wroteEnvFile     bool
+		envExistedBefore bool
+		prevEnvBytes     []byte
+		envBytes         []byte
+		envFiles         []string
+	)
+	if req.EnvContent != nil {
+		if oldEnv, rErr := a.tr.ReadFile(ctx, targetEnvPath); rErr == nil {
+			envExistedBefore = true
+			prevEnvBytes = oldEnv
+		}
+		envBytes = []byte(*req.EnvContent)
+		if envExistedBefore || strings.TrimSpace(*req.EnvContent) != "" || targetEnvPath != defaultEnvPath {
+			if err := a.WriteHostFile(ctx, targetEnvPath, envBytes, 0o600); err != nil {
+				return nil, &platform.UpdateError{
+					Code:    "recreate_failed",
+					Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, targetEnvPath, err.Error()),
+				}
+			}
+			wroteEnvFile = true
+		}
+		if targetEnvPath != defaultEnvPath && wroteEnvFile {
+			envFiles = []string{targetEnvPath}
+		}
+	} else if existingEnv, rErr := a.tr.ReadFile(ctx, targetEnvPath); rErr == nil {
+		envBytes = existingEnv
+	}
+
+	rollbackEnv := func(rctx context.Context) {
+		if !wroteEnvFile {
+			return
+		}
+		if envExistedBefore {
+			_ = a.WriteHostFile(rctx, targetEnvPath, prevEnvBytes, 0o600)
+		} else if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+			_ = cleanTr.RemoveHostPaths(rctx, []string{targetEnvPath})
+		}
+	}
+
 	yamlBytes := []byte(req.Content)
 	if err := execTr.WriteFileAtomic(ctx, composePath, yamlBytes, ""); err != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+		rollbackEnv(rctx)
+		cancel()
 		return nil, &platform.UpdateError{
 			Code:    "recreate_failed",
 			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, err.Error()),
@@ -474,43 +526,52 @@ func (a *Adapter) CreateComposeProject(
 		LogChunk:   "Pulling images and creating Compose project...\r\n",
 	})
 
-	var runErr error
-	pullViaCompose := true
-	if len(req.MirrorPairs) > 0 && len(svcImgs) > 0 {
-		hasCustomMatch := false
-		allConcrete := true
-		for _, ref := range svcImgs {
-			if strings.Contains(ref, "$") {
-				allConcrete = false
-				break
-			}
-			regHost, _, _ := splitImageRegistryAndRepoPath(ref)
-			if regHost != "" && regHost != "docker.io" {
-				for _, mp := range req.MirrorPairs {
-					if NormalizeRegistrySource(mp.Source) == regHost && len(mp.URLs) > 0 {
-						hasCustomMatch = true
-						break
-					}
-				}
-			}
+	envMap := ParseDotEnv(envBytes)
+	resolvedRefs := make([]string, 0, len(svcImgs))
+	allConcrete := true
+	hasAuthOrMirror := false
+	for _, rawRef := range svcImgs {
+		ref := strings.TrimSpace(ExpandEnv(rawRef, envMap))
+		if ref == "" {
+			continue
 		}
-		if hasCustomMatch && allConcrete {
-			prePullOK := true
-			seenRef := make(map[string]bool)
-			for _, ref := range svcImgs {
-				if seenRef[ref] {
-					continue
-				}
-				seenRef[ref] = true
-				if _, _, pErr := a.pullImageWithMirrorPairs(ctx, execTr, ref, "", req.LayerSizes, req.MirrorPairs, emit); pErr != nil {
-					prePullOK = false
-					runErr = fmt.Errorf("compose pull: %w", pErr)
+		if strings.Contains(ref, "$") {
+			allConcrete = false
+			break
+		}
+		resolvedRefs = append(resolvedRefs, ref)
+		if req.RegistryAuths[ref] != "" {
+			hasAuthOrMirror = true
+		}
+		regHost, _, _ := splitImageRegistryAndRepoPath(ref)
+		if regHost != "" && regHost != "docker.io" {
+			for _, mp := range req.MirrorPairs {
+				if NormalizeRegistrySource(mp.Source) == regHost && len(mp.URLs) > 0 {
+					hasAuthOrMirror = true
 					break
 				}
 			}
-			if prePullOK {
-				pullViaCompose = false
+		}
+	}
+
+	var runErr error
+	pullViaCompose := true
+	if hasAuthOrMirror && allConcrete && len(resolvedRefs) > 0 {
+		prePullOK := true
+		seenRef := make(map[string]bool)
+		for _, ref := range resolvedRefs {
+			if seenRef[ref] {
+				continue
 			}
+			seenRef[ref] = true
+			if _, _, pErr := a.pullImageWithMirrorPairs(ctx, execTr, ref, req.RegistryAuths[ref], req.LayerSizes, req.MirrorPairs, emit); pErr != nil {
+				prePullOK = false
+				runErr = fmt.Errorf("compose pull: %w", pErr)
+				break
+			}
+		}
+		if prePullOK {
+			pullViaCompose = false
 		}
 	}
 
@@ -518,7 +579,7 @@ func (a *Adapter) CreateComposeProject(
 	if runErr == nil {
 		if !req.StartAfter {
 			if lcTr, ok := execTr.(transport.ComposeLifecycleTransport); ok {
-				_, runErr = lcTr.ExecComposeProjectNoStart(ctx, workDir, cfgFiles, nil, projName, pullViaCompose, false, nil, func(chunk string) {
+				_, runErr = lcTr.ExecComposeProjectNoStart(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose, false, nil, func(chunk string) {
 					emit(parser.Feed(chunk))
 				})
 				if runErr == nil {
@@ -527,10 +588,10 @@ func (a *Adapter) CreateComposeProject(
 					parser.Flush()
 				}
 			} else {
-				_, runErr = execTr.ExecComposeProject(ctx, workDir, cfgFiles, nil, projName, pullViaCompose)
+				_, runErr = execTr.ExecComposeProject(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose)
 			}
 		} else if optsTr, ok := execTr.(transport.ComposeProjectOptionsTransport); ok {
-			_, runErr = optsTr.ExecComposeProjectWithOptions(ctx, workDir, cfgFiles, nil, projName, pullViaCompose, false, func(chunk string) {
+			_, runErr = optsTr.ExecComposeProjectWithOptions(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose, false, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
 			if runErr == nil {
@@ -539,7 +600,7 @@ func (a *Adapter) CreateComposeProject(
 				parser.Flush()
 			}
 		} else if streamTr, ok := execTr.(transport.StreamingComposeTransport); ok {
-			_, runErr = streamTr.ExecComposeProjectStream(ctx, workDir, cfgFiles, nil, projName, false, func(chunk string) {
+			_, runErr = streamTr.ExecComposeProjectStream(ctx, workDir, cfgFiles, envFiles, projName, false, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
 			if runErr == nil {
@@ -548,7 +609,7 @@ func (a *Adapter) CreateComposeProject(
 				parser.Flush()
 			}
 		} else {
-			out, cErr := execTr.ExecComposeProject(ctx, workDir, cfgFiles, nil, projName, pullViaCompose)
+			out, cErr := execTr.ExecComposeProject(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose)
 			runErr = cErr
 			if out != "" {
 				emit(parser.Feed(out + "\r\n"))
@@ -562,13 +623,14 @@ func (a *Adapter) CreateComposeProject(
 	}
 
 	if runErr != nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+		rollbackEnv(rctx)
 		if !fileExistedBefore {
 			if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
-				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
 				_ = cleanTr.RemoveHostPaths(rctx, []string{composePath})
-				cancel()
 			}
 		}
+		cancel()
 		errCode := "recreate_failed"
 		if strings.Contains(strings.ToLower(runErr.Error()), "compose pull:") || strings.Contains(strings.ToLower(runErr.Error()), "pull access denied") || strings.Contains(strings.ToLower(runErr.Error()), "manifest unknown") {
 			errCode = "pull_failed"
