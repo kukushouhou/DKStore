@@ -6,6 +6,24 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v1.0.0-beta.7] - 2026-12-14
+
+### 新功能
+- **残留目录清理与原名原目录全新重装**：在选择保存文件夹弹窗中自动标出正在被其他项目或容器占用的目录，以及已卸载应用遗留 `compose.yaml` 或 `.env` 的空闲残留目录，支持直接在目录行展开清理面板一并删除残留文件与孤立命名数据卷；使用原项目名称和原存放目录重新安装时，支持选择「清理旧残留并全新安装」自动清空历史配置与勾选的旧数据卷，或选择「保留旧数据直接覆盖」，同时在部分文件或数据卷清理失败时在弹窗内清晰列出未清理项及原因 ([`5fccca0`](https://github.com/kukushouhou/DKStore/commit/5fccca0))
+
+### 问题修复
+- **群晖免 SSH 连接下项目目录误判保护与数据卷无法清理修复**：修复群晖管理后台（免 SSH）连接模式下将共享文件夹内的普通项目子目录（如 `/volume1/docker/应用目录`）一律误判为不可删除的共享文件夹根目录，以及删除预览无法识别项目关联的命名数据卷与 `.env` 环境文件的问题；现仅保护真正的群晖共享文件夹根目录（如 `/volume1/docker`）及仍被其他容器共用的目录、数据卷与镜像，勾选「同时删除关联文件与数据」后可完整清理项目专属子目录、`compose.yaml`、`.env` 环境文件及命名数据卷，单服务移除与新建容器数据卷候选列表同步支持识别已有命名数据卷 ([`5fccca0`](https://github.com/kukushouhou/DKStore/commit/5fccca0))
+- **主机网络与非网页端口误生成访问入口修复**：移除 `host` 主机网络模式下根据镜像 `EXPOSE` 默认端口猜测访问地址的逻辑，仅依据明确的宿主机对外端口映射生成默认访问按钮，并直接剔除仅绑定本机回环地址（`127.0.0.1` / `::1`）及数据库、Redis、SSH、MQTT 等非网页协议端口；多容器项目在项目或主应用任意一处设置自定义访问地址后自动双向复用，无需重复填写 ([`d511389`](https://github.com/kukushouhou/DKStore/commit/d511389))
+
+---
+
+### Features
+- **Residual Directory Cleanup & Clean Reinstall with Original Name and Path**: The folder picker now automatically labels directories occupied by active projects or containers alongside idle residual directories containing leftover `compose.yaml` or `.env` files, allowing one-click inline cleanup of residual files and orphaned named Docker volumes; reinstalling with the original project name and directory now offers `Clean Residuals & Fresh Install` (removing old configs and selected orphaned volumes) alongside `Keep Old Data & Overwrite`, and partial file or volume cleanup failures now display a clear per-item breakdown in the deletion modal ([`5fccca0`](https://github.com/kukushouhou/DKStore/commit/5fccca0))
+
+### Fixes
+- **False Shared-Folder Protection & Missing Named Volume Cleanup on Synology SSH-Free Connections Fix**: Fixed Synology WebAPI (SSH-free) connections treating regular project subdirectories inside a shared folder (such as `/volume1/docker/<app>`) as protected shared-folder roots, and fixed delete previews failing to discover project-associated named Docker volumes and `.env` files; true shared-folder roots (such as `/volume1/docker`) and directories, volumes, or images still referenced by other containers remain strictly protected, while checking `Also remove associated files & data` now completely removes the project subdirectory, `compose.yaml`, `.env`, and selected named volumes (also enabling existing named volume discovery in service removal and container creation) ([`5fccca0`](https://github.com/kukushouhou/DKStore/commit/5fccca0))
+- **False Web Access Links for Host Network & Non-Web Ports Fix**: Removed the fallback that guessed web access URLs from image `EXPOSE` metadata for `host`-network containers so default open buttons only appear for explicit host port mappings, and excluded loopback-only bindings (`127.0.0.1` / `::1`) as well as database, Redis, SSH, MQTT, and other non-HTTP protocol ports; setting a custom access URL on either a multi-container project or its primary application container now automatically applies across both without duplicate setup ([`d511389`](https://github.com/kukushouhou/DKStore/commit/d511389))
+
 ## [v1.0.0-beta.6] - 2026-12-14
 
 ### 新功能
