@@ -29,7 +29,7 @@ import {
 } from '@ant-design/icons'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ApiError, api, onUnauthorized, type AuthStatus } from '../api/client'
+import { ApiError, api, onUnauthorized, showApiError, type AuthStatus } from '../api/client'
 import AuthToolbar from '../components/AuthToolbar'
 import CreateContainerModal from '../components/CreateContainerModal'
 import DKStoreLogo from '../components/DKStoreLogo'
@@ -486,7 +486,7 @@ export default function AppLayout() {
                 {t.auth.tagline}
               </Typography.Text>
             </Flex>
-            <Space direction="vertical" size={14} style={{ width: '100%' }}>
+            <Space orientation="vertical" size={14} style={{ width: '100%' }}>
               <Input.Password
                 size="large"
                 prefix={<LockOutlined style={{ color: token.colorTextQuaternary }} />}
@@ -542,6 +542,7 @@ export default function AppLayout() {
   const showLocalRemind =
     Boolean(hostsQuery.data) &&
     (auth.data?.installMode !== 'docker' || skippedLocal) &&
+    !(auth.data?.installMode === 'binary' && auth.data?.localStatus === 'socket_missing') &&
     !hasLocalHost &&
     !dismissedRemind
 
@@ -886,12 +887,24 @@ export default function AppLayout() {
       <RegistryCredentialModal
         open={Boolean(activeRegCredTarget)}
         trigger="update"
-        pendingImage={activeRegCredTarget || undefined}
+        pendingImage={activeRegCredTarget?.imageRef || undefined}
         existingCreds={globalRegCredsQuery.data?.items ?? []}
         onClose={() => useUIStore.getState().setActiveRegCredTarget(null)}
         onSaved={() => {
+          const pendingJobId = activeRegCredTarget?.jobId
           useUIStore.getState().setActiveRegCredTarget(null)
           void qc.invalidateQueries({ queryKey: ['regCreds'] })
+          if (pendingJobId) {
+            void api
+              .retryUpdateJob(pendingJobId)
+              .then((next) => {
+                const st = useUIStore.getState()
+                st.dismissQueueJob(pendingJobId)
+                st.upsertUpdateJob(next)
+                void qc.invalidateQueries({ queryKey: ['updates'] })
+              })
+              .catch(showApiError)
+          }
         }}
       />
       <CreateContainerModal />

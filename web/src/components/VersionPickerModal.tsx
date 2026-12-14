@@ -56,6 +56,7 @@ import {
   buildDockerRunCommand,
   cloneEditableConfig,
   editableConfigFromApi,
+  isValidResolvedPortSpec,
   normalizeNetMode,
   normalizeRestart,
   parseComposeServices,
@@ -261,13 +262,6 @@ function sortMatchedTagsClient(
     }
     return b.tag.localeCompare(a.tag)
   })
-}
-
-function isValidPortStr(val: string): boolean {
-  const trimmed = val.trim()
-  if (!/^\d+$/.test(trimmed)) return false
-  const n = Number(trimmed)
-  return n >= 1 && n <= 65535
 }
 
 export default function VersionPickerModal(props: VersionPickerModalProps) {
@@ -1210,20 +1204,23 @@ function VersionPickerModalBody({
     }
 
     const cleanedPorts: ServicePortItem[] = []
-    for (const row of cmdCfg.ports) {
-      const hp = row.hostPort.trim()
-      const cp = row.containerPort.trim()
-      if (!hp && !cp) continue
-      if (!isValidPortStr(hp) || !isValidPortStr(cp)) {
-        message.warning(t.versionPicker.portInvalidMsg)
-        return
+    const normNet = normalizeNetMode(cmdCfg.networkMode)
+    if (normNet !== 'host' && normNet !== 'none') {
+      for (const row of cmdCfg.ports) {
+        const hp = row.hostPort.trim()
+        const cp = row.containerPort.trim()
+        if (!hp && !cp) continue
+        if (!isValidResolvedPortSpec(hp) || !isValidResolvedPortSpec(cp)) {
+          message.warning(t.versionPicker.portInvalidMsg)
+          return
+        }
+        cleanedPorts.push({
+          ...(row.hostIp ? { hostIp: row.hostIp } : {}),
+          hostPort: hp,
+          containerPort: cp,
+          protocol: (row.protocol || 'tcp').toLowerCase(),
+        })
       }
-      cleanedPorts.push({
-        ...(row.hostIp ? { hostIp: row.hostIp } : {}),
-        hostPort: hp,
-        containerPort: cp,
-        protocol: (row.protocol || 'tcp').toLowerCase(),
-      })
     }
 
     const cleanedVolumes: ServiceVolumeItem[] = []
@@ -1277,6 +1274,7 @@ function VersionPickerModalBody({
       capAdd: cmdCfg.capAdd,
       hostname: cmdCfg.hostname.trim(),
       extraHosts: cmdCfg.extraHosts,
+      cmd: cmdCfg.cmdArgs,
     }
 
     if (app.hostId && targetImg) {

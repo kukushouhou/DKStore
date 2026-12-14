@@ -247,6 +247,7 @@ type StandaloneConfig struct {
 	CapAdd        []string        `json:"capAdd,omitempty"`
 	Hostname      string          `json:"hostname,omitempty"`
 	ExtraHosts    []string        `json:"extraHosts,omitempty"`
+	Cmd           []string        `json:"cmd,omitempty"`
 	Env           []EnvVar        `json:"env"`
 	Ports         []PortBinding   `json:"ports"`
 	Volumes       []VolumeBinding `json:"volumes"`
@@ -275,6 +276,7 @@ type StandaloneUpdateRequest struct {
 	CapAdd          *[]string
 	Hostname        *string
 	ExtraHosts      *[]string
+	Cmd             *[]string
 }
 
 // StandaloneConfigAdapter 扩展 Adapter，提供无 YAML 独立容器的配置读取与带配置回滚保护的重建能力（附录 E.4）。
@@ -466,17 +468,18 @@ type AppDeleteAdapter interface {
 
 // UpdateRequest 是对单个服务执行升级或回退的输入参数。
 type UpdateRequest struct {
-	AppName         string
-	ServiceName     string
-	Source          SourceKind
-	Project         *ProjectInfo
-	ExpectedImageID string           // 执行前容器中运行的 ImageID（用于检测外部并发修改冲突）
-	OldImageRef     string           // 更新前声明的镜像引用
-	TargetImageRef  string           // 目标镜像引用（如 nginx:1.27.4 或 ghcr.io/xxx:v1.2.0）
-	RegistryAuthB64 string           // 可选的 Docker X-Registry-Auth 头
-	LayerSizes      map[string]int64 // 预读自镜像 Manifest 的各层真实压缩体积（key 为层摘要 hex 或前 12 位 ID）
-	MirrorPairs     []MirrorPair     // 当前设备配置的镜像源配对（用于非底层原生覆盖的仓库代拉与诊断）
-	StartAfter      *bool            // 可选：更新完成后是否启动容器（nil 表示保持原运行状态）
+	AppName          string
+	ServiceName      string
+	Source           SourceKind
+	Project          *ProjectInfo
+	ExpectedImageID  string           // 执行前容器中运行的 ImageID（用于检测外部并发修改冲突）
+	OldImageRef      string           // 更新前声明的镜像引用
+	TargetImageRef   string           // 目标镜像引用（如 nginx:1.27.4 或 ghcr.io/xxx:v1.2.0）
+	TargetRepoDigest string           // 可选：目标镜像期望的远端 Manifest Digest（用于校验加速源是否滞后）
+	RegistryAuthB64  string           // 可选的 Docker X-Registry-Auth 头
+	LayerSizes       map[string]int64 // 预读自镜像 Manifest 的各层真实压缩体积（key 为层摘要 hex 或前 12 位 ID）
+	MirrorPairs      []MirrorPair     // 当前设备配置的镜像源配对（用于非底层原生覆盖的仓库代拉与诊断）
+	StartAfter       *bool            // 可选：更新完成后是否启动容器（nil 表示保持原运行状态）
 }
 
 // MirrorPair 表示「源仓库 -> 加速镜像网址列表」的一组配对配置。
@@ -658,6 +661,7 @@ type CreateStandaloneRequest struct {
 	CapAdd          []string
 	Hostname        string
 	ExtraHosts      []string
+	Cmd             []string
 	Env             []EnvVar
 	Ports           []PortBinding
 	Volumes         []VolumeBinding

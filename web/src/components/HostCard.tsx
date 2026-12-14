@@ -470,7 +470,7 @@ export default function HostCard({
 
   return (
     <Card styles={{ body: { padding: 18 } }} actions={actions}>
-      <Space direction="vertical" size={14} style={{ width: '100%' }}>
+      <Space orientation="vertical" size={14} style={{ width: '100%' }}>
         <Flex justify="space-between" align="flex-start" gap={12}>
           <Flex align="center" gap={12} style={{ minWidth: 0, flex: 1 }}>
             <div

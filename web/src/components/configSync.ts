@@ -138,7 +138,7 @@ export function editableConfigFromApi(
     hostname: (res.hostname ?? '').trim(),
     extraHosts: [...(res.extraHosts ?? [])],
     extraFlags: [],
-    cmdArgs: [],
+    cmdArgs: [...(res.cmd ?? [])],
     envs: (res.env ?? []).map((e) => ({ key: e.key, value: e.value })),
     ports: (res.ports ?? []).map((p) => ({
       ...(p.hostIp ? { hostIp: p.hostIp } : {}),
@@ -577,13 +577,53 @@ function countIndent(line: string): number {
   return n
 }
 
-function unquoteYamlScalar(raw: string): string {
-  let s = raw.trim()
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    const q = s[0]
-    const inner = s.slice(1, -1)
-    return q === '"' ? inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\') : inner
+export function isValidResolvedPortSpec(raw: string): boolean {
+  const s = raw.trim()
+  if (!s) return false
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    return n >= 1 && n <= 65535
   }
+  const rangeMatch = /^(\d+)-(\d+)$/.exec(s)
+  if (rangeMatch) {
+    const a = Number(rangeMatch[1])
+    const b = Number(rangeMatch[2])
+    return a >= 1 && b <= 65535 && a <= b
+  }
+  return false
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed[0] === '"' || trimmed[0] === "'") {
+    const q = trimmed[0]
+    let i = 1
+    let inner = ''
+    while (i < trimmed.length) {
+      const ch = trimmed[i]
+      if (q === '"' && ch === '\\' && i + 1 < trimmed.length) {
+        const nx = trimmed[i + 1]
+        if (nx === 'n') inner += '\n'
+        else if (nx === 'r') inner += '\r'
+        else if (nx === 't') inner += '\t'
+        else inner += nx
+        i += 2
+        continue
+      }
+      if (q === "'" && ch === "'" && i + 1 < trimmed.length && trimmed[i + 1] === "'") {
+        inner += "'"
+        i += 2
+        continue
+      }
+      if (ch === q) {
+        return inner
+      }
+      inner += ch
+      i++
+    }
+  }
+  let s = trimmed
   let braceDepth = 0
   for (let i = 0; i < s.length; i++) {
     if (s[i] === '$' && i + 1 < s.length && s[i + 1] === '{') {
@@ -631,10 +671,22 @@ function escapeComposeLiteralDollars(val: string, preserveTemplateExpr = false):
   return out
 }
 
+function escapeYamlDoubleQuoted(val: string): string {
+  return val
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t')
+}
+
 function formatYamlScalar(val: string): string {
   if (val === '') return '""'
-  if (/[:#{}[\],&*?|<>=!%@`]|^\s|\s$/.test(val) || /^(true|false|null|yes|no|on|off|\d+(\.\d+)?)$/i.test(val)) {
-    return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  if (
+    /[:#{}[\],&*?|<>=!%@`\\\r\n\t]|^\s|\s$/.test(val) ||
+    /^(true|false|null|yes|no|on|off|\d+(\.\d+)?)$/i.test(val)
+  ) {
+    return `"${escapeYamlDoubleQuoted(val)}"`
   }
   return val
 }
@@ -1128,7 +1180,13 @@ export function patchComposeServiceInYaml(
           eLines.push(`${itemPad}${kTrim}: ${formatYamlScalar(safeVal)}`)
         } else {
           const itemStr = `${kTrim}=${safeVal}`
-          eLines.push(`${itemPad}- ${/[:#{}[\]]|^\s|\s$/.test(itemStr) ? `"${itemStr.replace(/"/g, '\\"')}"` : itemStr}`)
+          eLines.push(
+            `${itemPad}- ${
+              /[:#{}[\]\\\r\n\t]|^\s|\s$/.test(itemStr)
+                ? `"${escapeYamlDoubleQuoted(itemStr)}"`
+                : itemStr
+            }`,
+          )
         }
       }
       applyKeyPatch(work, 'environment', eLines)
@@ -1146,7 +1204,13 @@ export function patchComposeServiceInYaml(
         const cp = v.containerPath.trim()
         const roPart = v.mode?.toLowerCase() === 'ro' ? ':ro' : ''
       const spec = hp ? `${hp}:${cp}${roPart}` : cp
-      vLines.push(`${itemPad}- ${/[:#{}[\]\s]/.test(hp) && hp.includes('${') ? `"${spec.replace(/"/g, '\\"')}"` : spec}`)
+      vLines.push(
+        `${itemPad}- ${
+          /[:#{}[\]\s\\\r\n\t]/.test(hp) && hp.includes('${')
+            ? `"${escapeYamlDoubleQuoted(spec)}"`
+            : spec
+        }`,
+      )
     }
     applyKeyPatch(work, 'volumes', vLines)
   }
@@ -1278,10 +1342,23 @@ export function buildComposeYamlFromConfig(
     lines.push('    cap_add:')
     for (const c of validCaps) lines.push(`      - ${c}`)
   }
+  const validExtraHosts = cfg.extraHosts.map((h) => h.trim()).filter(Boolean)
+  if (validExtraHosts.length > 0) {
+    lines.push('    extra_hosts:')
+    for (const h of validExtraHosts) {
+      lines.push(`      - "${escapeYamlDoubleQuoted(h)}"`)
+    }
+  }
+  if (cfg.cmdArgs.length > 0) {
+    lines.push('    command:')
+    for (const arg of cfg.cmdArgs) {
+      lines.push(`      - ${formatYamlScalar(arg)}`)
+    }
+  }
   const validPorts =
     net === 'host' || net === 'none'
       ? []
-      : cfg.ports.filter((p) => p.hostPort.trim() || p.containerPort.trim())
+      : cfg.ports.filter((p) => Boolean(p.hostPort.trim()) && Boolean(p.containerPort.trim()))
   if (validPorts.length > 0) {
     lines.push('    ports:')
     for (const p of validPorts) {
@@ -1298,18 +1375,22 @@ export function buildComposeYamlFromConfig(
       lines.push(`      - ${formatYamlScalar(p)}`)
     }
   }
-  const validEnvs = cfg.envs.filter((e) => e.key.trim() || e.value.trim())
+  const validEnvs = cfg.envs.filter((e) => Boolean(e.key.trim()))
   if (validEnvs.length > 0) {
     lines.push('    environment:')
     for (const e of validEnvs) {
       const safeVal = escapeComposeLiteralDollars(e.value, false)
       const itemStr = `${e.key.trim()}=${safeVal}`
       lines.push(
-        `      - ${/[:#{}[\]]|^\s|\s$/.test(itemStr) ? `"${itemStr.replace(/"/g, '\\"')}"` : itemStr}`,
+        `      - ${
+          /[:#{}[\]\\\r\n\t]|^\s|\s$/.test(itemStr)
+            ? `"${escapeYamlDoubleQuoted(itemStr)}"`
+            : itemStr
+        }`,
       )
     }
   }
-  const validVols = cfg.volumes.filter((v) => v.hostPath.trim() || v.containerPath.trim())
+  const validVols = cfg.volumes.filter((v) => Boolean(v.containerPath.trim()))
   if (validVols.length > 0) {
     lines.push('    volumes:')
     for (const v of validVols) {

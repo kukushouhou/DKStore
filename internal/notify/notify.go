@@ -164,21 +164,27 @@ func (s *Service) sendToActiveChannels(ctx context.Context, cfg Config, lang i18
 	return false, false, nil
 }
 
-// SendUpdates 按系统语言向所有已启用渠道发送新发现的更新汇总；若处于免打扰时段则返回 ErrQuietHours。
+// SendUpdates 按系统语言向所有已启用渠道发送新发现的更新汇总；未启用任何渠道时返回 ErrNoChannel，处于免打扰时段则返回 ErrQuietHours。
 func (s *Service) SendUpdates(ctx context.Context, items []i18n.NotifyItem) error {
-	if len(items) == 0 || s == nil || s.st == nil {
+	if len(items) == 0 {
 		return nil
+	}
+	if s == nil || s.st == nil {
+		return ErrNoChannel
 	}
 	cfg := s.LoadConfig(ctx)
 	if !s.HasEnabledChannels(ctx) {
-		return nil
+		return ErrNoChannel
 	}
 	if inQuietHours(time.Now(), cfg.QuietHoursStart, cfg.QuietHoursEnd) {
 		return ErrQuietHours
 	}
 	lang := i18n.Normalize(cfg.Locale)
 	title, body := i18n.FormatNotification(lang, items)
-	_, _, err := s.sendToActiveChannels(ctx, cfg, lang, title, body, len(items))
+	_, hasTarget, err := s.sendToActiveChannels(ctx, cfg, lang, title, body, len(items))
+	if !hasTarget {
+		return ErrNoChannel
+	}
 	return err
 }
 

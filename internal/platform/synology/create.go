@@ -1415,6 +1415,9 @@ func (a *Adapter) CreateStandaloneContainer(
 	rp := req.RestartPolicy
 	priv := req.Privileged
 	applyDSMRuntimeFieldsToProfile(prof, &nm, &rp, &priv)
+	if len(req.Cmd) > 0 {
+		prof["cmd"] = strings.Join(req.Cmd, " ")
+	}
 
 	if err := a.dsmCli.CreateContainer(ctx, prof, req.StartAfter); err != nil {
 		return nil, &platform.UpdateError{

@@ -468,6 +468,8 @@ function CreateContainerModalBody({
   const [editorBlockerSummary, setEditorBlockerSummary] = useState('')
   const [submittingInstall, setSubmittingInstall] = useState(false)
   const preparedSignatureRef = useRef<string>('')
+  const preparedBaseSigRef = useRef<string>('')
+  const preparedNameDirRef = useRef<{ name: string; dir: string }>({ name: '', dir: '' })
 
   // Step 5: 实时安装进度状态
   const [createdJobId, setCreatedJobId] = useState<string>('')
@@ -591,17 +593,67 @@ function CreateContainerModalBody({
       }
     }
 
-    const sig = JSON.stringify({
+    const baseSig = JSON.stringify({
       hostId: selectedHostId,
       sourceKind,
       raw: rawSource.trim(),
       tag: selectedTag,
       mode: effectiveMode,
+    })
+    const sig = JSON.stringify({
+      baseSig,
       name: cleanName,
       dir: cleanDir,
     })
 
     if (preparedSignatureRef.current === sig) {
+      setStep(4)
+      setMaxReachedStep((m) => Math.max(m, 4))
+      return
+    }
+
+    // 若仅在第 3 步修改了项目名/容器名或存放目录（镜像、来源与运行方式未变），保留第 4 步已填写的参数而不重头覆盖
+    if (preparedBaseSigRef.current === baseSig) {
+      const prevName = preparedNameDirRef.current.name
+      const prevDir = preparedNameDirRef.current.dir
+      if (effectiveMode === 'compose') {
+        if (!envPathDirty || !envPath.trim() || (prevDir && envPath.trim() === `${prevDir}/.env`)) {
+          setEnvPath(`${cleanDir}/.env`)
+        }
+        if (sourceKind !== 'compose' && prevName && prevName !== cleanName && yamlText) {
+          const escPrev = prevName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const renameYaml = (src: string) =>
+            src
+              .replace(new RegExp(`^(\\s{2})${escPrev}:`, 'm'), `$1${cleanName}:`)
+              .replace(
+                new RegExp(`^(\\s+container_name:\\s*)${escPrev}(\\s*)$`, 'm'),
+                `$1${cleanName}$2`,
+              )
+              .replaceAll(
+                prevDir && cleanDir && prevDir !== cleanDir ? `${prevDir}/` : '__NO_DIR_SWAP__',
+                `${cleanDir}/`,
+              )
+          setYamlText((cur) => renameYaml(cur))
+          setOrigYamlText((cur) => renameYaml(cur))
+        }
+      } else if (cmdCfg) {
+        const nextCmd = cloneEditableConfig(cmdCfg)
+        if (!nextCmd.name.trim() || nextCmd.name.trim() === prevName) {
+          nextCmd.name = cleanName
+        }
+        setCmdCfg(nextCmd)
+        setCmdText(buildDockerRunCommand(nextCmd))
+        if (origCmdCfg) {
+          const nextOrig = cloneEditableConfig(origCmdCfg)
+          if (!nextOrig.name.trim() || nextOrig.name.trim() === prevName) {
+            nextOrig.name = cleanName
+          }
+          setOrigCmdCfg(nextOrig)
+          setOrigCmdText(buildDockerRunCommand(nextOrig))
+        }
+      }
+      preparedSignatureRef.current = sig
+      preparedNameDirRef.current = { name: cleanName, dir: cleanDir }
       setStep(4)
       setMaxReachedStep((m) => Math.max(m, 4))
       return
@@ -704,6 +756,8 @@ function CreateContainerModalBody({
         }
       }
 
+      preparedBaseSigRef.current = baseSig
+      preparedNameDirRef.current = { name: cleanName, dir: cleanDir }
       preparedSignatureRef.current = sig
       setStep(4)
       setMaxReachedStep((m) => Math.max(m, 4))
@@ -804,6 +858,7 @@ function CreateContainerModalBody({
           capAdd: cmdCfg.capAdd,
           hostname: cmdCfg.hostname.trim(),
           extraHosts: cmdCfg.extraHosts,
+          cmd: cmdCfg.cmdArgs.length > 0 ? cmdCfg.cmdArgs : undefined,
           startAfter: startAfterCreate,
         })
         if (res.job) {
@@ -1763,7 +1818,9 @@ function CreateContainerModalBody({
                   })}
                 </div>
 
-                {runMode === 'standalone' && selectedHost?.kind === 'synology' && (
+                {runMode === 'standalone' &&
+                  selectedHost?.kind === 'synology' &&
+                  selectedHost?.transport === 'dsm_api' && (
                   <Typography.Text
                     type="secondary"
                     style={{ fontSize: 12, display: 'block', marginTop: 8 }}

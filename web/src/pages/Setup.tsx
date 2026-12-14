@@ -185,6 +185,9 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
   const tooShort = pw.length > 0 && [...pw].length < MIN_PW
   const mismatch = pw2.length > 0 && pw !== pw2
   const hasAutoLocal = Boolean(authStatus?.hasLocalHost)
+  const needsStep2 =
+    !hasAutoLocal &&
+    (authStatus?.installMode === 'synology_spk' || authStatus?.installMode === 'docker')
 
   const onSubmitPw = async () => {
     if ([...pw].length < MIN_PW) {
@@ -202,7 +205,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
       setPw2('')
       message.success(t.auth.setupDone)
       onStepChange?.(true)
-      if (authStatus?.hasLocalHost) {
+      if (!needsStep2) {
         setStep(3)
       } else {
         setHostName(t.auth.spkDefaultName)
@@ -332,7 +335,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
         {activeStep > 1 ? '✓ ' : '1. '}
         {t.auth.step1Short}
       </span>
-      {!hasAutoLocal && (
+      {needsStep2 && (
         <>
           <span style={{ color: token.colorTextQuaternary }}>·</span>
           <span
@@ -358,7 +361,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
           fontWeight: activeStep === 3 ? 600 : 400,
         }}
       >
-        {hasAutoLocal ? '2. ' : '3. '}
+        {needsStep2 ? '3. ' : '2. '}
         {t.auth.step3Short}
       </span>
     </div>

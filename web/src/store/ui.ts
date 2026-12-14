@@ -192,6 +192,11 @@ function isSameJobVisualState(prev: UpdateJobItem, next: UpdateJobItem): boolean
   return isSameLayers(pa.layers, pb.layers)
 }
 
+export interface ActiveRegCredTarget {
+  imageRef: string
+  jobId?: string
+}
+
 interface UIState {
   themeMode: ThemeMode
   locale: Locale
@@ -206,7 +211,7 @@ interface UIState {
   queuePillPulseSeq: number
   activeLogJobId: string | null
   activeMirrorHostId: string | null
-  activeRegCredTarget: string | null
+  activeRegCredTarget: ActiveRegCredTarget | null
   createModalOpen: boolean
   createInitialHostId: string | null
   setThemeMode: (m: ThemeMode) => void
@@ -222,7 +227,7 @@ interface UIState {
   onQueuePanelExitComplete: () => void
   setActiveLogJobId: (jobId: string | null) => void
   setActiveMirrorHostId: (hostId: string | null) => void
-  setActiveRegCredTarget: (target: string | null) => void
+  setActiveRegCredTarget: (target: ActiveRegCredTarget | string | null) => void
   openCreateModal: (hostId?: string | null) => void
   closeCreateModal: () => void
   dismissQueueJob: (jobId: string) => void
@@ -331,7 +336,17 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
   setActiveLogJobId: (jobId) => set({ activeLogJobId: jobId }),
   setActiveMirrorHostId: (hostId) => set({ activeMirrorHostId: hostId }),
-  setActiveRegCredTarget: (target) => set({ activeRegCredTarget: target }),
+  setActiveRegCredTarget: (target) =>
+    set({
+      activeRegCredTarget:
+        typeof target === 'string'
+          ? target.trim()
+            ? { imageRef: target.trim() }
+            : null
+          : target && target.imageRef.trim()
+            ? { imageRef: target.imageRef.trim(), jobId: target.jobId }
+            : null,
+    }),
   openCreateModal: (hostId) =>
     set({ createModalOpen: true, createInitialHostId: hostId ?? null }),
   closeCreateModal: () =>

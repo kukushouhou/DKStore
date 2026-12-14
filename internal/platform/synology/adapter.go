@@ -715,12 +715,16 @@ func (a *Adapter) upgradeStandalone(ctx context.Context, req platform.UpdateRequ
 	if state == "" {
 		state = "running"
 	}
+	health := strings.TrimSpace(found.State.Health.Status)
+	if health == "" {
+		health = "none"
+	}
 	emit(platform.PullProgress{Phase: "done", StatusText: "Update completed", Percent: 100})
 	return &platform.UpdateResult{
 		NewImageID:     found.ImageID,
 		NewContainerID: found.ID,
 		ContainerState: state,
-		HealthStatus:   "none",
+		HealthStatus:   health,
 		Logs:           []string{"Upgraded via Synology DSM WebAPI SYNO.Docker.Image"},
 	}, nil
 }
@@ -806,6 +810,9 @@ func (a *Adapter) recreateStandalone(
 			a.applyDSMVolumesToProfile(ctx, newProfile, *fullReq.Volumes)
 		}
 		applyDSMRuntimeFieldsToProfile(newProfile, fullReq.NetworkMode, fullReq.RestartPolicy, fullReq.Privileged)
+		if fullReq.Cmd != nil {
+			newProfile["cmd"] = strings.Join(*fullReq.Cmd, " ")
+		}
 	}
 
 	emit(platform.PullProgress{
@@ -891,10 +898,7 @@ func (a *Adapter) recreateStandalone(
 		}
 	}
 	if found == nil {
-		restoreNote := ""
-		if isConfigOverride {
-			restoreNote = restoreBackup(true)
-		}
+		restoreNote := restoreBackup(true)
 		return nil, &platform.UpdateError{Code: "verify_failed", Message: lastReason + restoreNote}
 	}
 
@@ -969,6 +973,10 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 		dsmRestart = "always"
 	}
 	dsmPriv, _ := prof["is_privilege"].(bool)
+	var dsmCmd []string
+	if rawCmd := strings.TrimSpace(anyString(prof["cmd"])); rawCmd != "" {
+		dsmCmd = strings.Fields(rawCmd)
+	}
 	return &platform.StandaloneConfig{
 		Editable:      true,
 		ContainerName: cName,
@@ -976,6 +984,7 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 		NetworkMode:   dsmNet,
 		RestartPolicy: dsmRestart,
 		Privileged:    dsmPriv,
+		Cmd:           dsmCmd,
 		Env:           extractDSMEnv(prof),
 		Ports:         extractDSMPorts(prof),
 		Volumes:       extractDSMVolumes(prof),

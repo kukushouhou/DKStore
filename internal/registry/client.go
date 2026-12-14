@@ -680,6 +680,11 @@ func (c *Client) FetchRecentTags(ctx context.Context, ref version.ParsedRef, max
 		)
 		if ref.Registry == "docker.io" {
 			entries, fErr = c.fetchDockerHubTags(ctx, ref.Repository, maxPages)
+			if fErr != nil && c.CredentialForRef(ctx, ref) != nil {
+				if ociEntries, ociErr := c.fetchOCITagsList(ctx, "docker.io", ref.Repository, 5); ociErr == nil {
+					entries, fErr = ociEntries, nil
+				}
+			}
 		} else {
 			entries, fErr = c.fetchOCITagsList(ctx, ref.Registry, ref.Repository, 5)
 		}
@@ -829,6 +834,16 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 			hubQKey := fmt.Sprintf("hub_q:%s:%s:%d", ref.Repository, qLower, 100)
 			if opts.Remote {
 				remoteHits, rErr := c.searchDockerHubTagsByNameWithSize(ctx, ref.Repository, q, 100)
+				if rErr != nil && c.CredentialForRef(ctx, ref) != nil {
+					if ociEntries, ociErr := c.fetchOCITagsList(ctx, "docker.io", ref.Repository, maxModalOCIPages); ociErr == nil {
+						for _, e := range ociEntries {
+							if strings.Contains(strings.ToLower(e.Name), qLower) {
+								remoteHits = append(remoteHits, e)
+							}
+						}
+						rErr = nil
+					}
+				}
 				if rErr != nil && len(recent) == 0 {
 					return nil, rErr
 				}
@@ -996,6 +1011,11 @@ func (c *Client) fetchFullTagsForModal(ctx context.Context, ref version.ParsedRe
 		)
 		if ref.Registry == "docker.io" {
 			entries, fErr = c.fetchDockerHubAllTags(ctx, ref.Repository, maxModalHubPages)
+			if fErr != nil && c.CredentialForRef(ctx, ref) != nil {
+				if ociEntries, ociErr := c.fetchOCITagsList(ctx, "docker.io", ref.Repository, maxModalOCIPages); ociErr == nil {
+					entries, fErr = ociEntries, nil
+				}
+			}
 		} else {
 			entries, fErr = c.fetchOCITagsList(ctx, ref.Registry, ref.Repository, maxModalOCIPages)
 		}
@@ -3028,7 +3048,7 @@ func (c *Client) lookupCachedManifestTagsByConfig(ctx context.Context, reg, repo
 		return nil
 	}
 	prefix := fmt.Sprintf("manifest:%s/%s:", reg, repo)
-	rows, err := c.st.DB.QueryContext(ctx, `SELECT k, v FROM registry_cache WHERE k LIKE ?`, prefix+"%")
+	rows, err := c.st.DB.QueryContext(ctx, `SELECT k, v FROM registry_cache WHERE k LIKE ? AND expires_at > ?`, prefix+"%", time.Now().Unix())
 	if err != nil {
 		return nil
 	}

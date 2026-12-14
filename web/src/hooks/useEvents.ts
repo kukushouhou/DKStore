@@ -14,6 +14,7 @@ function isAuthActive(st: AuthStatus): boolean {
 /** 全局订阅 SSE 实时检查与更新进度事件，并在连接异常中断时自动探测登录态或重连。 */
 export function useEvents(enabled: boolean) {
   const qc = useQueryClient()
+  const locale = useUIStore((s) => s.locale)
   const lastOverviewInvalidateRef = useRef<number>(0)
   const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -89,7 +90,7 @@ export function useEvents(enabled: boolean) {
     const connect = () => {
       if (disposed) return
       es?.close()
-      const next = new EventSource(`${apiBase()}/events`)
+      const next = new EventSource(`${apiBase()}/events?lang=${encodeURIComponent(locale)}`)
       es = next
 
       next.addEventListener('progress', (ev) => {
@@ -143,5 +144,5 @@ export function useEvents(enabled: boolean) {
       es?.close()
       es = null
     }
-  }, [enabled, qc])
+  }, [enabled, locale, qc])
 }

@@ -387,3 +387,82 @@ func TestSynologyDSM7NonRootWebAPIFallback_RejectsForgedCookieAndNonAdmin(t *tes
 		t.Fatalf("real DSM admin session should pass, got %+v", adminRes)
 	}
 }
+
+func TestSynologyDSM7WebAPI_LoopbackProxyHeadersAndHTTPSRedirectFallback(t *testing.T) {
+	var seenRealIP string
+	httpRedirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://127.0.0.1:5001"+r.URL.Path, http.StatusFound)
+	}))
+	defer httpRedirectSrv.Close()
+
+	httpsDSMSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenRealIP = r.Header.Get("X-Real-IP")
+		if seenRealIP != "192.168.31.99" {
+			// DSM session bound to browser LAN IP rejects mismatched 127.0.0.1
+			_, _ = w.Write([]byte(`{"reason":"error_cantlogin","result":"error","success":false}`))
+			return
+		}
+		if r.URL.Path == "/webman/login.cgi" {
+			_, _ = w.Write([]byte(`{"SynoToken":"tok_https","result":"success","success":true}`))
+			return
+		}
+		if r.URL.Path == "/webapi/entry.cgi" && r.Header.Get("X-SYNO-TOKEN") == "tok_https" {
+			_, _ = w.Write([]byte(`{"data":{"username":"kukushouhou"},"success":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"error":{"code":119},"success":false}`))
+	}))
+	defer httpsDSMSrv.Close()
+
+	httpPort := strings.TrimPrefix(httpRedirectSrv.URL, "http://127.0.0.1:")
+	httpsPort := strings.TrimPrefix(httpsDSMSrv.URL, "https://127.0.0.1:")
+
+	fr := &fakeRunner{fn: func(name string, args []string, _ []string) ([]byte, error) {
+		if name == synoAuthCGI {
+			return nil, errors.New("exit status 5")
+		}
+		if name == synoIDBin && len(args) >= 2 && args[1] == "kukushouhou" {
+			return []byte("users administrators\n"), nil
+		}
+		return nil, errors.New("unexpected")
+	}}
+	fs := fakeFS{files: map[string]string{
+		synoAuthCGI:                 "",
+		synoIDBin:                   "",
+		"/usr/syno/etc/www/DSM.json": `{"port":` + httpPort + `,"ssl":{"port":` + httpsPort + `,"redirect":false}}`,
+	}}
+	v := New(ModeSynology, fr.run, fs)
+
+	// 1. Request via DSM desktop local nginx proxy (RemoteAddr 127.0.0.1): trusts X-Real-IP and falls back past HTTP 302 to custom HTTPS port from DSM.json
+	proxyReq := reqWithCookies(map[string]string{"id": "sid_https_12345678"})
+	proxyReq.RemoteAddr = "127.0.0.1:48210"
+	proxyReq.Header.Set("X-Real-IP", "192.168.31.99")
+	if got := EffectiveClientIP(context.Background(), proxyReq); got != "192.168.31.99" {
+		t.Fatalf("expected EffectiveClientIP to trust loopback X-Real-IP, got %q", got)
+	}
+	res := v.Verify(context.Background(), proxyReq)
+	if !res.OK || res.User != "kukushouhou" {
+		t.Fatalf("expected loopback proxy + HTTPS fallback to succeed, got %+v", res)
+	}
+
+	// 2. Direct LAN request (:8090): spoofed X-Real-IP and X-Server-Port MUST NOT be trusted!
+	lanSpoofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("spoofed X-Server-Port was contacted by untrusted LAN peer!")
+		_, _ = w.Write([]byte(`{"SynoToken":"tok_spoof","result":"success","success":true}`))
+	}))
+	defer lanSpoofSrv.Close()
+	spoofPort := strings.TrimPrefix(lanSpoofSrv.URL, "http://127.0.0.1:")
+
+	v2 := New(ModeSynology, fr.run, fs)
+	lanReq := reqWithCookies(map[string]string{"id": "sid_lan_1234567890"})
+	lanReq.RemoteAddr = "192.168.31.99:55123"
+	lanReq.Header.Set("X-Real-IP", "10.0.0.1")
+	lanReq.Header.Set("X-Server-Port", spoofPort)
+	if got := EffectiveClientIP(context.Background(), lanReq); got != "192.168.31.99" {
+		t.Fatalf("expected EffectiveClientIP to ignore spoofed X-Real-IP from LAN peer, got %q", got)
+	}
+	res2 := v2.Verify(context.Background(), lanReq)
+	if !res2.OK || res2.User != "kukushouhou" {
+		t.Fatalf("expected LAN peer to verify with real RemoteAddr IP 192.168.31.99, got %+v", res2)
+	}
+}

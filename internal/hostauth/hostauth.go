@@ -306,12 +306,51 @@ func cookieValue(r *http.Request, name string) string {
 	return ""
 }
 
-func remoteIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+func rawRemoteHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	addr := strings.TrimSpace(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return r.RemoteAddr
+		return addr
 	}
 	return host
+}
+
+func isLocalProxyPeer(ctx context.Context, r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if IsTrustedGateway(ctx) || IsTrustedGateway(r.Context()) {
+		return true
+	}
+	ip := net.ParseIP(rawRemoteHost(r))
+	return ip != nil && ip.IsLoopback()
+}
+
+// EffectiveClientIP 提取真实客户端 IP：仅当连接来自本机回环反代（如群晖 /dkstore/ nginx）或受信任本机网关 Unix Socket 时才采信 X-Real-IP / X-Forwarded-For；
+// 外部局域网直连（如 :8090）严格使用 TCP 对端 IP，防止伪造请求头绕过会话 IP 校验或限流。
+func EffectiveClientIP(ctx context.Context, r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	rawHost := rawRemoteHost(r)
+	if isLocalProxyPeer(ctx, r) {
+		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xrip) != nil {
+			return xrip
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			if first = strings.TrimSpace(first); net.ParseIP(first) != nil {
+				return first
+			}
+		}
+	}
+	if net.ParseIP(rawHost) != nil {
+		return rawHost
+	}
+	return ""
 }
 
 // ---------- 群晖 DSM ----------
@@ -333,13 +372,14 @@ func (v *Verifier) verifySynology(ctx context.Context, r *http.Request) Result {
 	if !ValidToken(id) || (token != "" && !ValidToken(token)) {
 		return Result{Reason: ReasonInvalidCookie}
 	}
-	ip := remoteIP(r)
-	if net.ParseIP(ip) == nil {
-		ip = ""
+	ip := EffectiveClientIP(ctx, r)
+	var srvPort string
+	var isHTTPS bool
+	if isLocalProxyPeer(ctx, r) {
+		srvPort = strings.TrimSpace(r.Header.Get("X-Server-Port"))
+		isHTTPS = strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Real-HTTPS")), "on") ||
+			strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 	}
-	srvPort := strings.TrimSpace(r.Header.Get("X-Server-Port"))
-	isHTTPS := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Real-HTTPS")), "on") ||
-		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 	key := "syno|" + id + "|" + token + "|" + ip + "|" + srvPort
 	return v.cached(key, func() Result { return v.checkSynology(ctx, id, token, ip, srvPort, isHTTPS) })
 }
@@ -380,12 +420,70 @@ func (v *Verifier) checkSynology(ctx context.Context, id, token, ip, srvPort str
 	return Result{OK: true, User: user}
 }
 
+func (v *Verifier) readConfiguredDSMPorts() (httpPort int, httpsPort int, forceHTTPS bool, found bool) {
+	httpPort, httpsPort = 5000, 5001
+	if b, err := v.fs.ReadFile("/usr/syno/etc/www/DSM.json"); err == nil && len(b) > 0 {
+		var dsmCfg struct {
+			Port int `json:"port"`
+			SSL  struct {
+				Port     int  `json:"port"`
+				Redirect bool `json:"redirect"`
+			} `json:"ssl"`
+		}
+		if json.Unmarshal(b, &dsmCfg) == nil {
+			if dsmCfg.Port > 0 && dsmCfg.Port <= 65535 {
+				httpPort = dsmCfg.Port
+				found = true
+			}
+			if dsmCfg.SSL.Port > 0 && dsmCfg.SSL.Port <= 65535 {
+				httpsPort = dsmCfg.SSL.Port
+				found = true
+			}
+			forceHTTPS = dsmCfg.SSL.Redirect
+		}
+	}
+	if b, err := v.fs.ReadFile("/etc/synoinfo.conf"); err == nil && len(b) > 0 {
+		sc := bufio.NewScanner(bytes.NewReader(b))
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			k, val, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			val = strings.Trim(strings.TrimSpace(val), `"'`)
+			switch k {
+			case "admin_port":
+				if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
+					if httpPort == 5000 {
+						httpPort = p
+					}
+					found = true
+				}
+			case "secure_admin_port":
+				if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
+					if httpsPort == 5001 {
+						httpsPort = p
+					}
+					found = true
+				}
+			}
+		}
+	}
+	return httpPort, httpsPort, forceHTTPS, found
+}
+
 func (v *Verifier) synoCandidateBaseURLs(srvPort string, isHTTPS bool) []string {
 	if v.synoWebAPIURL != "" {
 		return []string{strings.TrimRight(v.synoWebAPIURL, "/")}
 	}
-	// 单元测试使用 fakeFS 时禁止误连宿主本机 127.0.0.1:5000
-	if _, realOS := v.fs.(osFS); !realOS {
+	_, realOS := v.fs.(osFS)
+	httpPort, httpsPort, forceHTTPS, foundCfg := v.readConfiguredDSMPorts()
+	// 单元测试使用未配置端口文件的 fakeFS 时禁止误连宿主本机 127.0.0.1:5000
+	if !realOS && !foundCfg {
 		return nil
 	}
 	var urls []string
@@ -404,8 +502,17 @@ func (v *Verifier) synoCandidateBaseURLs(srvPort string, isHTTPS bool) []string 
 		}
 		add(scheme + "://127.0.0.1:" + strconv.Itoa(p))
 	}
-	add("http://127.0.0.1:5000")
-	add("https://127.0.0.1:5001")
+	if forceHTTPS || isHTTPS {
+		add("https://127.0.0.1:" + strconv.Itoa(httpsPort))
+		add("http://127.0.0.1:" + strconv.Itoa(httpPort))
+	} else {
+		add("http://127.0.0.1:" + strconv.Itoa(httpPort))
+		add("https://127.0.0.1:" + strconv.Itoa(httpsPort))
+	}
+	if realOS {
+		add("http://127.0.0.1:5000")
+		add("https://127.0.0.1:5001")
+	}
 	return urls
 }
 
@@ -423,6 +530,9 @@ func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, 
 	hc := &http.Client{
 		Timeout:   2500 * time.Millisecond,
 		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	for _, base := range bases {
@@ -442,16 +552,19 @@ func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, 
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				continue
+			}
 			var loginResp struct {
 				SynoToken string `json:"SynoToken"`
 				Result    string `json:"result"`
 				Success   bool   `json:"success"`
 			}
 			if json.Unmarshal(body, &loginResp) != nil || (!loginResp.Success && !strings.EqualFold(loginResp.Result, "success")) {
-				return Result{Reason: ReasonSessionInvalid}
+				continue
 			}
 			if loginResp.SynoToken != "" && !ValidToken(loginResp.SynoToken) {
-				return Result{Reason: ReasonSessionInvalid}
+				continue
 			}
 			synoTok = loginResp.SynoToken
 		}
@@ -473,6 +586,9 @@ func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, 
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			continue
+		}
 		var userResp struct {
 			Success bool `json:"success"`
 			Data    struct {
@@ -480,11 +596,11 @@ func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, 
 			} `json:"data"`
 		}
 		if json.Unmarshal(body, &userResp) != nil || !userResp.Success {
-			return Result{Reason: ReasonSessionInvalid}
+			continue
 		}
 		user := strings.TrimSpace(userResp.Data.Username)
 		if !validUser(user) {
-			return Result{Reason: ReasonSessionInvalid}
+			continue
 		}
 		if !v.synoIsAdmin(ctx, user) {
 			return Result{User: user, Reason: ReasonNotAdmin}

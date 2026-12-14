@@ -149,6 +149,7 @@ type StandaloneConfigUpdateRequest struct {
 	CapAdd         *[]string                 `json:"capAdd,omitempty"`
 	Hostname       *string                   `json:"hostname,omitempty"`
 	ExtraHosts     *[]string                 `json:"extraHosts,omitempty"`
+	Cmd            *[]string                 `json:"cmd,omitempty"`
 }
 
 // ComposeInfo 是 GET /api/v1/apps/compose 的返回体（附录 D.4）。
@@ -1956,17 +1957,18 @@ func (s *Service) executeJob(j Job) {
 	layerSizes := s.prefetchLayerSizes(ctx, j.ServiceKey, h, j.TargetImageRef)
 
 	res, err := upAd.UpdateService(ctx, platform.UpdateRequest{
-		AppName:         j.AppName,
-		ServiceName:     j.ServiceName,
-		Source:          platform.SourceKind(j.Source),
-		Project:         proj,
-		ExpectedImageID: j.OldImageID,
-		OldImageRef:     j.OldImageRef,
-		TargetImageRef:  j.TargetImageRef,
-		RegistryAuthB64: regAuth,
-		LayerSizes:      layerSizes,
-		MirrorPairs:     mirrorPairs,
-		StartAfter:      j.startAfter,
+		AppName:          j.AppName,
+		ServiceName:      j.ServiceName,
+		Source:           platform.SourceKind(j.Source),
+		Project:          proj,
+		ExpectedImageID:  j.OldImageID,
+		OldImageRef:      j.OldImageRef,
+		TargetImageRef:   j.TargetImageRef,
+		TargetRepoDigest: j.TargetRepoDigest,
+		RegistryAuthB64:  regAuth,
+		LayerSizes:       layerSizes,
+		MirrorPairs:      mirrorPairs,
+		StartAfter:       j.startAfter,
 	}, func(p platform.PullProgress) {
 		tracker.handleProgress(ctx, &j, p)
 	})
@@ -2027,16 +2029,17 @@ func (s *Service) executeComposeJob(j Job, proj platform.ProjectInfo, newYAML st
 			}
 		}
 	}
+	var composeImageRefs []string
 	if svcImgs, _, vErr := docker.ValidateComposeInterpolated(newYAML, envMap); vErr == nil && len(svcImgs) > 0 {
-		refs := make([]string, 0, len(svcImgs))
+		composeImageRefs = make([]string, 0, len(svcImgs))
 		for _, r := range svcImgs {
 			if strings.TrimSpace(r) != "" {
-				refs = append(refs, strings.TrimSpace(r))
+				composeImageRefs = append(composeImageRefs, strings.TrimSpace(r))
 			}
 		}
-		opts.LayerSizes = s.prefetchLayerSizes(ctx, j.ServiceKey, h, refs...)
+		opts.LayerSizes = s.prefetchLayerSizes(ctx, j.ServiceKey, h, composeImageRefs...)
 		if s.reg != nil {
-			opts.RegistryAuths = s.reg.DockerAuthHeadersForImages(ctx, refs)
+			opts.RegistryAuths = s.reg.DockerAuthHeadersForImages(ctx, composeImageRefs)
 		}
 	}
 
@@ -2064,6 +2067,10 @@ func (s *Service) executeComposeJob(j Job, proj platform.ProjectInfo, newYAML st
 			msg = ue.Message
 		}
 		code, msg = normalizeUpdateError(code, msg, h)
+		if matchedRef := matchFailedComposeImageRef(msg, composeImageRefs); matchedRef != "" {
+			j.TargetImageRef = matchedRef
+			j.configuredMirrors = matchingMirrorURLsForRef(opts.MirrorPairs, matchedRef)
+		}
 		tracker.fail(j, code, msg)
 		return
 	}
@@ -2147,6 +2154,10 @@ func cloneStandaloneConfigReq(in StandaloneConfigUpdateRequest) StandaloneConfig
 		cp := append([]string(nil), (*in.ExtraHosts)...)
 		out.ExtraHosts = &cp
 	}
+	if in.Cmd != nil {
+		cp := append([]string(nil), (*in.Cmd)...)
+		out.Cmd = &cp
+	}
 	return out
 }
 
@@ -2211,6 +2222,7 @@ func (s *Service) executeStandaloneConfigJob(j Job, cfgReq StandaloneConfigUpdat
 		CapAdd:          cfgReq.CapAdd,
 		Hostname:        cfgReq.Hostname,
 		ExtraHosts:      cfgReq.ExtraHosts,
+		Cmd:             cfgReq.Cmd,
 	}, func(p platform.PullProgress) {
 		tracker.handleProgress(ctx, &j, p)
 	})
@@ -2344,11 +2356,40 @@ func (s *Service) finishJobFailed(j Job, code, msg, logs string) {
 	defer cancel()
 	_, _ = s.st.DB.ExecContext(fCtx, `
 		UPDATE update_job
-		SET status='failed', phase='done', progress_json=?, error_code=?, error_msg=?, logs_text=?, finished_at=?
+		SET status='failed', phase='done', progress_json=?, target_image_ref=?, error_code=?, error_msg=?, logs_text=?, finished_at=?
 		WHERE id=?`,
-		string(progBytes), code, msg, logs, finished, j.ID,
+		string(progBytes), j.TargetImageRef, code, msg, logs, finished, j.ID,
 	)
 	s.broadcast(j)
+}
+
+func matchFailedComposeImageRef(errMsg string, candidateRefs []string) string {
+	low := strings.ToLower(strings.TrimSpace(errMsg))
+	if low == "" || len(candidateRefs) == 0 {
+		return ""
+	}
+	for _, ref := range candidateRefs {
+		clean := strings.TrimSpace(ref)
+		if clean != "" && strings.Contains(low, strings.ToLower(clean)) {
+			return clean
+		}
+	}
+	for _, ref := range candidateRefs {
+		clean := strings.TrimSpace(ref)
+		pr, err := version.ParseImageRef(clean)
+		if err != nil {
+			continue
+		}
+		fullRepo := strings.ToLower(pr.Registry + "/" + pr.Repository)
+		shortRepo := strings.ToLower(strings.TrimPrefix(pr.Repository, "library/"))
+		if (fullRepo != "" && strings.Contains(low, fullRepo)) ||
+			(shortRepo != "" && strings.Contains(low, "repository/"+shortRepo+"/")) ||
+			(shortRepo != "" && strings.Contains(low, "pull access denied for "+shortRepo)) ||
+			(shortRepo != "" && strings.Contains(low, "for "+shortRepo+":")) {
+			return clean
+		}
+	}
+	return ""
 }
 
 func (s *Service) insertJob(ctx context.Context, j Job) error {

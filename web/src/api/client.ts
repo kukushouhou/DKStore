@@ -125,6 +125,7 @@ export type AuthMode = 'device' | 'password' | 'setup_required' | 'host_login_re
 export interface AuthStatus {
   mode: AuthMode
   authenticated: boolean
+  passwordSet?: boolean
   installMode: string
   /** 宿主登录态核验失败原因（已本地化），仅群晖/OpenWrt 套件安装时可能给出。 */
   deviceAuthHint?: string
@@ -693,6 +694,7 @@ export interface ServiceConfigResponse {
   capAdd?: string[]
   hostname?: string
   extraHosts?: string[]
+  cmd?: string[]
   env: ServiceEnvItem[]
   ports: ServicePortItem[]
   volumes?: ServiceVolumeItem[]
@@ -718,6 +720,7 @@ export interface UpdateServiceConfigPayload {
   capAdd?: string[]
   hostname?: string
   extraHosts?: string[]
+  cmd?: string[]
 }
 
 export interface CheckRunItem {
@@ -809,6 +812,7 @@ export interface ImageAuthCheckItem {
   repository: string
   authRequired: boolean
   hasCred: boolean
+  hasSavedCred?: boolean
   matchedScope?: string
   error?: string
 }
@@ -1060,6 +1064,7 @@ export interface CreateStandalonePayload {
   capAdd?: string[]
   hostname?: string
   extraHosts?: string[]
+  cmd?: string[]
   env: ServiceEnvItem[]
   ports: ServicePortItem[]
   volumes: ServiceVolumeItem[]
@@ -1279,7 +1284,7 @@ export const api = {
     return body as { ok: boolean; path: string; size: number }
   },
   readHostFile: (hostId: string, path: string) =>
-    request<{ path: string; content: string }>(
+    request<{ path: string; content: string; exists?: boolean }>(
       `/hosts/${encodeURIComponent(hostId)}/files/read?path=${encodeURIComponent(path)}`,
     ),
   previewDeleteApp: (appKey: string) =>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/kukushouhou/DKStore/internal/i18n"
 	"github.com/kukushouhou/DKStore/internal/ignore"
 	"github.com/kukushouhou/DKStore/internal/meta"
+	"github.com/kukushouhou/DKStore/internal/notify"
 	"github.com/kukushouhou/DKStore/internal/platform"
 	"github.com/kukushouhou/DKStore/internal/registry"
 	"github.com/kukushouhou/DKStore/internal/version"
@@ -1264,6 +1266,84 @@ func (s *Service) ListCheckRuns(ctx context.Context, limit int) ([]CheckRunItem,
 	return runs, nil
 }
 
+// FlushPendingNotifications 补发因免打扰时段或尚未配置通知渠道而积压的未推送更新（notified_at IS NULL）。
+func (s *Service) FlushPendingNotifications(ctx context.Context) {
+	if s == nil || s.st == nil || s.st.DB == nil || s.ntf == nil {
+		return
+	}
+	if !s.ntf.HasEnabledChannels(ctx) {
+		return
+	}
+	rows, err := s.st.DB.QueryContext(ctx, `
+		SELECT f.service_key, f.kind, COALESCE(f.category,'normal'),
+		       COALESCE(f.current_version,''), COALESCE(f.target_version,''), COALESCE(f.target_digest,''),
+		       COALESCE(f.reason,''), COALESCE(f.detail_json,''),
+		       COALESCE(h.name,''), COALESCE(a.name,''), COALESCE(sv.name,'')
+		FROM finding f
+		JOIN service sv ON sv.key = f.service_key AND sv.gone_at IS NULL
+		JOIN app a ON a.key = sv.app_key AND a.gone_at IS NULL
+		JOIN host h ON h.id = a.host_id
+		WHERE f.notified_at IS NULL AND f.kind IN ('digest_update', 'version_update')
+		ORDER BY f.checked_at ASC`)
+	if err != nil {
+		return
+	}
+	var ignoreRules map[string]ignore.Rule
+	if s.ign != nil {
+		ignoreRules, _ = s.ign.ListAll(ctx)
+	}
+	var (
+		items []i18n.NotifyItem
+		keys  []string
+	)
+	for rows.Next() {
+		var (
+			sk, kind, cat, curVer, tgtVer, tgtDigest, reason, detailStr string
+			hostName, appName, svcName                                  string
+		)
+		if rows.Scan(&sk, &kind, &cat, &curVer, &tgtVer, &tgtDigest, &reason, &detailStr, &hostName, &appName, &svcName) != nil {
+			continue
+		}
+		if ignore.Matches(ignoreRules[sk], kind, tgtDigest, tgtVer) {
+			continue
+		}
+		var dbName string
+		if detailStr != "" {
+			var dm map[string]any
+			if json.Unmarshal([]byte(detailStr), &dm) == nil {
+				dbName, _ = dm["database"].(string)
+			}
+		}
+		items = append(items, i18n.NotifyItem{
+			HostName:       hostName,
+			AppName:        appName,
+			ServiceName:    svcName,
+			Category:       cat,
+			CurrentVersion: curVer,
+			TargetVersion:  tgtVer,
+			Reason:         reason,
+			DatabaseName:   dbName,
+		})
+		keys = append(keys, sk)
+	}
+	rows.Close()
+	if len(items) == 0 {
+		return
+	}
+	if err := s.ntf.SendUpdates(ctx, items); err != nil {
+		if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) && s.log != nil {
+			s.log.Warn("补发待推送更新通知失败", "err", err)
+		}
+		return
+	}
+	now := time.Now().Unix()
+	fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
+	for _, sk := range keys {
+		_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, now, sk)
+	}
+	cancel()
+}
+
 // StartScheduler 启动后台周期检查协程。
 func (s *Service) StartScheduler(ctx context.Context) {
 	go func() {
@@ -1274,6 +1354,9 @@ func (s *Service) StartScheduler(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if !s.CurrentProgress().Running {
+					s.FlushPendingNotifications(ctx)
+				}
 				cfg := s.ntf.LoadConfig(ctx)
 				if cfg.CheckIntervalHours <= 0 {
 					continue

@@ -42,6 +42,7 @@ type CreateStandaloneSubmitRequest struct {
 	CapAdd        []string                 `json:"capAdd,omitempty"`
 	Hostname      string                   `json:"hostname,omitempty"`
 	ExtraHosts    []string                 `json:"extraHosts,omitempty"`
+	Cmd           []string                 `json:"cmd,omitempty"`
 	Env           []platform.EnvVar        `json:"env"`
 	Ports         []platform.PortBinding   `json:"ports"`
 	Volumes       []platform.VolumeBinding `json:"volumes"`
@@ -310,6 +311,18 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 	}
 	if composePath == "" {
 		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
+	}
+	normComposePath := strings.ReplaceAll(composePath, "\\", "/")
+	if !strings.HasSuffix(strings.ToLower(normComposePath), ".yaml") && !strings.HasSuffix(strings.ToLower(normComposePath), ".yml") {
+		normComposePath = path.Join(normComposePath, "compose.yaml")
+	}
+	if _, vErr := transport.ValidateFullWriteFilePath(normComposePath); vErr != nil {
+		return nil, vErr
+	}
+	if envP := strings.TrimSpace(req.EnvPath); envP != "" {
+		if _, vErr := transport.ValidateFullWriteFilePath(envP); vErr != nil {
+			return nil, vErr
+		}
 	}
 	var envMap map[string]string
 	if req.EnvContent != nil {
@@ -636,16 +649,17 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 
 	var layerSizes map[string]int64
 	var regAuths map[string]string
+	var composeImageRefs []string
 	if svcImgs, _, vErr := docker.ValidateComposeInterpolated(req.Content, envMap); vErr == nil && len(svcImgs) > 0 {
-		refs := make([]string, 0, len(svcImgs))
+		composeImageRefs = make([]string, 0, len(svcImgs))
 		for _, r := range svcImgs {
 			if strings.TrimSpace(r) != "" {
-				refs = append(refs, strings.TrimSpace(r))
+				composeImageRefs = append(composeImageRefs, strings.TrimSpace(r))
 			}
 		}
-		layerSizes = s.prefetchLayerSizes(ctx, "", h, refs...)
+		layerSizes = s.prefetchLayerSizes(ctx, "", h, composeImageRefs...)
 		if s.reg != nil {
-			regAuths = s.reg.DockerAuthHeadersForImages(ctx, refs)
+			regAuths = s.reg.DockerAuthHeadersForImages(ctx, composeImageRefs)
 		}
 	}
 
@@ -678,6 +692,10 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 			msg = ue.Message
 		}
 		code, msg = normalizeUpdateError(code, msg, h)
+		if matchedRef := matchFailedComposeImageRef(msg, composeImageRefs); matchedRef != "" {
+			j.TargetImageRef = matchedRef
+			j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, matchedRef)
+		}
 		tracker.fail(j, code, msg)
 		return
 	}
@@ -765,6 +783,7 @@ func (s *Service) executeCreateStandaloneJob(j Job, req CreateStandaloneSubmitRe
 		CapAdd:          req.CapAdd,
 		Hostname:        req.Hostname,
 		ExtraHosts:      req.ExtraHosts,
+		Cmd:             req.Cmd,
 		Env:             req.Env,
 		Ports:           req.Ports,
 		Volumes:         req.Volumes,

@@ -22,7 +22,7 @@ var (
 	ErrArchMismatch       = errors.New("package CPU architecture or OS does not match current host")
 )
 
-// ExtractBinaryFromFile 从下载或上传的文件（支持裸二进制、.tar.gz/.tgz、.zip、.gz、.spk、.fpk、.ipk、.apk）中提取 dkstore 主程序。
+// ExtractBinaryFromFile 从下载或上传的文件（支持裸二进制、.tar.gz/.tgz、.zip、.gz、.spk、.fpk、.ipk、.apk、.run）中提取 dkstore 主程序。
 func ExtractBinaryFromFile(filePath, origName string) ([]byte, error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
@@ -32,7 +32,7 @@ func ExtractBinaryFromFile(filePath, origName string) ([]byte, error) {
 }
 
 func extractBinaryFromBytes(data []byte, origName string, depth int) ([]byte, error) {
-	if depth > 3 || len(data) < 4 {
+	if depth > 5 || len(data) < 4 {
 		return nil, ErrUnsupportedPackage
 	}
 
@@ -73,7 +73,35 @@ func extractBinaryFromBytes(data []byte, origName string, depth int) ([]byte, er
 		}
 	}
 
-	// 5. 未压缩 Tar 归档（如群晖 .spk、飞牛 .fpk 外层 tar）
+	// 5. OpenWrt / iStoreOS 自解压安装脚本（.run：4096 字节对齐的 Shell 引导头 + 内嵌 IPK/Gzip/Ar 载荷）
+	if bytes.HasPrefix(data, []byte("#!/")) {
+		const runBlockSize = 4096
+		const maxRunHeaderBytes = 64 * 1024
+		for off := runBlockSize; off+8 <= len(data) && off <= maxRunHeaderBytes; off += runBlockSize {
+			sub := data[off:]
+			if (sub[0] == 0x1f && sub[1] == 0x8b) || bytes.HasPrefix(sub, []byte("!<arch>\n")) {
+				if out, err := extractBinaryFromBytes(sub, origName, depth+1); err == nil {
+					return out, nil
+				}
+			}
+		}
+		if idx := bytes.Index(data[:min(len(data), maxRunHeaderBytes)], []byte("# __PAYLOAD_PADDING__\n")); idx >= 0 {
+			pos := idx + len("# __PAYLOAD_PADDING__\n")
+			for pos < len(data) && pos < maxRunHeaderBytes && data[pos] == '#' {
+				pos++
+			}
+			if pos < len(data) && data[pos] == '\n' {
+				pos++
+			}
+			if pos+4 <= len(data) {
+				if out, err := extractBinaryFromBytes(data[pos:], origName, depth+1); err == nil {
+					return out, nil
+				}
+			}
+		}
+	}
+
+	// 6. 未压缩 Tar 归档（如群晖 .spk、飞牛 .fpk 外层 tar）
 	if out, err := extractFromTar(data, depth+1); err == nil {
 		return out, nil
 	}

@@ -399,6 +399,11 @@ func (a *Adapter) CreateComposeProject(
 	if !strings.HasSuffix(strings.ToLower(composePath), ".yml") && !strings.HasSuffix(strings.ToLower(composePath), ".yaml") {
 		composePath = path.Join(composePath, "compose.yaml")
 	}
+	cleanComposePath, pathErr := transport.ValidateFullWriteFilePath(composePath)
+	if pathErr != nil {
+		return nil, pathErr
+	}
+	composePath = cleanComposePath
 	workDir := posixDirOf(composePath)
 	if workDir == "" || workDir == "/" {
 		return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
@@ -521,6 +526,11 @@ func (a *Adapter) CreateComposeProject(
 	if oldCompose, rErr := a.tr.ReadFile(ctx, composePath); rErr == nil {
 		fileExistedBefore = true
 		prevComposeBytes = oldCompose
+	} else if !transport.IsNotExistError(rErr) {
+		return nil, &platform.UpdateError{
+			Code:    "recreate_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, rErr.Error()),
+		}
 	}
 
 	defaultEnvPath := path.Join(workDir, ".env")
@@ -543,6 +553,11 @@ func (a *Adapter) CreateComposeProject(
 		if oldEnv, rErr := a.tr.ReadFile(ctx, targetEnvPath); rErr == nil {
 			envExistedBefore = true
 			prevEnvBytes = oldEnv
+		} else if !transport.IsNotExistError(rErr) {
+			return nil, &platform.UpdateError{
+				Code:    "recreate_failed",
+				Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, targetEnvPath, rErr.Error()),
+			}
 		}
 		envBytes = []byte(*req.EnvContent)
 		if envExistedBefore || strings.TrimSpace(*req.EnvContent) != "" || targetEnvPath != defaultEnvPath {
@@ -691,8 +706,10 @@ func (a *Adapter) CreateComposeProject(
 
 	if runErr != nil {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
-		if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
-			_, _ = cleanTr.ExecComposeDown(rctx, workDir, cfgFiles, envFiles, projName, false)
+		if !fileExistedBefore {
+			if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+				_, _ = cleanTr.ExecComposeDown(rctx, workDir, cfgFiles, envFiles, projName, false)
+			}
 		}
 		rollbackEnv(rctx)
 		if fileExistedBefore {
@@ -846,6 +863,11 @@ func (a *Adapter) CreateStandaloneContainer(
 		"Image":      imgRef,
 		"HostConfig": map[string]any{},
 	}
+	var cmdPtr *[]string
+	if len(req.Cmd) > 0 {
+		cmdCopy := append([]string(nil), req.Cmd...)
+		cmdPtr = &cmdCopy
+	}
 	applyStandaloneOverrides(payload, nil, &standaloneOverrides{
 		env:           &envCopy,
 		ports:         &portsCopy,
@@ -858,7 +880,15 @@ func (a *Adapter) CreateStandaloneContainer(
 		capAdd:        &capsCopy,
 		hostname:      &hn,
 		extraHosts:    &extraHostsCopy,
+		cmd:           cmdPtr,
 	})
+	if netMode != "host" && netMode != "none" && netMode != "bridge" && !strings.HasPrefix(netMode, "container:") {
+		payload["NetworkingConfig"] = map[string]any{
+			"EndpointsConfig": map[string]any{
+				netMode: map[string]any{},
+			},
+		}
+	}
 
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {

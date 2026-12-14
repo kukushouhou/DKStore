@@ -116,6 +116,11 @@ func (a *Adapter) UpdateService(
 			if eb, eErr := a.tr.ReadFile(ctx, svcEnvPath); eErr == nil {
 				svcOrigEnvBytes = eb
 				svcEnvExisted = true
+			} else if !transport.IsNotExistError(eErr) {
+				return nil, &platform.UpdateError{
+					Code:    "recreate_failed",
+					Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, svcEnvPath, eErr.Error()),
+				}
 			}
 		}
 	}
@@ -155,7 +160,7 @@ func (a *Adapter) UpdateService(
 		LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", req.TargetImageRef),
 	})
 	addLog("pulling image: %s", req.TargetImageRef)
-	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairs(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.LayerSizes, req.MirrorPairs, emit)
+	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairs(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.LayerSizes, req.MirrorPairs, emit, req.TargetRepoDigest)
 	if err != nil {
 		return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
 	}
@@ -1432,6 +1437,11 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		envExistedBefore = true
 		prevEnvBytes = oldEnv
 		curEnvBytes = oldEnv
+	} else if !transport.IsNotExistError(rErr) {
+		return &platform.UpdateError{
+			Code:    "recreate_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, targetEnvPath, rErr.Error()),
+		}
 	}
 	if opts.EnvContent != nil {
 		curEnvBytes = []byte(*opts.EnvContent)

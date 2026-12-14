@@ -239,6 +239,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"mode":          st.Mode,
 		"authenticated": st.Authenticated,
+		"passwordSet":   s.d.Auth.PasswordSet(r.Context()),
 		"installMode":   st.InstallMode,
 		"hasLocalHost":  hasLocalHost,
 		"canAddLocal":   canAddLocal,
@@ -270,6 +271,9 @@ func (s *Server) writeAuthError(w http.ResponseWriter, r *http.Request, err erro
 }
 
 func clientAttemptKey(r *http.Request) string {
+	if ip := hostauth.EffectiveClientIP(r.Context(), r); ip != "" {
+		return ip
+	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err == nil && host != "" {
 		return host
@@ -1895,8 +1899,8 @@ func (r *statusRecorder) Flush() {
 
 func (s *Server) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/app/dkstore" {
-			target := "/app/dkstore/"
+		if r.Method == http.MethodGet && (r.URL.Path == "/app/dkstore" || r.URL.Path == "/dkstore") {
+			target := r.URL.Path + "/"
 			if r.URL.RawQuery != "" {
 				target += "?" + r.URL.RawQuery
 			}

@@ -37,9 +37,6 @@ export function isMultiTenantPublicDomain(host: string): boolean {
   if (
     h === 'ghcr.io' ||
     h === 'lscr.io' ||
-    h === 'docker.io' ||
-    h === 'index.docker.io' ||
-    h === 'registry-1.docker.io' ||
     h === 'quay.io' ||
     h === 'gcr.io' ||
     h === 'registry.gitlab.com'

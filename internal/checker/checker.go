@@ -535,10 +535,11 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 	}
 
 	var (
-		newNotifyItems []i18n.NotifyItem
-		normalCount    int
-		cautionCount   int
-		failedCount    int
+		newNotifyItems      []i18n.NotifyItem
+		notifiedServiceKeys []string
+		normalCount         int
+		cautionCount        int
+		failedCount         int
 	)
 	for idx, svc := range services {
 		res := results[idx]
@@ -565,6 +566,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 					Reason:         out.Reason,
 					DatabaseName:   out.DatabaseName,
 				})
+				notifiedServiceKeys = append(notifiedServiceKeys, svc.Key)
 			}
 		case classify.KindCheckFailed:
 			if ignoreRules[svc.Key].Mode != ignore.ModeForever {
@@ -573,16 +575,16 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 		}
 	}
 
-	if len(newNotifyItems) > 0 {
+	if len(newNotifyItems) > 0 && s.ntf != nil {
 		if err := s.ntf.SendUpdates(ctx, newNotifyItems); err != nil {
-			if !errors.Is(err, notify.ErrQuietHours) && s.log != nil {
+			if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) && s.log != nil {
 				s.log.Warn("发送更新推送失败", "err", err)
 			}
 		} else {
 			now := time.Now().Unix()
 			fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
-			for _, svc := range services {
-				_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, now, svc.Key)
+			for _, sk := range notifiedServiceKeys {
+				_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, now, sk)
 			}
 			cancel()
 		}
@@ -797,9 +799,10 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			continue
 		}
 
+		nowUnix := time.Now().Unix()
 		cacheKey := "tags:" + ref.Registry + "/" + ref.Repository
 		var cachedBlob []byte
-		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=?`, cacheKey).Scan(&cachedBlob); err != nil || len(cachedBlob) == 0 {
+		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=? AND expires_at > ?`, cacheKey, nowUnix).Scan(&cachedBlob); err != nil || len(cachedBlob) == 0 {
 			continue
 		}
 		var cachedEntries []registry.TagDigestEntry
@@ -813,7 +816,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 
 		mfCacheKey := "manifest:" + ref.Registry + "/" + ref.Repository + ":" + ref.Tag + "@" + svcPlat
 		var mfBlob []byte
-		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=?`, mfCacheKey).Scan(&mfBlob); err == nil && len(mfBlob) > 0 {
+		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=? AND expires_at > ?`, mfCacheKey, nowUnix).Scan(&mfBlob); err == nil && len(mfBlob) > 0 {
 			var cachedMf registry.ManifestResult
 			if json.Unmarshal(mfBlob, &cachedMf) == nil && (cachedMf.RepoDigest != "" || cachedMf.ConfigDigest != "") {
 				mf = &cachedMf

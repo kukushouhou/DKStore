@@ -3,12 +3,11 @@ import {
   Badge,
   Button,
   Card,
-  Col,
   Empty,
   Flex,
+  Grid,
   Input,
   Popconfirm,
-  Row,
   Segmented,
   Space,
   Spin,
@@ -119,6 +118,8 @@ function mergeFastWithCachedStats(
 export default function ContainersPage() {
   const { locale, t } = useI18n()
   const { token } = theme.useToken()
+  const screens = Grid.useBreakpoint()
+  const isMobile = screens.sm === false
   const qc = useQueryClient()
   const navigate = useNavigate()
   const openCreateModal = useUIStore((s) => s.openCreateModal)
@@ -278,25 +279,21 @@ export default function ContainersPage() {
   // 当存在多台设备且处于「全部设备」视图时，独立展示「所属设备」列；单设备或已筛选具体设备时自动收起冗余列
   const showHostCol = distinctHostCount > 1 && !hostFilter
 
-  const colSpan = showHostCol
-    ? {
-        name: { xs: 10, md: 7 },
-        host: { xs: 4, md: 3 },
-        state: { xs: 4, md: 3 },
-        uptime: { xs: 0, md: 3 },
-        resource: { xs: 4, md: 3 },
-        image: { xs: 0, md: 3 },
-        action: { xs: 2, md: 2 },
+  const tableMinWidth = showHostCol ? 1000 : 840
+  const gridTemplateColumns = showHostCol
+    ? 'minmax(240px, 2.25fr) minmax(128px, 1fr) minmax(154px, 1.15fr) minmax(112px, 0.85fr) minmax(124px, 0.9fr) minmax(146px, 1.3fr) 104px'
+    : 'minmax(260px, 2.35fr) minmax(154px, 1.15fr) minmax(116px, 0.9fr) minmax(128px, 0.95fr) minmax(176px, 1.5fr) 104px'
+
+  const rawUnhealthyByAppKey = useMemo(() => {
+    const map = new Map<string, ContainerRuntimeStat[]>()
+    for (const app of rawTrees) {
+      const bad = app.containers.filter((c) => c.state === 'running' && c.health === 'unhealthy')
+      if (bad.length > 0) {
+        map.set(app.key, bad)
       }
-    : {
-        name: { xs: 11, md: 8 },
-        host: { xs: 0, md: 0 },
-        state: { xs: 5, md: 3 },
-        uptime: { xs: 0, md: 3 },
-        resource: { xs: 5, md: 3 },
-        image: { xs: 0, md: 5 },
-        action: { xs: 3, md: 2 },
-      }
+    }
+    return map
+  }, [rawTrees])
 
   const allTagsPool = useMemo(
     () =>
@@ -398,7 +395,7 @@ export default function ContainersPage() {
   }, [rawTrees, stateFilter, effectiveTagFilter, keyword])
 
   const multiContainerKeys = useMemo(
-    () => filteredTrees.filter((a) => a.containers.length > 1).map((a) => a.key),
+    () => filteredTrees.filter((a) => (a.totalCount || a.containers.length) > 1).map((a) => a.key),
     [filteredTrees],
   )
 
@@ -519,25 +516,92 @@ export default function ContainersPage() {
     )
   }
 
+  const renderProjectUnhealthyTooltip = (badList: ContainerRuntimeStat[]) => {
+    if (badList.length === 1) {
+      const only = badList[0]
+      const cLabel = (only.meta?.alias || '').trim() || only.name
+      return (
+        <div style={{ lineHeight: 1.5 }}>
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>{cLabel}</div>
+          {renderUnhealthyTooltip(only)}
+        </div>
+      )
+    }
+    return (
+      <div style={{ lineHeight: 1.5 }}>
+        <div style={{ fontWeight: 600, marginBottom: 6 }}>
+          {t.containers.projectUnhealthyTitle.replace('{count}', String(badList.length))}
+        </div>
+        <Flex vertical gap={6}>
+          {badList.map((c) => {
+            const cLabel = (c.meta?.alias || '').trim() || c.name
+            const detail = (c.healthLog || '').trim() || t.containers.healthUnhealthyNoLog
+            return (
+              <div key={c.id || c.name}>
+                <div style={{ fontWeight: 500 }}>{cLabel}</div>
+                <div
+                  style={{
+                    fontFamily: token.fontFamilyCode,
+                    fontSize: token.fontSizeSM,
+                    opacity: 0.88,
+                    overflowWrap: 'anywhere',
+                  }}
+                >
+                  {detail}
+                </div>
+              </div>
+            )
+          })}
+        </Flex>
+      </div>
+    )
+  }
+
+  const renderProjectUnhealthyTag = (appKey: string) => {
+    const badList = rawUnhealthyByAppKey.get(appKey)
+    if (!badList || badList.length === 0) return null
+    const label =
+      badList.length > 1
+        ? t.containers.healthUnhealthyCount.replace('{count}', String(badList.length))
+        : t.containers.healthUnhealthy
+    return (
+      <Tooltip
+        title={renderProjectUnhealthyTooltip(badList)}
+        styles={{ root: { maxWidth: 380 } }}
+      >
+        <Tag
+          color="error"
+          onClick={(e) => e.stopPropagation()}
+          style={{ margin: 0, cursor: 'help', whiteSpace: 'nowrap', flexShrink: 0 }}
+        >
+          {label}
+        </Tag>
+      </Tooltip>
+    )
+  }
+
   const renderStateCell = (c: ContainerRuntimeStat) => {
     if (c.state === 'running') {
       return (
-        <Space size={6} wrap>
-          <Badge status="success" text={t.containers.stateRunning} />
+        <Space size={6} align="center" style={{ whiteSpace: 'nowrap' }}>
+          <Badge
+            status="success"
+            text={<span style={{ whiteSpace: 'nowrap' }}>{t.containers.stateRunning}</span>}
+          />
           {c.health === 'healthy' && (
-            <Tag color="success" style={{ margin: 0 }}>
+            <Tag color="success" style={{ margin: 0, whiteSpace: 'nowrap' }}>
               {t.containers.healthHealthy}
             </Tag>
           )}
           {c.health === 'unhealthy' && (
             <Tooltip title={renderUnhealthyTooltip(c)} styles={{ root: { maxWidth: 360 } }}>
-              <Tag color="error" style={{ margin: 0, cursor: 'help' }}>
+              <Tag color="error" style={{ margin: 0, cursor: 'help', whiteSpace: 'nowrap' }}>
                 {t.containers.healthUnhealthy}
               </Tag>
             </Tooltip>
           )}
           {c.health === 'starting' && (
-            <Tag color="processing" style={{ margin: 0 }}>
+            <Tag color="processing" style={{ margin: 0, whiteSpace: 'nowrap' }}>
               {t.containers.healthStarting}
             </Tag>
           )}
@@ -545,12 +609,27 @@ export default function ContainersPage() {
       )
     }
     if (c.state === 'restarting') {
-      return <Badge status="warning" text={t.containers.stateRestarting} />
+      return (
+        <Badge
+          status="warning"
+          text={<span style={{ whiteSpace: 'nowrap' }}>{t.containers.stateRestarting}</span>}
+        />
+      )
     }
     if (c.state === 'paused') {
-      return <Badge status="warning" text={t.containers.statePaused} />
+      return (
+        <Badge
+          status="warning"
+          text={<span style={{ whiteSpace: 'nowrap' }}>{t.containers.statePaused}</span>}
+        />
+      )
     }
-    return <Badge status="default" text={t.containers.stateStopped} />
+    return (
+      <Badge
+        status="default"
+        text={<span style={{ whiteSpace: 'nowrap' }}>{t.containers.stateStopped}</span>}
+      />
+    )
   }
 
   const renderHostCell = (hostName: string, muted = false) => (
@@ -614,8 +693,8 @@ export default function ContainersPage() {
       )
     }
     return (
-      <div style={{ lineHeight: 1.4 }}>
-        <div>
+      <div style={{ lineHeight: 1.4, whiteSpace: 'nowrap' }}>
+        <div style={{ whiteSpace: 'nowrap' }}>
           <Typography.Text
             type="secondary"
             style={{ fontSize: token.fontSizeSM, marginRight: 6 }}
@@ -629,7 +708,7 @@ export default function ContainersPage() {
             {`${cpuPercent.toFixed(1)}%`}
           </Typography.Text>
         </div>
-        <div>
+        <div style={{ whiteSpace: 'nowrap' }}>
           <Typography.Text
             type="secondary"
             style={{ fontSize: token.fontSizeSM, marginRight: 6 }}
@@ -935,7 +1014,7 @@ export default function ContainersPage() {
   }
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="large" style={{ width: '100%' }}>
       <Flex justify="space-between" align="center" wrap gap={12}>
         <Space size={10} align="center" wrap>
           <Typography.Title level={3} style={{ margin: 0 }}>
@@ -1049,78 +1128,44 @@ export default function ContainersPage() {
         <Card>
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t.containers.empty} />
         </Card>
-      ) : (
-        <Card styles={{ body: { padding: 0 } }} style={{ overflow: 'hidden' }}>
-          {/* 统一表头（设备与当前镜像完全拆分独立） */}
-          <Row
-            align="middle"
-            style={{
-              padding: '12px 16px',
-              background: token.colorFillAlter,
-              borderBottom: `1px solid ${token.colorBorderSecondary}`,
-              fontSize: token.fontSizeSM,
-              fontWeight: 600,
-              color: token.colorTextSecondary,
-            }}
-          >
-            <Col {...colSpan.name}>{t.containers.colName}</Col>
-            {showHostCol && <Col {...colSpan.host}>{t.containers.colHost}</Col>}
-            <Col {...colSpan.state}>{t.containers.colState}</Col>
-            <Col {...colSpan.uptime}>{t.containers.colUptime}</Col>
-            <Col {...colSpan.resource}>{t.containers.colResource}</Col>
-            <Col {...colSpan.image}>{t.containers.colImage}</Col>
-            <Col {...colSpan.action} style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-              {t.containers.colActions}
-            </Col>
-          </Row>
-
-          {/* 树状双行列表 */}
-          {filteredTrees.map((app, appIdx) => {
-            const isProject = app.containers.length > 1
-            const collapsed = Boolean(collapsedKeys[app.key])
-            const isLastApp = appIdx === filteredTrees.length - 1
+      ) : isMobile ? (
+        <Flex vertical gap={10}>
+          {filteredTrees.map((app) => {
+            const totalProjectCount = app.totalCount || app.containers.length
+            const isProject = totalProjectCount > 1
+            const isNarrowedByFilter =
+              isProject &&
+              Boolean(keyword.trim() || effectiveTagFilter || stateFilter !== 'all') &&
+              app.containers.length < totalProjectCount
+            const collapsed =
+              collapsedKeys[app.key] !== undefined
+                ? Boolean(collapsedKeys[app.key])
+                : isNarrowedByFilter
+                  ? false
+                  : false
             const statsReady = app.statsReady !== false
             const appAlias = (app.meta?.alias || '').trim()
             const appTitle = appAlias || app.name
             const hasAppAlias = Boolean(appAlias && appAlias !== app.name)
             const appUrl = resolveTreeAccessUrl(app)
 
-            // 单容器项目行（标准双行：左侧 38px 真实图标撑满两行 + 双行名称标签 + 双行 CPU/内存）
             if (!isProject && app.containers.length === 1) {
               const c = app.containers[0]
               const isRunning = c.state === 'running'
               const canDelete = app.source !== 'vendor_managed'
               return (
-                <Row
-                  key={app.key}
-                  align="middle"
-                  style={{
-                    padding: '12px 16px',
-                    borderBottom: isLastApp
-                      ? 'none'
-                      : `1px solid ${token.colorBorderSecondary}`,
-                    fontSize: token.fontSize,
-                  }}
-                >
-                  <Col {...colSpan.name}>
-                    <Flex
-                      align="center"
-                      gap={12}
-                      style={{ paddingLeft: 22, paddingRight: 8, minWidth: 0 }}
-                    >
+                <Card key={app.key} size="small" styles={{ body: { padding: 12 } }}>
+                  <Flex align="flex-start" justify="space-between" gap={8}>
+                    <Flex align="center" gap={10} style={{ minWidth: 0, flex: 1 }}>
                       <AppIconAvatar
                         name={appTitle}
                         fallbackColorSeed={app.name}
                         iconUrl={app.iconUrl || c.iconUrl}
-                        size={38}
+                        size={36}
                       />
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <Flex align="center" gap={4} style={{ minWidth: 0 }}>
-                          <Typography.Text
-                            strong
-                            ellipsis={{ tooltip: appTitle }}
-                            style={{ fontSize: token.fontSize }}
-                          >
+                          <Typography.Text strong ellipsis={{ tooltip: appTitle }}>
                             {appTitle}
                           </Typography.Text>
                           {renderEditIconBtn(() => setEditingTarget({ appKey: app.key }))}
@@ -1148,7 +1193,7 @@ export default function ContainersPage() {
                                     ? 'purple'
                                     : undefined
                             }
-                            style={{ margin: 0, flexShrink: 0 }}
+                            style={{ margin: 0 }}
                           >
                             {app.source === 'dsm_project'
                               ? t.home.tagDSM
@@ -1162,28 +1207,9 @@ export default function ContainersPage() {
                         </Flex>
                       </div>
                     </Flex>
-                  </Col>
-                  {showHostCol && <Col {...colSpan.host}>{renderHostCell(app.hostName)}</Col>}
-                  <Col {...colSpan.state}>{renderStateCell(c)}</Col>
-                  <Col {...colSpan.uptime}>
-                    <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-                      {formatUptime(c)}
-                    </Typography.Text>
-                  </Col>
-                  <Col {...colSpan.resource}>
-                    {renderResourceCell(isRunning, statsReady, c.cpuPercent, c.memUsage)}
-                  </Col>
-                  <Col {...colSpan.image}>{renderImageCell(c.image)}</Col>
-                  <Col {...colSpan.action} style={{ textAlign: 'right' }}>
-                    {!appUrl && !canDelete ? (
-                      <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-                        -
-                      </Typography.Text>
-                    ) : !canDelete ? (
-                      <Space size={2}>{renderOpenIconBtn(appUrl)}</Space>
-                    ) : (
-                      <Flex vertical align="flex-end" gap={2}>
-                        {renderLifecycleTopBtns(
+                    <Space size={2} style={{ flexShrink: 0 }}>
+                      {canDelete &&
+                        renderLifecycleTopBtns(
                           `single::${app.key}`,
                           app.key,
                           appTitle,
@@ -1191,94 +1217,77 @@ export default function ContainersPage() {
                           isRunning,
                           c,
                         )}
-                        <Space size={2}>
-                          {renderOpenIconBtn(appUrl)}
-                          {renderEditConfigBtn(app)}
-                          <Tooltip
-                            title={
-                              app.source === 'compose' || app.source === 'dsm_project'
-                                ? t.containers.deleteProjectBtn
-                                : t.containers.deleteContainerBtn
-                            }
-                          >
-                            <Button
-                              type="text"
-                              danger
-                              size="small"
-                              aria-label={
-                                app.source === 'compose' || app.source === 'dsm_project'
-                                  ? t.containers.deleteProjectBtn
-                                  : t.containers.deleteContainerBtn
-                              }
-                              icon={<DeleteOutlined />}
-                              onClick={() => setDeletingApp(app)}
-                            />
-                          </Tooltip>
-                        </Space>
-                      </Flex>
+                      {renderOpenIconBtn(appUrl)}
+                      {canDelete && renderEditConfigBtn(app)}
+                      {canDelete && (
+                        <Button
+                          type="text"
+                          danger
+                          size="small"
+                          aria-label={
+                            app.source === 'compose' || app.source === 'dsm_project'
+                              ? t.containers.deleteProjectBtn
+                              : t.containers.deleteContainerBtn
+                          }
+                          icon={<DeleteOutlined />}
+                          onClick={() => setDeletingApp(app)}
+                        />
+                      )}
+                    </Space>
+                  </Flex>
+                  <Flex
+                    wrap="wrap"
+                    align="center"
+                    gap={8}
+                    style={{
+                      marginTop: 10,
+                      paddingTop: 8,
+                      borderTop: `1px solid ${token.colorSplit}`,
+                      fontSize: token.fontSizeSM,
+                      color: token.colorTextSecondary,
+                    }}
+                  >
+                    {renderStateCell(c)}
+                    {showHostCol && <span style={{ whiteSpace: 'nowrap' }}>· {app.hostName}</span>}
+                    <span style={{ whiteSpace: 'nowrap' }}>· {formatUptime(c)}</span>
+                    {isRunning && (
+                      <span style={{ whiteSpace: 'nowrap', fontFamily: token.fontFamilyCode }}>
+                        · {statsReady ? `${c.cpuPercent.toFixed(1)}% / ${formatMem(c.memUsage)}` : t.containers.statsLoading}
+                      </span>
                     )}
-                  </Col>
-                </Row>
+                  </Flex>
+                </Card>
               )
             }
 
-            // 多容器项目父节点 + 子容器行
-            const allRunning = app.runningCount === app.totalCount && app.totalCount > 0
-            const someRunning = app.runningCount > 0 && app.runningCount < app.totalCount
-            const uniqueImages = Array.from(
-              new Set(app.containers.map((c) => c.image).filter(Boolean)),
-            )
+            const allRunning = app.runningCount === totalProjectCount && totalProjectCount > 0
+            const someRunning = app.runningCount > 0 && app.runningCount < totalProjectCount
             const canDeleteProject = app.source !== 'vendor_managed'
 
             return (
-              <div
-                key={app.key}
-                style={{
-                  borderBottom: isLastApp
-                    ? 'none'
-                    : `1px solid ${token.colorBorderSecondary}`,
-                }}
-              >
-                {/* 父节点行 */}
-                <Row
-                  align="middle"
+              <Card key={app.key} size="small" styles={{ body: { padding: 0 } }} style={{ overflow: 'hidden' }}>
+                <div
                   onClick={() => toggleOne(app.key)}
                   style={{
-                    padding: '12px 16px',
+                    padding: 12,
                     cursor: 'pointer',
                     background: collapsed ? 'transparent' : token.colorFillAlter,
-                    borderBottom: collapsed
-                      ? 'none'
-                      : `1px solid ${token.colorBorderSecondary}`,
-                    fontSize: token.fontSize,
                   }}
                 >
-                  <Col {...colSpan.name}>
-                    <Flex align="center" gap={10} style={{ paddingRight: 8, minWidth: 0 }}>
-                      <Typography.Text
-                        type="secondary"
-                        style={{
-                          fontSize: token.fontSizeSM,
-                          width: 12,
-                          display: 'inline-block',
-                          flexShrink: 0,
-                        }}
-                      >
+                  <Flex align="flex-start" justify="space-between" gap={8}>
+                    <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 11, flexShrink: 0 }}>
                         {collapsed ? <RightOutlined /> : <DownOutlined />}
                       </Typography.Text>
                       <AppIconAvatar
                         name={appTitle}
                         fallbackColorSeed={app.name}
                         iconUrl={app.iconUrl}
-                        size={38}
+                        size={36}
                       />
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <Flex align="center" gap={4} style={{ minWidth: 0 }}>
-                          <Typography.Text
-                            strong
-                            ellipsis={{ tooltip: appTitle }}
-                            style={{ fontSize: token.fontSize }}
-                          >
+                          <Typography.Text strong ellipsis={{ tooltip: appTitle }}>
                             {appTitle}
                           </Typography.Text>
                           {renderEditIconBtn((e) => {
@@ -1287,27 +1296,49 @@ export default function ContainersPage() {
                           })}
                         </Flex>
                         <Flex wrap="wrap" align="center" gap={6} style={{ marginTop: 3 }}>
-                          {hasAppAlias && (
-                            <Typography.Text
-                              type="secondary"
-                              style={{
-                                fontSize: token.fontSizeSM,
-                                fontFamily: token.fontFamilyCode,
-                              }}
-                            >
-                              {app.name}
-                            </Typography.Text>
-                          )}
-                          <Tag variant="filled" color="blue" style={{ margin: 0, flexShrink: 0 }}>
-                            {t.containers.projectTag.replace('{count}', String(app.totalCount))}
+                          <Tag variant="filled" color="blue" style={{ margin: 0 }}>
+                            {t.containers.projectTag.replace('{count}', String(totalProjectCount))}
                           </Tag>
                           {renderUserTags(app.meta?.tags)}
                         </Flex>
                       </div>
                     </Flex>
-                  </Col>
-                  {showHostCol && <Col {...colSpan.host}>{renderHostCell(app.hostName)}</Col>}
-                  <Col {...colSpan.state}>
+                    <Space size={2} style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                      {canDeleteProject &&
+                        renderLifecycleTopBtns(
+                          `proj::${app.key}`,
+                          app.key,
+                          appTitle,
+                          true,
+                          app.runningCount > 0,
+                        )}
+                      {renderOpenIconBtn(appUrl)}
+                      {canDeleteProject && renderEditConfigBtn(app)}
+                      {canDeleteProject && (
+                        <Button
+                          type="text"
+                          danger
+                          size="small"
+                          aria-label={t.containers.deleteProjectBtn}
+                          icon={<DeleteOutlined />}
+                          onClick={() => setDeletingApp(app)}
+                        />
+                      )}
+                    </Space>
+                  </Flex>
+
+                  <Flex
+                    wrap="wrap"
+                    align="center"
+                    gap={8}
+                    style={{
+                      marginTop: 10,
+                      paddingTop: 8,
+                      borderTop: `1px solid ${token.colorSplit}`,
+                      fontSize: token.fontSizeSM,
+                      color: token.colorTextSecondary,
+                    }}
+                  >
                     <Badge
                       status={allRunning ? 'success' : someRunning ? 'warning' : 'default'}
                       text={
@@ -1315,6 +1346,7 @@ export default function ContainersPage() {
                           style={{
                             fontSize: token.fontSizeSM,
                             fontWeight: 500,
+                            whiteSpace: 'nowrap',
                             color: allRunning
                               ? token.colorSuccess
                               : someRunning
@@ -1324,231 +1356,699 @@ export default function ContainersPage() {
                         >
                           {t.containers.runningBadge
                             .replace('{running}', String(app.runningCount))
-                            .replace('{total}', String(app.totalCount))}
+                            .replace('{total}', String(totalProjectCount))}
                         </Typography.Text>
                       }
                     />
-                  </Col>
-                  <Col {...colSpan.uptime}>
-                    <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-                      {formatProjectUptime(app)}
-                    </Typography.Text>
-                  </Col>
-                  <Col {...colSpan.resource}>
-                    {renderResourceCell(
-                      app.runningCount > 0,
-                      statsReady,
-                      app.cpuPercent,
-                      app.memUsage,
-                      true,
+                    {renderProjectUnhealthyTag(app.key)}
+                    {showHostCol && <span style={{ whiteSpace: 'nowrap' }}>· {app.hostName}</span>}
+                    <span style={{ whiteSpace: 'nowrap' }}>· {formatProjectUptime(app)}</span>
+                    {app.runningCount > 0 && (
+                      <span style={{ whiteSpace: 'nowrap', fontFamily: token.fontFamilyCode }}>
+                        · {statsReady ? `${app.cpuPercent.toFixed(1)}% / ${formatMem(app.memUsage)}` : t.containers.statsLoading}
+                      </span>
                     )}
-                  </Col>
-                  <Col {...colSpan.image}>
-                    {uniqueImages.length === 1 ? (
-                      renderImageCell(uniqueImages[0])
-                    ) : (
-                      <Tooltip
-                        title={
-                          <div
+                  </Flex>
+                </div>
+
+                {!collapsed && (
+                  <div style={{ borderTop: `1px solid ${token.colorBorderSecondary}` }}>
+                    {app.containers.map((c, idx) => {
+                      const isLastChild = idx === app.containers.length - 1
+                      const isRunning = c.state === 'running'
+                      const cAlias = (c.meta?.alias || '').trim()
+                      const cTitle = cAlias || c.name
+                      const cUrl = resolveTreeChildContainerUrl(app, c)
+                      const cMetaKey = c.metaKey || `${app.key}/ctr/${c.name}`
+                      return (
+                        <div
+                          key={c.id || c.name}
+                          style={{
+                            padding: '10px 12px 10px 20px',
+                            background: token.colorFillQuaternary,
+                            borderBottom: isLastChild
+                              ? 'none'
+                              : `1px solid ${token.colorBorderSecondary}`,
+                          }}
+                        >
+                          <Flex align="center" justify="space-between" gap={8}>
+                            <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1 }}>
+                              <Typography.Text
+                                type="secondary"
+                                style={{ fontFamily: token.fontFamilyCode, flexShrink: 0 }}
+                              >
+                                {isLastChild ? '└─' : '├─'}
+                              </Typography.Text>
+                              <Typography.Text
+                                strong
+                                ellipsis={{ tooltip: cTitle }}
+                                style={{ fontSize: token.fontSizeSM }}
+                              >
+                                {cTitle}
+                              </Typography.Text>
+                              {renderEditIconBtn(() =>
+                                setEditingTarget({
+                                  appKey: app.key,
+                                  containerMetaKey: cMetaKey,
+                                }),
+                              )}
+                            </Flex>
+                            <Space size={2} style={{ flexShrink: 0 }}>
+                              {canDeleteProject &&
+                                renderLifecycleTopBtns(
+                                  `child::${app.key}::${c.id || c.name}`,
+                                  app.key,
+                                  cTitle,
+                                  false,
+                                  isRunning,
+                                  c,
+                                )}
+                              {renderOpenIconBtn(cUrl)}
+                            </Space>
+                          </Flex>
+                          <Flex
+                            wrap="wrap"
+                            align="center"
+                            gap={8}
                             style={{
-                              fontFamily: token.fontFamilyCode,
+                              marginTop: 4,
+                              paddingLeft: 22,
                               fontSize: token.fontSizeSM,
+                              color: token.colorTextSecondary,
                             }}
                           >
-                            {uniqueImages.map((img) => (
-                              <div key={img}>{img}</div>
-                            ))}
-                          </div>
-                        }
-                      >
-                        <Typography.Text
-                          type="secondary"
-                          style={{ fontSize: token.fontSizeSM, color: token.colorTextTertiary }}
+                            {renderStateCell(c)}
+                            <span style={{ whiteSpace: 'nowrap' }}>· {formatUptime(c)}</span>
+                            {isRunning && (
+                              <span style={{ whiteSpace: 'nowrap', fontFamily: token.fontFamilyCode }}>
+                                · {statsReady ? `${c.cpuPercent.toFixed(1)}% / ${formatMem(c.memUsage)}` : t.containers.statsLoading}
+                              </span>
+                            )}
+                          </Flex>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </Card>
+            )
+          })}
+        </Flex>
+      ) : (
+        <Card styles={{ body: { padding: 0 } }} style={{ overflow: 'hidden' }}>
+          <div style={{ overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
+            <div style={{ minWidth: tableMinWidth }}>
+              {/* 统一表头（分屏窄窗口自动横向滚动并保持右侧操作列贴边固定，严禁中文竖排挤压） */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns,
+                  alignItems: 'center',
+                  columnGap: 12,
+                  padding: '12px 16px',
+                  background: token.colorFillAlter,
+                  borderBottom: `1px solid ${token.colorBorderSecondary}`,
+                  fontSize: token.fontSizeSM,
+                  fontWeight: 600,
+                  color: token.colorTextSecondary,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>{t.containers.colName}</div>
+                {showHostCol && <div style={{ minWidth: 0 }}>{t.containers.colHost}</div>}
+                <div style={{ minWidth: 0 }}>{t.containers.colState}</div>
+                <div style={{ minWidth: 0 }}>{t.containers.colUptime}</div>
+                <div style={{ minWidth: 0 }}>{t.containers.colResource}</div>
+                <div style={{ minWidth: 0 }}>{t.containers.colImage}</div>
+                <div
+                  style={{
+                    textAlign: 'right',
+                    whiteSpace: 'nowrap',
+                    position: 'sticky',
+                    right: 0,
+                    zIndex: 2,
+                    padding: '12px 16px 12px 10px',
+                    margin: '-12px -16px -12px 0',
+                    background: `linear-gradient(${token.colorFillAlter}, ${token.colorFillAlter}), ${token.colorBgContainer}`,
+                    boxShadow: `-1px 0 0 ${token.colorSplit}`,
+                  }}
+                >
+                  {t.containers.colActions}
+                </div>
+              </div>
+
+              {/* 树状双行列表 */}
+              {filteredTrees.map((app, appIdx) => {
+                const totalProjectCount = app.totalCount || app.containers.length
+                const isProject = totalProjectCount > 1
+                const isNarrowedByFilter =
+                  isProject &&
+                  Boolean(keyword.trim() || effectiveTagFilter || stateFilter !== 'all') &&
+                  app.containers.length < totalProjectCount
+                const collapsed =
+                  collapsedKeys[app.key] !== undefined
+                    ? Boolean(collapsedKeys[app.key])
+                    : isNarrowedByFilter
+                      ? false
+                      : false
+                const isLastApp = appIdx === filteredTrees.length - 1
+                const statsReady = app.statsReady !== false
+                const appAlias = (app.meta?.alias || '').trim()
+                const appTitle = appAlias || app.name
+                const hasAppAlias = Boolean(appAlias && appAlias !== app.name)
+                const appUrl = resolveTreeAccessUrl(app)
+
+                // 单容器项目行（标准双行：左侧 38px 真实图标撑满两行 + 双行名称标签 + 双行 CPU/内存）
+                if (!isProject && app.containers.length === 1) {
+                  const c = app.containers[0]
+                  const isRunning = c.state === 'running'
+                  const canDelete = app.source !== 'vendor_managed'
+                  return (
+                    <div
+                      key={app.key}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns,
+                        alignItems: 'center',
+                        columnGap: 12,
+                        padding: '12px 16px',
+                        borderBottom: isLastApp
+                          ? 'none'
+                          : `1px solid ${token.colorBorderSecondary}`,
+                        fontSize: token.fontSize,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <Flex
+                          align="center"
+                          gap={12}
+                          style={{ paddingLeft: 22, paddingRight: 4, minWidth: 0 }}
                         >
-                          {t.containers.projectImagesCount.replace(
-                            '{count}',
-                            String(uniqueImages.length),
-                          )}
+                          <AppIconAvatar
+                            name={appTitle}
+                            fallbackColorSeed={app.name}
+                            iconUrl={app.iconUrl || c.iconUrl}
+                            size={38}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <Flex align="center" gap={4} style={{ minWidth: 0 }}>
+                              <Typography.Text
+                                strong
+                                ellipsis={{ tooltip: appTitle }}
+                                style={{ fontSize: token.fontSize }}
+                              >
+                                {appTitle}
+                              </Typography.Text>
+                              {renderEditIconBtn(() => setEditingTarget({ appKey: app.key }))}
+                            </Flex>
+                            <Flex wrap="wrap" align="center" gap={6} style={{ marginTop: 3 }}>
+                              {hasAppAlias && (
+                                <Typography.Text
+                                  type="secondary"
+                                  style={{
+                                    fontSize: token.fontSizeSM,
+                                    fontFamily: token.fontFamilyCode,
+                                  }}
+                                >
+                                  {app.name}
+                                </Typography.Text>
+                              )}
+                              <Tag
+                                variant="filled"
+                                color={
+                                  app.source === 'dsm_project'
+                                    ? 'geekblue'
+                                    : app.source === 'compose'
+                                      ? 'blue'
+                                      : app.source === 'vendor_managed'
+                                        ? 'purple'
+                                        : undefined
+                                }
+                                style={{ margin: 0, flexShrink: 0 }}
+                              >
+                                {app.source === 'dsm_project'
+                                  ? t.home.tagDSM
+                                  : app.source === 'compose'
+                                    ? t.home.tagCompose
+                                    : app.source === 'vendor_managed'
+                                      ? t.home.tagVendor
+                                      : t.home.tagStandalone}
+                              </Tag>
+                              {renderUserTags(app.meta?.tags ?? c.meta?.tags)}
+                            </Flex>
+                          </div>
+                        </Flex>
+                      </div>
+                      {showHostCol && <div style={{ minWidth: 0 }}>{renderHostCell(app.hostName)}</div>}
+                      <div style={{ minWidth: 0 }}>{renderStateCell(c)}</div>
+                      <div style={{ minWidth: 0, whiteSpace: 'nowrap' }}>
+                        <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+                          {formatUptime(c)}
                         </Typography.Text>
-                      </Tooltip>
-                    )}
-                  </Col>
-                  <Col {...colSpan.action} style={{ textAlign: 'right' }}>
-                    {!appUrl && !canDeleteProject ? (
-                      <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-                        -
-                      </Typography.Text>
-                    ) : !canDeleteProject ? (
-                      <Space size={2} onClick={(e) => e.stopPropagation()}>
-                        {renderOpenIconBtn(appUrl)}
-                      </Space>
-                    ) : (
-                      <Flex
-                        vertical
-                        align="flex-end"
-                        gap={2}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {renderLifecycleTopBtns(
-                          `proj::${app.key}`,
-                          app.key,
-                          appTitle,
-                          true,
-                          app.runningCount > 0,
-                        )}
-                        <Space size={2}>
-                          {renderOpenIconBtn(appUrl)}
-                          {renderEditConfigBtn(app)}
-                          <Tooltip title={t.containers.deleteProjectBtn}>
-                            <Button
-                              type="text"
-                              danger
-                              size="small"
-                              aria-label={t.containers.deleteProjectBtn}
-                              icon={<DeleteOutlined />}
-                              onClick={() => setDeletingApp(app)}
-                            />
-                          </Tooltip>
-                        </Space>
-                      </Flex>
-                    )}
-                  </Col>
-                </Row>
-
-                {/* 展开的子容器行 */}
-                {!collapsed &&
-                  app.containers.map((c, idx) => {
-                    const isLastChild = idx === app.containers.length - 1
-                    const isRunning = c.state === 'running'
-                    const cAlias = (c.meta?.alias || '').trim()
-                    const cTitle = cAlias || c.name
-                    const hasCAlias = Boolean(cAlias && cAlias !== c.name)
-                    const cUrl = resolveTreeChildContainerUrl(app, c)
-                    const cMetaKey = c.metaKey || `${app.key}/ctr/${c.name}`
-                    const hasSubLine =
-                      hasCAlias ||
-                      Boolean(c.service && c.service !== c.name) ||
-                      Boolean(c.meta?.tags && c.meta.tags.length > 0)
-
-                    return (
-                      <Row
-                        key={c.id || c.name}
-                        align="middle"
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        {renderResourceCell(isRunning, statsReady, c.cpuPercent, c.memUsage)}
+                      </div>
+                      <div style={{ minWidth: 0 }}>{renderImageCell(c.image)}</div>
+                      <div
                         style={{
-                          padding: '10px 16px',
-                          background: token.colorFillQuaternary,
-                          borderBottom: isLastChild
-                            ? 'none'
-                            : `1px solid ${token.colorBorderSecondary}`,
-                          fontSize: token.fontSizeSM,
+                          textAlign: 'right',
+                          position: 'sticky',
+                          right: 0,
+                          zIndex: 1,
+                          alignSelf: 'stretch',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'flex-end',
+                          padding: '12px 16px 12px 10px',
+                          margin: '-12px -16px -12px 0',
+                          background: token.colorBgContainer,
+                          boxShadow: `-1px 0 0 ${token.colorSplit}`,
                         }}
                       >
-                        <Col {...colSpan.name}>
-                          <Flex
-                            align="center"
-                            gap={10}
-                            style={{ paddingLeft: 26, paddingRight: 8, minWidth: 0 }}
+                        {!appUrl && !canDelete ? (
+                          <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+                            -
+                          </Typography.Text>
+                        ) : !canDelete ? (
+                          <Space size={2}>{renderOpenIconBtn(appUrl)}</Space>
+                        ) : (
+                          <Flex vertical align="flex-end" gap={2}>
+                            {renderLifecycleTopBtns(
+                              `single::${app.key}`,
+                              app.key,
+                              appTitle,
+                              false,
+                              isRunning,
+                              c,
+                            )}
+                            <Space size={2}>
+                              {renderOpenIconBtn(appUrl)}
+                              {renderEditConfigBtn(app)}
+                              <Tooltip
+                                title={
+                                  app.source === 'compose' || app.source === 'dsm_project'
+                                    ? t.containers.deleteProjectBtn
+                                    : t.containers.deleteContainerBtn
+                                }
+                              >
+                                <Button
+                                  type="text"
+                                  danger
+                                  size="small"
+                                  aria-label={
+                                    app.source === 'compose' || app.source === 'dsm_project'
+                                      ? t.containers.deleteProjectBtn
+                                      : t.containers.deleteContainerBtn
+                                  }
+                                  icon={<DeleteOutlined />}
+                                  onClick={() => setDeletingApp(app)}
+                                />
+                              </Tooltip>
+                            </Space>
+                          </Flex>
+                        )}
+                      </div>
+                    </div>
+                  )
+                }
+
+                // 多容器项目父节点 + 子容器行
+                const allRunning = app.runningCount === totalProjectCount && totalProjectCount > 0
+                const someRunning = app.runningCount > 0 && app.runningCount < totalProjectCount
+                const uniqueImages = Array.from(
+                  new Set(app.containers.map((c) => c.image).filter(Boolean)),
+                )
+                const canDeleteProject = app.source !== 'vendor_managed'
+                const parentStickyBg = collapsed
+                  ? token.colorBgContainer
+                  : `linear-gradient(${token.colorFillAlter}, ${token.colorFillAlter}), ${token.colorBgContainer}`
+
+                return (
+                  <div
+                    key={app.key}
+                    style={{
+                      borderBottom: isLastApp
+                        ? 'none'
+                        : `1px solid ${token.colorBorderSecondary}`,
+                    }}
+                  >
+                    {/* 父节点行 */}
+                    <div
+                      onClick={() => toggleOne(app.key)}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns,
+                        alignItems: 'center',
+                        columnGap: 12,
+                        padding: '12px 16px',
+                        cursor: 'pointer',
+                        background: collapsed ? 'transparent' : token.colorFillAlter,
+                        borderBottom: collapsed
+                          ? 'none'
+                          : `1px solid ${token.colorBorderSecondary}`,
+                        fontSize: token.fontSize,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <Flex align="center" gap={10} style={{ paddingRight: 4, minWidth: 0 }}>
+                          <Typography.Text
+                            type="secondary"
+                            style={{
+                              fontSize: token.fontSizeSM,
+                              width: 12,
+                              display: 'inline-block',
+                              flexShrink: 0,
+                            }}
+                          >
+                            {collapsed ? <RightOutlined /> : <DownOutlined />}
+                          </Typography.Text>
+                          <AppIconAvatar
+                            name={appTitle}
+                            fallbackColorSeed={app.name}
+                            iconUrl={app.iconUrl}
+                            size={38}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <Flex align="center" gap={4} style={{ minWidth: 0 }}>
+                              <Typography.Text
+                                strong
+                                ellipsis={{ tooltip: appTitle }}
+                                style={{ fontSize: token.fontSize }}
+                              >
+                                {appTitle}
+                              </Typography.Text>
+                              {renderEditIconBtn((e) => {
+                                e.stopPropagation()
+                                setEditingTarget({ appKey: app.key })
+                              })}
+                            </Flex>
+                            <Flex wrap="wrap" align="center" gap={6} style={{ marginTop: 3 }}>
+                              {hasAppAlias && (
+                                <Typography.Text
+                                  type="secondary"
+                                  style={{
+                                    fontSize: token.fontSizeSM,
+                                    fontFamily: token.fontFamilyCode,
+                                  }}
+                                >
+                                  {app.name}
+                                </Typography.Text>
+                              )}
+                              <Tag variant="filled" color="blue" style={{ margin: 0, flexShrink: 0 }}>
+                                {t.containers.projectTag.replace('{count}', String(totalProjectCount))}
+                              </Tag>
+                              {renderUserTags(app.meta?.tags)}
+                            </Flex>
+                          </div>
+                        </Flex>
+                      </div>
+                      {showHostCol && <div style={{ minWidth: 0 }}>{renderHostCell(app.hostName)}</div>}
+                      <div style={{ minWidth: 0 }}>
+                        <Space size={6} align="center" style={{ whiteSpace: 'nowrap' }}>
+                          <Badge
+                            status={allRunning ? 'success' : someRunning ? 'warning' : 'default'}
+                            text={
+                              <Typography.Text
+                                style={{
+                                  fontSize: token.fontSizeSM,
+                                  fontWeight: 500,
+                                  whiteSpace: 'nowrap',
+                                  color: allRunning
+                                    ? token.colorSuccess
+                                    : someRunning
+                                      ? token.colorWarning
+                                      : token.colorTextSecondary,
+                                }}
+                              >
+                                {t.containers.runningBadge
+                                  .replace('{running}', String(app.runningCount))
+                                  .replace('{total}', String(totalProjectCount))}
+                              </Typography.Text>
+                            }
+                          />
+                          {renderProjectUnhealthyTag(app.key)}
+                        </Space>
+                      </div>
+                      <div style={{ minWidth: 0, whiteSpace: 'nowrap' }}>
+                        <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+                          {formatProjectUptime(app)}
+                        </Typography.Text>
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        {renderResourceCell(
+                          app.runningCount > 0,
+                          statsReady,
+                          app.cpuPercent,
+                          app.memUsage,
+                          true,
+                        )}
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        {uniqueImages.length === 1 ? (
+                          renderImageCell(uniqueImages[0])
+                        ) : (
+                          <Tooltip
+                            title={
+                              <div
+                                style={{
+                                  fontFamily: token.fontFamilyCode,
+                                  fontSize: token.fontSizeSM,
+                                }}
+                              >
+                                {uniqueImages.map((img) => (
+                                  <div key={img}>{img}</div>
+                                ))}
+                              </div>
+                            }
                           >
                             <Typography.Text
                               type="secondary"
                               style={{
-                                fontFamily: token.fontFamilyCode,
-                                userSelect: 'none',
-                                flexShrink: 0,
+                                fontSize: token.fontSizeSM,
+                                color: token.colorTextTertiary,
+                                whiteSpace: 'nowrap',
                               }}
                             >
-                              {isLastChild ? '└─' : '├─'}
+                              {t.containers.projectImagesCount.replace(
+                                '{count}',
+                                String(uniqueImages.length),
+                              )}
                             </Typography.Text>
-                            <AppIconAvatar
-                              name={cTitle}
-                              fallbackColorSeed={c.name}
-                              iconUrl={c.iconUrl}
-                              size={32}
-                            />
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              <Flex align="center" gap={4} style={{ minWidth: 0 }}>
+                          </Tooltip>
+                        )}
+                      </div>
+                      <div
+                        style={{
+                          textAlign: 'right',
+                          position: 'sticky',
+                          right: 0,
+                          zIndex: 1,
+                          alignSelf: 'stretch',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'flex-end',
+                          padding: '12px 16px 12px 10px',
+                          margin: '-12px -16px -12px 0',
+                          background: parentStickyBg,
+                          boxShadow: `-1px 0 0 ${token.colorSplit}`,
+                        }}
+                      >
+                        {!appUrl && !canDeleteProject ? (
+                          <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+                            -
+                          </Typography.Text>
+                        ) : !canDeleteProject ? (
+                          <Space size={2} onClick={(e) => e.stopPropagation()}>
+                            {renderOpenIconBtn(appUrl)}
+                          </Space>
+                        ) : (
+                          <Flex
+                            vertical
+                            align="flex-end"
+                            gap={2}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {renderLifecycleTopBtns(
+                              `proj::${app.key}`,
+                              app.key,
+                              appTitle,
+                              true,
+                              app.runningCount > 0,
+                            )}
+                            <Space size={2}>
+                              {renderOpenIconBtn(appUrl)}
+                              {renderEditConfigBtn(app)}
+                              <Tooltip title={t.containers.deleteProjectBtn}>
+                                <Button
+                                  type="text"
+                                  danger
+                                  size="small"
+                                  aria-label={t.containers.deleteProjectBtn}
+                                  icon={<DeleteOutlined />}
+                                  onClick={() => setDeletingApp(app)}
+                                />
+                              </Tooltip>
+                            </Space>
+                          </Flex>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 展开的子容器行 */}
+                    {!collapsed &&
+                      app.containers.map((c, idx) => {
+                        const isLastChild = idx === app.containers.length - 1
+                        const isRunning = c.state === 'running'
+                        const cAlias = (c.meta?.alias || '').trim()
+                        const cTitle = cAlias || c.name
+                        const hasCAlias = Boolean(cAlias && cAlias !== c.name)
+                        const cUrl = resolveTreeChildContainerUrl(app, c)
+                        const cMetaKey = c.metaKey || `${app.key}/ctr/${c.name}`
+                        const hasSubLine =
+                          hasCAlias ||
+                          Boolean(c.service && c.service !== c.name) ||
+                          Boolean(c.meta?.tags && c.meta.tags.length > 0)
+
+                        return (
+                          <div
+                            key={c.id || c.name}
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns,
+                              alignItems: 'center',
+                              columnGap: 12,
+                              padding: '10px 16px',
+                              background: token.colorFillQuaternary,
+                              borderBottom: isLastChild
+                                ? 'none'
+                                : `1px solid ${token.colorBorderSecondary}`,
+                              fontSize: token.fontSizeSM,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <Flex
+                                align="center"
+                                gap={10}
+                                style={{ paddingLeft: 26, paddingRight: 4, minWidth: 0 }}
+                              >
                                 <Typography.Text
-                                  style={{ fontWeight: 500, fontSize: token.fontSizeSM }}
-                                  ellipsis={{ tooltip: cTitle }}
+                                  type="secondary"
+                                  style={{
+                                    fontFamily: token.fontFamilyCode,
+                                    userSelect: 'none',
+                                    flexShrink: 0,
+                                  }}
                                 >
-                                  {cTitle}
+                                  {isLastChild ? '└─' : '├─'}
                                 </Typography.Text>
-                                {renderEditIconBtn(() =>
-                                  setEditingTarget({
-                                    appKey: app.key,
-                                    containerMetaKey: cMetaKey,
-                                  }),
-                                )}
-                              </Flex>
-                              {hasSubLine && (
-                                <Flex wrap="wrap" align="center" gap={6} style={{ marginTop: 2 }}>
-                                  {hasCAlias && (
+                                <AppIconAvatar
+                                  name={cTitle}
+                                  fallbackColorSeed={c.name}
+                                  iconUrl={c.iconUrl}
+                                  size={32}
+                                />
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <Flex align="center" gap={4} style={{ minWidth: 0 }}>
                                     <Typography.Text
-                                      type="secondary"
-                                      style={{
-                                        fontSize: token.fontSizeSM,
-                                        fontFamily: token.fontFamilyCode,
-                                      }}
+                                      style={{ fontWeight: 500, fontSize: token.fontSizeSM }}
+                                      ellipsis={{ tooltip: cTitle }}
                                     >
-                                      {c.name}
+                                      {cTitle}
                                     </Typography.Text>
+                                    {renderEditIconBtn(() =>
+                                      setEditingTarget({
+                                        appKey: app.key,
+                                        containerMetaKey: cMetaKey,
+                                      }),
+                                    )}
+                                  </Flex>
+                                  {hasSubLine && (
+                                    <Flex wrap="wrap" align="center" gap={6} style={{ marginTop: 2 }}>
+                                      {hasCAlias && (
+                                        <Typography.Text
+                                          type="secondary"
+                                          style={{
+                                            fontSize: token.fontSizeSM,
+                                            fontFamily: token.fontFamilyCode,
+                                          }}
+                                        >
+                                          {c.name}
+                                        </Typography.Text>
+                                      )}
+                                      {c.service && c.service !== c.name && (
+                                        <Tag variant="filled" style={{ margin: 0, flexShrink: 0 }}>
+                                          {c.service}
+                                        </Tag>
+                                      )}
+                                      {renderUserTags(c.meta?.tags)}
+                                    </Flex>
                                   )}
-                                  {c.service && c.service !== c.name && (
-                                    <Tag variant="filled" style={{ margin: 0, flexShrink: 0 }}>
-                                      {c.service}
-                                    </Tag>
+                                </div>
+                              </Flex>
+                            </div>
+                            {showHostCol && (
+                              <div style={{ minWidth: 0 }}>{renderHostCell(app.hostName, true)}</div>
+                            )}
+                            <div style={{ minWidth: 0 }}>{renderStateCell(c)}</div>
+                            <div style={{ minWidth: 0, whiteSpace: 'nowrap' }}>
+                              <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+                                {formatUptime(c)}
+                              </Typography.Text>
+                            </div>
+                            <div style={{ minWidth: 0 }}>
+                              {renderResourceCell(isRunning, statsReady, c.cpuPercent, c.memUsage)}
+                            </div>
+                            <div style={{ minWidth: 0 }}>{renderImageCell(c.image)}</div>
+                            <div
+                              style={{
+                                textAlign: 'right',
+                                position: 'sticky',
+                                right: 0,
+                                zIndex: 1,
+                                alignSelf: 'stretch',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'flex-end',
+                                padding: '10px 16px 10px 10px',
+                                margin: '-10px -16px -10px 0',
+                                background: `linear-gradient(${token.colorFillQuaternary}, ${token.colorFillQuaternary}), ${token.colorBgContainer}`,
+                                boxShadow: `-1px 0 0 ${token.colorSplit}`,
+                              }}
+                            >
+                              {!canDeleteProject ? (
+                                renderOpenIconBtn(cUrl)
+                              ) : cUrl ? (
+                                <Flex vertical align="flex-end" gap={2}>
+                                  {renderLifecycleTopBtns(
+                                    `child::${app.key}::${c.id || c.name}`,
+                                    app.key,
+                                    cTitle,
+                                    false,
+                                    isRunning,
+                                    c,
                                   )}
-                                  {renderUserTags(c.meta?.tags)}
+                                  <Space size={2}>{renderOpenIconBtn(cUrl)}</Space>
                                 </Flex>
+                              ) : (
+                                renderLifecycleTopBtns(
+                                  `child::${app.key}::${c.id || c.name}`,
+                                  app.key,
+                                  cTitle,
+                                  false,
+                                  isRunning,
+                                  c,
+                                )
                               )}
                             </div>
-                          </Flex>
-                        </Col>
-                        {showHostCol && (
-                          <Col {...colSpan.host}>{renderHostCell(app.hostName, true)}</Col>
-                        )}
-                        <Col {...colSpan.state}>{renderStateCell(c)}</Col>
-                        <Col {...colSpan.uptime}>
-                          <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-                            {formatUptime(c)}
-                          </Typography.Text>
-                        </Col>
-                        <Col {...colSpan.resource}>
-                          {renderResourceCell(isRunning, statsReady, c.cpuPercent, c.memUsage)}
-                        </Col>
-                        <Col {...colSpan.image}>{renderImageCell(c.image)}</Col>
-                        <Col {...colSpan.action} style={{ textAlign: 'right' }}>
-                          {!canDeleteProject ? (
-                            renderOpenIconBtn(cUrl)
-                          ) : cUrl ? (
-                            <Flex vertical align="flex-end" gap={2}>
-                              {renderLifecycleTopBtns(
-                                `child::${app.key}::${c.id || c.name}`,
-                                app.key,
-                                cTitle,
-                                false,
-                                isRunning,
-                                c,
-                              )}
-                              <Space size={2}>{renderOpenIconBtn(cUrl)}</Space>
-                            </Flex>
-                          ) : (
-                            renderLifecycleTopBtns(
-                              `child::${app.key}::${c.id || c.name}`,
-                              app.key,
-                              cTitle,
-                              false,
-                              isRunning,
-                              c,
-                            )
-                          )}
-                        </Col>
-                      </Row>
-                    )
-                  })}
-              </div>
-            )
-          })}
+                          </div>
+                        )
+                      })}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
         </Card>
       )}
 

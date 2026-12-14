@@ -156,8 +156,8 @@ func TestDSMHostLifecycleWithDeviceTokenNonce(t *testing.T) {
 	}
 	refsBefore, _ := loadRefs(ctx, r.st.DB, h.ID)
 
-	// nonce 一次性
-	if tok := r.takeDeviceToken(res.DeviceTokenNonce, srv.URL, "admin"); tok != "" {
+	// nonce 一次性（Create 成功后已销毁）
+	if tok := r.peekDeviceToken(res.DeviceTokenNonce, srv.URL, "admin"); tok != "" {
 		t.Fatal("nonce must be one-time")
 	}
 
@@ -218,13 +218,17 @@ func TestUpdateValidation(t *testing.T) {
 
 func TestDeviceTokenStashBinding(t *testing.T) {
 	r := newTestRegistry(t)
-	n := r.stashDeviceToken("tok", "http://nas:5000", "admin")
-	if got := r.takeDeviceToken(n, "http://other:5000", "admin"); got != "" {
+	n := r.stashDeviceToken("tok", "http://nas:5000/", "admin")
+	if got := r.peekDeviceToken(n, "http://other:5000", "admin"); got != "" {
 		t.Fatal("token must be bound to DSM url")
 	}
-	n = r.stashDeviceToken("tok", "http://nas:5000", "admin")
-	if got := r.takeDeviceToken(n, "http://nas:5000", "admin"); got != "tok" {
-		t.Fatalf("expected tok, got %q", got)
+	// 首次因参数不匹配 peek 失败不得销毁 nonce，且允许归一化尾部斜杠后继续读取
+	if got := r.peekDeviceToken(n, "http://nas:5000", "admin"); got != "tok" {
+		t.Fatalf("expected tok after normalized URL match, got %q", got)
+	}
+	r.deleteDeviceTokenNonce(n)
+	if got := r.peekDeviceToken(n, "http://nas:5000", "admin"); got != "" {
+		t.Fatal("expected nonce to be cleared after deleteDeviceTokenNonce")
 	}
 }
 

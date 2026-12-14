@@ -37,13 +37,18 @@ func Normalize(raw string) Lang {
 	return ZhCN
 }
 
-// FromRequest 从 HTTP 请求头（X-DKStore-Lang 或 Accept-Language）解析语言，缺省回退到 fallback。
+// FromRequest 从 HTTP 请求头（X-DKStore-Lang）、URL 参数（?lang=）或 Accept-Language 解析语言，缺省回退到 fallback。
 func FromRequest(r *http.Request, fallback Lang) Lang {
 	if r == nil {
 		return fallback
 	}
 	if v := strings.TrimSpace(r.Header.Get("X-DKStore-Lang")); v != "" {
 		return Normalize(v)
+	}
+	if r.URL != nil {
+		if v := strings.TrimSpace(r.URL.Query().Get("lang")); v != "" {
+			return Normalize(v)
+		}
 	}
 	if v := strings.TrimSpace(r.Header.Get("Accept-Language")); v != "" {
 		return Normalize(v)

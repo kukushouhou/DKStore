@@ -40,6 +40,7 @@ import {
   generateRandomHexSecret,
   isBindMountPath,
   isSensitiveVarName,
+  isValidResolvedPortSpec,
   mergeDotEnvText,
   normalizeNetMode,
   normalizeRestart,
@@ -149,22 +150,6 @@ function computeLineDiff(oldText: string, newText: string) {
   })
 
   return { oldLines, newLines, oldFlags, newFlags }
-}
-
-function isValidResolvedPortSpec(raw: string): boolean {
-  const s = raw.trim()
-  if (!s) return false
-  if (/^\d+$/.test(s)) {
-    const n = Number(s)
-    return n >= 1 && n <= 65535
-  }
-  const rangeMatch = /^(\d+)-(\d+)$/.exec(s)
-  if (rangeMatch) {
-    const a = Number(rangeMatch[1])
-    const b = Number(rangeMatch[2])
-    return a >= 1 && b <= 65535 && a <= b
-  }
-  return false
 }
 
 function buildUploadTargetPath(
@@ -532,7 +517,8 @@ export default function ConfigVisualEditor({
           const rawCp = p.containerPort.trim()
           if (!rawHp && !rawCp) continue
           const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
-          if (!rawHp || !isValidResolvedPortSpec(hp)) {
+          const cp = mode === 'yaml' ? expandComposeValue(rawCp, envMap).value.trim() : rawCp
+          if (!rawHp || !rawCp || !isValidResolvedPortSpec(hp) || !isValidResolvedPortSpec(cp)) {
             portConflicts++
             continue
           }
@@ -544,6 +530,14 @@ export default function ConfigVisualEditor({
         }
       }
       s.volumes.forEach((v, idx) => {
+        const hpRaw = v.hostPath.trim()
+        const cpRaw = v.containerPath.trim()
+        if (!hpRaw && !cpRaw) return
+        const resolvedCp = mode === 'yaml' ? expandComposeValue(cpRaw, envMap).value.trim() : cpRaw
+        if (!hpRaw || !cpRaw || (!resolvedCp.startsWith('/') && !resolvedCp.includes('$'))) {
+          missingDirs++
+          return
+        }
         const rowKey = `${s.name}:${idx}`
         const resolvedHostExpr =
           mode === 'yaml' ? expandComposeValue(v.hostPath, envMap).value.trim() : v.hostPath.trim()
@@ -1076,7 +1070,8 @@ export default function ConfigVisualEditor({
       const rawCp = p.containerPort.trim()
       if (!rawHp && !rawCp) continue
       const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
-      if (!rawHp || !isValidResolvedPortSpec(hp)) {
+      const cp = mode === 'yaml' ? expandComposeValue(rawCp, envMap).value.trim() : rawCp
+      if (!rawHp || !rawCp || !isValidResolvedPortSpec(hp) || !isValidResolvedPortSpec(cp)) {
         cnt++
         continue
       }
@@ -1089,7 +1084,20 @@ export default function ConfigVisualEditor({
     return cnt
   }, [activeSvc, envMap, mode, portOccupiedMap, validationState.portFreq])
 
-  const activeVolErrorsCount = activeMissingBindDirs.length
+  const activeVolErrorsCount = useMemo(() => {
+    if (!activeSvc) return 0
+    let incomplete = 0
+    for (const v of activeSvc.volumes) {
+      const hpRaw = v.hostPath.trim()
+      const cpRaw = v.containerPath.trim()
+      if (!hpRaw && !cpRaw) continue
+      const resolvedCp = mode === 'yaml' ? expandComposeValue(cpRaw, envMap).value.trim() : cpRaw
+      if (!hpRaw || !cpRaw || (!resolvedCp.startsWith('/') && !resolvedCp.includes('$'))) {
+        incomplete++
+      }
+    }
+    return activeMissingBindDirs.length + incomplete
+  }, [activeMissingBindDirs.length, activeSvc, envMap, mode])
 
   const cardShellStyle: React.CSSProperties = {
     borderRadius: token.borderRadiusLG,
@@ -2342,8 +2350,11 @@ export default function ConfigVisualEditor({
                             !isInvalidFormat &&
                             resolvedHp !== '' &&
                             Boolean(portOccupiedMap[freqKey])
+                          const isCpInvalid =
+                            (rawHp !== '' || rawCp !== '') &&
+                            (!rawCp || (!resolvedCp.includes('$') && !isValidResolvedPortSpec(resolvedCp)))
                           const hasPortError =
-                            isUnresolved || isInvalidFormat || isDup || isOccupied
+                            isUnresolved || isInvalidFormat || isCpInvalid || isDup || isOccupied
                           const rowKey = `${activeSvc.name}:${idx}`
                           const showRandomIcon =
                             hasPortError || resolvedHp === '' || Boolean(rolledPortRows[rowKey])
@@ -2475,6 +2486,7 @@ export default function ConfigVisualEditor({
                                   :
                                 </Typography.Text>
                                 <Input
+                                  status={isCpInvalid ? 'error' : undefined}
                                   value={rawCp.includes('$') ? resolvedCp : p.containerPort}
                                   placeholder={t.configEditor.portCtrPh}
                                   style={{
@@ -2534,10 +2546,10 @@ export default function ConfigVisualEditor({
                                 >
                                   {isUnresolved
                                     ? t.configEditor.portUnresolvedMsg.replace('{expr}', rawHp || '?')
-                                    : isInvalidFormat
+                                    : isInvalidFormat || isCpInvalid
                                       ? t.configEditor.portInvalidNumMsg.replace(
                                           '{port}',
-                                          resolvedHp || rawHp || '?',
+                                          (isCpInvalid ? resolvedCp || rawCp : resolvedHp || rawHp) || '?',
                                         )
                                       : isDup
                                         ? t.configEditor.portDupInFormMsg.replace('{port}', resolvedHp)
@@ -2965,7 +2977,8 @@ export default function ConfigVisualEditor({
                 </Space>
               </Flex>
 
-              {/* 可选引入环境文件 (env_file / --env-file)：直接显示具体存储路径、目录浏览与一步上传本地文件 */}
+              {/* 可选引入环境文件 (env_file)：仅 YAML/Compose 模式展示（独立单容器 Engine API 不解析宿主机 env_file） */}
+              {mode === 'yaml' && (
               <div
                 style={{
                   padding: '7px 12px',
@@ -3038,6 +3051,7 @@ export default function ConfigVisualEditor({
                   )}
                 </Flex>
               </div>
+              )}
 
               {activeSvc.envs.length > 0 && (
                 <Flex align="center" gap={6} style={colHeaderStyle}>

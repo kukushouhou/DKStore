@@ -35,6 +35,12 @@ func TestValidateFullWriteFilePath_BlocksSensitiveAndSystemPaths(t *testing.T) {
 		"/data/secret.key",
 		"/data/dkstore.db",
 		"/etc/passwd",
+		"/etc/ssh/sshd_config",
+		"/etc/systemd/system/evil.service",
+		"/etc/cron.d/backdoor",
+		"/usr/bin/dkstore",
+		"/usr/syno/etc/www/DSM.json",
+		"/boot/grub/grub.cfg",
 		"C:/Windows/System32/drivers/etc/hosts",
 		"C:/Users/admin/.ssh/id_rsa",
 		"F:/docker/app/secret.key",
@@ -50,6 +56,10 @@ func TestValidateFullWriteFilePath_BlocksSensitiveAndSystemPaths(t *testing.T) {
 		"/root/stacks/immich/.env",
 		"/home/alice/compose/app/config.yaml",
 		"/vol1/1000/docker/jellyfin/.env",
+		"/usr/local/docker/stacks/nginx/compose.yaml",
+		"/etc/docker/compose/portainer/compose.yaml",
+		"/boot/config/plugins/compose.manager/projects/plex/docker-compose.yml",
+		"/srv/app:prod/compose.yaml",
 		"F:/docker/myapp/.env",
 	}
 	for _, p := range allowed {

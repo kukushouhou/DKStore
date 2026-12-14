@@ -56,6 +56,7 @@ export default function SettingsPage() {
 
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.getSettings })
   const credsQuery = useQuery({ queryKey: ['regCreds'], queryFn: api.listRegCreds })
+  const authQuery = useQuery({ queryKey: ['authStatus'], queryFn: api.authStatus })
   const healthQuery = useQuery({
     queryKey: ['health'],
     queryFn: api.health,
@@ -222,18 +223,20 @@ export default function SettingsPage() {
     return () => cancelAnimationFrame(rafId)
   }, [activeJob?.state, localSucceeded])
 
+  const activeJobRef = useRef(activeJob)
+  activeJobRef.current = activeJob
+  const sawRestartDisconnectRef = useRef(false)
+  const pollErrCountRef = useRef(0)
+
   useEffect(() => {
-    if (
-      localSucceeded ||
-      !activeJob ||
-      (activeJob.state !== 'running' && activeJob.state !== 'restarting')
-    ) {
+    const jobState = activeJob?.state
+    if (localSucceeded || (jobState !== 'running' && jobState !== 'restarting')) {
+      sawRestartDisconnectRef.current = false
+      pollErrCountRef.current = 0
       return
     }
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    let consecutivePollErrors = 0
-    let sawRestartDisconnect = false
     const beforeVersion = selfUpdateQuery.data?.currentVersion || healthQuery.data?.version || ''
     const beforeCommit = healthQuery.data?.commit || ''
 
@@ -241,7 +244,7 @@ export default function SettingsPage() {
       try {
         const st = await api.selfUpdateStatus(false)
         if (cancelled) return
-        consecutivePollErrors = 0
+        pollErrCountRef.current = 0
         if (st.job) {
           setLocalJob(st.job)
           if (st.job.state === 'running') {
@@ -254,17 +257,20 @@ export default function SettingsPage() {
         if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 401) {
           return
         }
-        consecutivePollErrors += 1
-        const curPhase = activeJob.phase || ''
+        pollErrCountRef.current += 1
+        const curJob = activeJobRef.current
+        const curPhase = curJob?.phase || ''
         const likelyInstalling =
-          curPhase === 'installing' || curPhase === 'restarting' || (activeJob.percent ?? 0) >= 85
-        if (!likelyInstalling && consecutivePollErrors < 3) {
-          timer = setTimeout(pollRunning, 650)
+          curPhase === 'installing' || curPhase === 'restarting' || (curJob?.percent ?? 0) >= 85
+        if (!likelyInstalling) {
+          if (pollErrCountRef.current < 10) {
+            timer = setTimeout(pollRunning, 750)
+          }
           return
         }
-        sawRestartDisconnect = true
+        sawRestartDisconnectRef.current = true
         setLocalJob((prev) => {
-          const base = prev ?? activeJob
+          const base = prev ?? curJob
           return base ? { ...base, state: 'restarting', phase: 'restarting', percent: 100 } : null
         })
       }
@@ -277,7 +283,7 @@ export default function SettingsPage() {
         if (h.status === 'ok') {
           const verChanged = Boolean(beforeVersion && h.version && h.version !== beforeVersion)
           const commitChanged = Boolean(beforeCommit && h.commit && h.commit !== beforeCommit)
-          if (verChanged || commitChanged || sawRestartDisconnect || attempt >= 3) {
+          if (verChanged || commitChanged || sawRestartDisconnectRef.current) {
             setLocalSucceeded(true)
             message.success(t.selfUpdate.upgradedReloading)
             setTimeout(() => window.location.reload(), 650)
@@ -286,16 +292,16 @@ export default function SettingsPage() {
         }
       } catch {
         // 切换瞬间连接重置属正常现象，标记已发生真实断连并继续轮询
-        sawRestartDisconnect = true
+        sawRestartDisconnectRef.current = true
       }
-      if (!cancelled && attempt < 40) {
+      if (!cancelled && attempt < 45) {
         timer = setTimeout(() => void pollRestarting(attempt + 1), 650)
       }
     }
 
-    if (activeJob.state === 'running') {
+    if (jobState === 'running') {
       timer = setTimeout(pollRunning, 550)
-    } else if (activeJob.state === 'restarting') {
+    } else if (jobState === 'restarting') {
       timer = setTimeout(() => void pollRestarting(0), 950)
     }
 
@@ -304,7 +310,7 @@ export default function SettingsPage() {
       if (timer) clearTimeout(timer)
     }
   }, [
-    activeJob,
+    activeJob?.state,
     healthQuery.data?.commit,
     healthQuery.data?.version,
     localSucceeded,
@@ -317,10 +323,15 @@ export default function SettingsPage() {
   const [oldPw, setOldPw] = useState('')
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
+  const isPasswordSet = authQuery.data?.passwordSet !== false
 
   const onUpdatePw = async () => {
-    if (!oldPw || !newPw) {
+    if (isPasswordSet && (!oldPw || !newPw)) {
       message.error(t.settings.pwRequired)
+      return
+    }
+    if (!isPasswordSet && !newPw) {
+      message.error(t.settings.newPwRequired)
       return
     }
     if ([...newPw].length < 6) {
@@ -332,12 +343,12 @@ export default function SettingsPage() {
       return
     }
     try {
-      await api.setPassword(oldPw, newPw)
+      await api.setPassword(isPasswordSet ? oldPw : '', newPw)
       setOldPw('')
       setNewPw('')
       setConfirmPw('')
-      qc.invalidateQueries({ queryKey: ['authStatus'] })
-      message.success(t.settings.pwUpdated)
+      void qc.invalidateQueries({ queryKey: ['authStatus'] })
+      message.success(isPasswordSet ? t.settings.pwUpdated : t.settings.pwSetMsg)
     } catch (e) {
       showApiError(e)
     }
@@ -903,7 +914,7 @@ export default function SettingsPage() {
           </Space>
         }
       >
-        <Space direction="vertical" size="middle">
+        <Space orientation="vertical" size="middle">
           <Space wrap>
             <Typography.Text style={{ minWidth: 200, display: 'inline-block' }}>
               {t.settings.language}
@@ -1082,16 +1093,26 @@ export default function SettingsPage() {
           </Space>
         }
       >
-        <Row gutter={[12, 12]} style={{ maxWidth: 860 }}>
-          <Col xs={24} md={7}>
-            <Input.Password
-              placeholder={t.settings.oldPw}
-              value={oldPw}
-              onChange={(e) => setOldPw(e.target.value)}
-              autoComplete="current-password"
-            />
-          </Col>
-          <Col xs={24} md={7}>
+        {!isPasswordSet && (
+          <Typography.Text
+            type="secondary"
+            style={{ display: 'block', fontSize: token.fontSizeSM, marginBottom: 12 }}
+          >
+            {t.settings.deviceModeDesc}
+          </Typography.Text>
+        )}
+        <Row gutter={[12, 12]} style={{ maxWidth: isPasswordSet ? 860 : 620 }}>
+          {isPasswordSet && (
+            <Col xs={24} md={7}>
+              <Input.Password
+                placeholder={t.settings.oldPw}
+                value={oldPw}
+                onChange={(e) => setOldPw(e.target.value)}
+                autoComplete="current-password"
+              />
+            </Col>
+          )}
+          <Col xs={24} md={isPasswordSet ? 7 : 9}>
             <Input.Password
               placeholder={t.settings.newPw}
               value={newPw}
@@ -1099,7 +1120,7 @@ export default function SettingsPage() {
               autoComplete="new-password"
             />
           </Col>
-          <Col xs={24} md={7}>
+          <Col xs={24} md={isPasswordSet ? 7 : 9}>
             <Input.Password
               placeholder={t.settings.confirmPw}
               value={confirmPw}
@@ -1109,9 +1130,9 @@ export default function SettingsPage() {
               autoComplete="new-password"
             />
           </Col>
-          <Col xs={24} md={3}>
-            <Button onClick={onUpdatePw}>
-              {t.settings.updatePw}
+          <Col xs={24} md={isPasswordSet ? 3 : 6}>
+            <Button type={isPasswordSet ? 'default' : 'primary'} onClick={onUpdatePw}>
+              {isPasswordSet ? t.settings.updatePw : t.settings.setPwBtn}
             </Button>
           </Col>
         </Row>

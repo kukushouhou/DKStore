@@ -932,13 +932,13 @@ func (t *SSHTransport) ExecComposeProjectWithOptions(ctx context.Context, workDi
 	return strings.Join(outputs, "\n"), nil
 }
 
-// ExecSynoWebAPIProjectList 在群晖主机上通过只读 synowebapi 查询 Container Manager 原生项目列表。
+// ExecSynoWebAPIProjectList 在群晖主机上通过提权 synowebapi 查询 Container Manager 原生项目列表。
 func (t *SSHTransport) ExecSynoWebAPIProjectList(ctx context.Context) ([]byte, error) {
 	if err := t.ensureClient(ctx); err != nil {
 		return nil, err
 	}
 	const cmd = "/usr/syno/bin/synowebapi --exec api=SYNO.Docker.Project version=1 method=list"
-	return t.runReadOnlyCmd(ctx, cmd, 0)
+	return t.runPrivilegedCmd(ctx, cmd, nil)
 }
 
 const (

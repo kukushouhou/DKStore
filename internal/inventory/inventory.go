@@ -130,7 +130,15 @@ func (s *Service) saveHostInventory(ctx context.Context, hostID string, info *pl
 					END,
 					image_ref=excluded.image_ref,
 					image_id=excluded.image_id,
-					repo_digest=excluded.repo_digest,
+					repo_digest=CASE
+						WHEN excluded.repo_digest <> '' THEN excluded.repo_digest
+						WHEN service.gone_at IS NULL
+						  AND COALESCE(service.image_id,'') <> ''
+						  AND COALESCE(service.image_id,'') = COALESCE(excluded.image_id,'')
+						  AND COALESCE(service.repo_digest,'') <> ''
+						THEN service.repo_digest
+						ELSE ''
+					END,
 					platform=excluded.platform,
 					state=excluded.state,
 					labels_json=excluded.labels_json,

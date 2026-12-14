@@ -387,7 +387,10 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                       {job.errorAction === 'cred' && job.targetImageRef && (
                         <Typography.Link
                           onClick={() =>
-                            useUIStore.getState().setActiveRegCredTarget(job.targetImageRef || null)
+                            useUIStore.getState().setActiveRegCredTarget({
+                              imageRef: job.targetImageRef,
+                              jobId: job.id,
+                            })
                           }
                           style={{ fontSize: 12, fontWeight: 500, whiteSpace: 'nowrap' }}
                         >

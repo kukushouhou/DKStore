@@ -109,7 +109,6 @@ export default function AppCard({
   allTags = [],
   activeTag = '',
   onTagClick,
-  onOpenRegCred,
   onChanged,
 }: AppCardProps) {
   const { token } = theme.useToken()
@@ -1078,9 +1077,14 @@ export default function AppCard({
                         {t.home.errLinkMirror}
                       </Typography.Link>
                     )}
-                    {errInfo.action === 'cred' && onOpenRegCred && (
+                    {errInfo.action === 'cred' && job.targetImageRef && (
                       <Typography.Link
-                        onClick={() => onOpenRegCred(job.targetImageRef)}
+                        onClick={() =>
+                          useUIStore.getState().setActiveRegCredTarget({
+                            imageRef: job.targetImageRef,
+                            jobId: job.id,
+                          })
+                        }
                         style={{ fontSize: 12, fontWeight: 500, whiteSpace: 'nowrap' }}
                       >
                         {t.home.errLinkCred}

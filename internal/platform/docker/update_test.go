@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func (f *fakeExecTransport) ReadFile(_ context.Context, path string) ([]byte, er
 	if b, ok := f.files[path]; ok {
 		return b, nil
 	}
-	return nil, io.EOF
+	return nil, os.ErrNotExist
 }
 func (f *fakeExecTransport) RequestDocker(_ context.Context, method, path string, body io.Reader, _ map[string]string) (*http.Response, error) {
 	var b []byte
@@ -715,5 +716,77 @@ func TestPullImageStream_CachedPrefixNeverFlashes100Percent(t *testing.T) {
 	// 第 10 个事件（Waiting，即第二阶段首个事件）一次性完整展开 4/8，绝无回缩
 	if events[9].TotalLayers != 8 || events[9].CompletedLayers != 4 || len(events[9].Layers) != 8 {
 		t.Fatalf("expected first visible layer snapshot to open cleanly at 4/8, got %d/%d", events[9].CompletedLayers, events[9].TotalLayers)
+	}
+}
+
+func TestPullImageWithMirrorPairs_PreservesDigestAndSkipsStaleMirror(t *testing.T) {
+	staleDigest := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	wantDigest := "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	var pulledRefs []string
+	var deletedMirrorTag bool
+
+	tr := &fakeExecTransport{
+		doHandler: func(path string) (*http.Response, error) {
+			if strings.Contains(path, "stale.mirror.example") {
+				return jsonHTTPResp(200, map[string]any{
+					"Id":          "sha256:oldimg",
+					"RepoDigests": []string{"stale.mirror.example/owner/app@" + staleDigest},
+				}), nil
+			}
+			if strings.Contains(path, "fresh.mirror.example") {
+				return jsonHTTPResp(200, map[string]any{
+					"Id":          "sha256:newimg",
+					"RepoDigests": []string{"fresh.mirror.example/owner/app@" + wantDigest},
+				}), nil
+			}
+			// Simulate Docker stripping mirror RepoDigests after retag + rmi of mirror tag
+			return jsonHTTPResp(200, map[string]any{
+				"Id":          "sha256:newimg",
+				"RepoDigests": []string{},
+			}), nil
+		},
+		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+			if method == http.MethodPost && strings.HasPrefix(path, "/images/create?") {
+				pulledRefs = append(pulledRefs, path)
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"status":"Status: Image is up to date"}` + "\n")),
+				}, nil
+			}
+			if method == http.MethodDelete && strings.Contains(path, "stale.mirror.example") {
+				deletedMirrorTag = true
+			}
+			return jsonHTTPResp(200, map[string]any{}), nil
+		},
+	}
+
+	ad := New("local", tr)
+	pairs := []platform.MirrorPair{
+		{Source: "ghcr.io", URLs: []string{"https://stale.mirror.example", "https://fresh.mirror.example"}},
+	}
+	imgID, repoDigest, err := ad.pullImageWithMirrorPairs(
+		context.Background(),
+		tr,
+		"ghcr.io/owner/app:1.2.0",
+		"",
+		nil,
+		pairs,
+		nil,
+		"ghcr.io/owner/app@"+wantDigest,
+	)
+	if err != nil {
+		t.Fatalf("pullImageWithMirrorPairs failed: %v", err)
+	}
+	if imgID != "sha256:newimg" {
+		t.Fatalf("expected sha256:newimg, got %q", imgID)
+	}
+	if !deletedMirrorTag {
+		t.Fatal("expected stale mirror tag to be cleaned up when digest mismatches expected target")
+	}
+	if len(pulledRefs) != 2 {
+		t.Fatalf("expected stale mirror then fresh mirror (2 pulls), got %v", pulledRefs)
+	}
+	if repoDigest != wantDigest {
+		t.Fatalf("expected preserved digest %q even after Docker stripped mirror RepoDigests, got %q", wantDigest, repoDigest)
 	}
 }

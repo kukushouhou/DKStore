@@ -112,9 +112,9 @@ func TestSendMessage_DistinguishesNoChannelQuietHoursAndActualDelivery(t *testin
 	if err := svc.SendMessage(ctx, "标题", "正文", "Title", "Body"); !errors.Is(err, ErrNoChannel) {
 		t.Fatalf("expected ErrNoChannel when channel is empty, got %v", err)
 	}
-	// Container incremental SendUpdates preserves nil when channel is empty
-	if err := svc.SendUpdates(ctx, []i18n.NotifyItem{{AppName: "nginx"}}); err != nil {
-		t.Fatalf("expected SendUpdates to return nil when channel is empty, got %v", err)
+	// Container incremental SendUpdates returns ErrNoChannel when channel is empty so findings remain pending
+	if err := svc.SendUpdates(ctx, []i18n.NotifyItem{{AppName: "nginx"}}); !errors.Is(err, ErrNoChannel) {
+		t.Fatalf("expected SendUpdates to return ErrNoChannel when channel is empty, got %v", err)
 	}
 
 	// 2. Channel configured + inside quiet hours -> ErrQuietHours

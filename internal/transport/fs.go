@@ -74,7 +74,7 @@ func isSensitiveFileBaseName(base string) bool {
 	switch strings.ToLower(strings.TrimSpace(base)) {
 	case "secret.key", "dkstore.db", "dkstore.db-wal", "dkstore.db-shm",
 		"authorized_keys", "authorized_keys2", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-		"shadow", "gshadow", "sudoers", "master.passwd":
+		"passwd", "shadow", "gshadow", "sudoers", "master.passwd":
 		return true
 	}
 	return false
@@ -128,11 +128,16 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 
 func isForbiddenCreateDir(p string) bool {
 	clean := normalizePosixDir(p)
-	if clean == "/" || isPseudoReadOnlyDir(clean) || hasForbiddenSegment(clean) {
+	if clean == "/" || clean == "/boot" || clean == "/etc" || clean == "/usr" ||
+		isPseudoReadOnlyDir(clean) || hasForbiddenSegment(clean) {
 		return true
 	}
 	for _, sys := range []string{
-		"/bin", "/boot", "/etc", "/lib", "/lib32", "/lib64", "/run", "/sbin", "/usr",
+		"/bin", "/lib", "/lib32", "/lib64", "/run", "/sbin",
+		"/boot/grub", "/boot/grub2", "/boot/efi",
+		"/etc/ssh", "/etc/pam.d", "/etc/sudoers.d", "/etc/systemd", "/etc/init.d",
+		"/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly", "/etc/security",
+		"/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/libexec", "/usr/syno", "/usr/share",
 		"/var/run", "/var/lock", "/var/packages", "/var/apps", "/var/lib/docker", "/var/lib/dkstore",
 	} {
 		if clean == sys || strings.HasPrefix(clean, sys+"/") {
@@ -197,7 +202,7 @@ func validateFullCreateDirPath(raw string) (string, error) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	for _, seg := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
-		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\r\n\t:") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\r\n\t") {
 			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 		}
 	}

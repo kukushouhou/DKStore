@@ -478,6 +478,8 @@ func (a *Adapter) writeDSMProjectEnvWithBackup(ctx context.Context, projectRealD
 	if prev, err := a.ReadHostFile(ctx, targetEnv); err == nil {
 		bk.primaryExisted = true
 		bk.primaryPrev = prev
+	} else if !transport.IsNotExistError(err) {
+		return nil, err
 	}
 	// 新建时若内容为空且此前不存在任何 .env 文件，无需平白生成空文件
 	if !bk.primaryExisted && strings.TrimSpace(*envContent) == "" && targetEnv == defaultEnv {
@@ -493,6 +495,9 @@ func (a *Adapter) writeDSMProjectEnvWithBackup(ctx context.Context, projectRealD
 		if mPrev, err := a.ReadHostFile(ctx, defaultEnv); err == nil {
 			bk.mirrorExisted = true
 			bk.mirrorPrev = mPrev
+		} else if !transport.IsNotExistError(err) {
+			a.rollbackDSMProjectEnv(ctx, bk)
+			return nil, err
 		}
 		mirrorData := []byte(dsmEnvRefHeaderPrefix + targetEnv + "\n" + *envContent)
 		if err := a.WriteHostFile(ctx, defaultEnv, mirrorData, 0o600); err != nil {

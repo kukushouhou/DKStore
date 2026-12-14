@@ -700,6 +700,20 @@ func (a *Adapter) retagAndCleanupMirrorImage(ctx context.Context, execTr transpo
 	return nil
 }
 
+func extractDigestHash(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if _, after, ok := strings.Cut(s, "@"); ok {
+		s = strings.TrimSpace(after)
+	}
+	if strings.HasPrefix(strings.ToLower(s), "sha256:") && len(s) > len("sha256:") {
+		return strings.ToLower(s)
+	}
+	return ""
+}
+
 func (a *Adapter) pullImageWithMirrorPairs(
 	ctx context.Context,
 	execTr transport.ExecutableTransport,
@@ -708,10 +722,17 @@ func (a *Adapter) pullImageWithMirrorPairs(
 	layerSizes map[string]int64,
 	mirrorPairs []platform.MirrorPair,
 	emit func(platform.PullProgress),
+	expectedDigests ...string,
 ) (imageID, repoDigest string, err error) {
+	var expectedDigestHash string
+	if len(expectedDigests) > 0 {
+		expectedDigestHash = extractDigestHash(expectedDigests[0])
+	}
 	regHost, repoPath, tag := splitImageRegistryAndRepoPath(targetRef)
-	// docker.io 已直接写入宿主机 daemon.json registry-mirrors；此处专门为其他源仓库（如 ghcr.io / quay.io / lscr.io）执行配对代拉与自动还原原标签
-	if regHost != "" && regHost != "docker.io" && len(mirrorPairs) > 0 {
+	// docker.io 已直接写入宿主机 daemon.json registry-mirrors；此处专门为其他源仓库（如 ghcr.io / quay.io / lscr.io）执行配对代拉与自动还原原标签。
+	// 若引用按 @sha256: 固定摘要声明，Docker /images/.../tag 不支持将 sha256 作为标签名，直接走源站拉取。
+	isDigestPinned := strings.Contains(targetRef, "@sha256:") || strings.HasPrefix(strings.ToLower(tag), "sha256:")
+	if !isDigestPinned && regHost != "" && regHost != "docker.io" && len(mirrorPairs) > 0 {
 		var candidateURLs []string
 		for _, p := range mirrorPairs {
 			if NormalizeRegistrySource(p.Source) == regHost {
@@ -734,13 +755,44 @@ func (a *Adapter) pullImageWithMirrorPairs(
 					LogChunk:   fmt.Sprintf("Using mirror %s -> %s ...\r\n", regHost, mClean),
 				})
 			}
-			_, _, mErr := a.pullImageStreamWithSizes(ctx, execTr, mirrorRef, "", layerSizes, emit)
+			_, mPulledDigest, mErr := a.pullImageStreamWithSizes(ctx, execTr, mirrorRef, "", layerSizes, emit)
 			if mErr == nil {
+				pulledDigestHash := extractDigestHash(mPulledDigest)
+				if pulledDigestHash == "" {
+					var mInsp imageInspect
+					if a.getJSON(ctx, "/images/"+url.PathEscape(mirrorRef)+"/json", &mInsp) == nil {
+						for _, rd := range mInsp.RepoDigests {
+							if h := extractDigestHash(rd); h != "" {
+								pulledDigestHash = h
+								break
+							}
+						}
+					}
+				}
+				// 若已知目标远端最新摘要而加速源缓存滞后返回了旧镜像，清理加速源标签并自动回退下一来源/源站
+				if expectedDigestHash != "" && pulledDigestHash != "" && pulledDigestHash != expectedDigestHash {
+					delPath := fmt.Sprintf("/images/%s?noprune=1", url.PathEscape(mirrorRef))
+					if dResp, dErr := execTr.RequestDocker(ctx, http.MethodDelete, delPath, nil, nil); dErr == nil && dResp != nil {
+						_ = dResp.Body.Close()
+					}
+					if emit != nil {
+						emit(platform.PullProgress{
+							Phase:      "pulling",
+							StatusText: "Mirror cache stale, trying next source",
+							LogChunk:   fmt.Sprintf("\x1b[33m! 加速源 %s 缓存滞后（尚未同步最新镜像），自动切换下一来源...\x1b[0m\r\n", mClean),
+						})
+					}
+					continue
+				}
 				if tagErr := a.retagAndCleanupMirrorImage(ctx, execTr, mirrorRef, targetRef); tagErr == nil {
 					fromImg, _ := splitPullImageAndTag(targetRef)
 					var insp imageInspect
 					if iErr := a.getJSON(ctx, "/images/"+url.PathEscape(targetRef)+"/json", &insp); iErr == nil && insp.ID != "" {
-						return insp.ID, pickDigestForRepo(fromImg, insp.RepoDigests), nil
+						resolvedDigest := pickDigestForRepo(fromImg, insp.RepoDigests)
+						if resolvedDigest == "" && pulledDigestHash != "" {
+							resolvedDigest = pulledDigestHash
+						}
+						return insp.ID, resolvedDigest, nil
 					}
 				}
 			} else if emit != nil {

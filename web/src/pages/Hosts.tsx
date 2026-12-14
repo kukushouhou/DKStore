@@ -488,7 +488,7 @@ export default function HostsPage() {
   }
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="large" style={{ width: '100%' }}>
       <Flex justify="space-between" align="center" wrap gap={12}>
         <Space size={10} align="center" wrap>
           <Typography.Title level={3} style={{ margin: 0 }}>
@@ -590,7 +590,7 @@ export default function HostsPage() {
           </Flex>
         }
       >
-        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           {/* 1. 平台选择横向卡片（表驱动） */}
           {visiblePlatforms.length > 1 && (
             <div>
@@ -676,7 +676,7 @@ export default function HostsPage() {
                       background: token.colorFillAlter,
                     }}
                   >
-                    <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                    <Space orientation="vertical" size={4} style={{ width: '100%' }}>
                       <div>
                         <Typography.Text
                           strong
@@ -815,7 +815,7 @@ export default function HostsPage() {
                         style={{ marginBottom: 12 }}
                         title={t.hosts.generatedPubTip}
                         description={
-                          <Space direction="vertical" style={{ width: '100%' }}>
+                          <Space orientation="vertical" style={{ width: '100%' }}>
                             <Typography.Text
                               code
                               style={{ fontSize: token.fontSizeSM, wordBreak: 'break-all' }}
@@ -924,7 +924,7 @@ export default function HostsPage() {
                 background: token.colorFillAlter,
               }}
             >
-              <Space direction="vertical" size="small" style={{ width: '100%' }}>
+              <Space orientation="vertical" size="small" style={{ width: '100%' }}>
                 <Alert
                   type={testResult.ok ? 'success' : 'error'}
                   showIcon
@@ -985,7 +985,7 @@ export default function HostsPage() {
           </Flex>
         }
       >
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+        <Space orientation="vertical" size={12} style={{ width: '100%' }}>
           <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
             {t.hosts.otpModalDesc}
           </Typography.Text>

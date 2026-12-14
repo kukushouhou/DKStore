@@ -161,6 +161,7 @@ jobs:
             dist/latest.json
 
       - name: Update rolling prerelease manifest pointer for beta self-updates
+        if: needs.detect.outputs.is_prerelease == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -168,6 +169,7 @@ jobs:
           git push -f origin prerelease
 
       - name: Publish rolling prerelease manifest asset
+        if: needs.detect.outputs.is_prerelease == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: prerelease
@@ -178,6 +180,13 @@ jobs:
           make_latest: false
           files: |
             dist/latest.json
+
+      - name: Clean up rolling prerelease pointer on stable release
+        if: needs.detect.outputs.is_prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete prerelease --cleanup-tag -y || true
 
       - name: Prepare GHCR Docker tags (protect :latest on pre-releases)
         id: docker_tags

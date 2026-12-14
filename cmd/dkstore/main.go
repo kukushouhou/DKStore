@@ -99,7 +99,7 @@ func run() error {
 		}
 	})
 	selfUpdSvc.SetAutoUpdateDeps(ntfSvc, func() bool {
-		return upSvc.HasActiveJobs() || chkSvc.CurrentProgress().Phase == "running"
+		return upSvc.HasActiveJobs() || chkSvc.CurrentProgress().Running
 	})
 
 	chkSvc.StartScheduler(ctx)

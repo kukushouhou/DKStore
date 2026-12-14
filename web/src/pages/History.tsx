@@ -271,7 +271,7 @@ export default function HistoryPage() {
   ]
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="large" style={{ width: '100%' }}>
       <Flex justify="space-between" align="center" wrap gap={12}>
         <Typography.Title level={3} style={{ margin: 0 }}>
           {t.history.title}
@@ -322,10 +322,10 @@ export default function HistoryPage() {
             <Empty description={t.history.emptyUpdates} />
           </Card>
         ) : (
-          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+          <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
             {updateItems.map((job) => (
               <Card key={job.id} size="small">
-                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                   <Flex justify="space-between" align="center" wrap gap={8}>
                     <Space wrap>
                       <Tag
@@ -507,7 +507,7 @@ export default function HistoryPage() {
                         key: 'details',
                         label: t.history.logsLabel,
                         children: (
-                          <Space direction="vertical" size="small" style={{ width: '100%' }}>
+                          <Space orientation="vertical" size="small" style={{ width: '100%' }}>
                             <Descriptions column={1} size="small">
                               <Descriptions.Item label={t.history.imageAddrLabel}>
                                 {!job.targetImageRef || job.oldImageRef === job.targetImageRef ? (
@@ -589,7 +589,7 @@ export default function HistoryPage() {
             key: r.id,
             children: (
               <Card size="small" style={{ marginBottom: 8 }}>
-                <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                <Space orientation="vertical" size={6} style={{ width: '100%' }}>
                   <Space wrap>
                     <Typography.Text strong>
                       {new Date(r.startedAt * 1000).toLocaleString(locale)}
@@ -604,7 +604,7 @@ export default function HistoryPage() {
                     </Typography.Text>
                   </Space>
                   {r.changes && r.changes.length > 0 ? (
-                    <Space direction="vertical" size={4}>
+                    <Space orientation="vertical" size={4}>
                       {r.changes.map((c, idx) => (
                         <Space key={idx} size={6} wrap>
                           {changeTag(c.change)}
@@ -648,7 +648,7 @@ export default function HistoryPage() {
         onOk={onConfirmRollback}
         onCancel={() => setRollbackModalJob(null)}
       >
-        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           <Descriptions column={1} size="small">
             <Descriptions.Item label={t.history.rollbackTargetLabel}>
               <Typography.Text code>{rollbackRef}</Typography.Text>

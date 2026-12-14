@@ -25,6 +25,7 @@ type standaloneOverrides struct {
 	capAdd        *[]string
 	hostname      *string
 	extraHosts    *[]string
+	cmd           *[]string
 }
 
 // GetStandaloneConfig 读取非 YAML 独立容器当前的镜像、网络、权限、环境变量、端口映射、挂载目录与硬件设备（附录 E.4）。
@@ -60,9 +61,10 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 		}
 	}
 
-	// 读取旧镜像默认 Env 与 User，仅返回用户自定义的部分（避免镜像内置 PATH/默认用户污染表单）
+	// 读取旧镜像默认 Env、User 与 Cmd，仅返回用户自定义的部分（避免镜像内置 PATH/默认用户/默认启动命令污染表单）
 	imgEnvSet := make(map[string]bool)
 	imgDefaultUser := ""
+	var imgDefaultCmd any
 	if oldImage, _ := rawInspect["Image"].(string); oldImage != "" {
 		var img struct {
 			Config map[string]any `json:"Config"`
@@ -72,7 +74,13 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 				imgEnvSet[e] = true
 			}
 			imgDefaultUser, _ = img.Config["User"].(string)
+			imgDefaultCmd = img.Config["Cmd"]
 		}
+	}
+
+	var customCmd []string
+	if rawCmd := toStringSlice(cfgMap["Cmd"]); len(rawCmd) > 0 && !sameJSONValue(cfgMap["Cmd"], imgDefaultCmd) {
+		customCmd = rawCmd
 	}
 
 	envList := []platform.EnvVar{}
@@ -134,6 +142,7 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 		CapAdd:        capAdd,
 		Hostname:      customHostname,
 		ExtraHosts:    extraHosts,
+		Cmd:           customCmd,
 		Env:           envList,
 		Ports:         ports,
 		Volumes:       volumes,
@@ -231,6 +240,7 @@ func (a *Adapter) UpdateStandaloneConfig(
 		capAdd:        req.CapAdd,
 		hostname:      req.Hostname,
 		extraHosts:    req.ExtraHosts,
+		cmd:           req.Cmd,
 	}
 	newCID, err := a.recreateContainerViaEngineWithFullOverrides(ctx, execTr, targetContainerID, rawInspect, req.TargetImageRef, wasRunning, wantRunning, ov)
 	if err != nil {
@@ -442,6 +452,14 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 			delete(hc, "ExtraHosts")
 		} else {
 			hc["ExtraHosts"] = toAnySlice(hosts)
+		}
+	}
+
+	if ov.cmd != nil {
+		if len(*ov.cmd) == 0 {
+			delete(payload, "Cmd")
+		} else {
+			payload["Cmd"] = toAnySlice(*ov.cmd)
 		}
 	}
 }

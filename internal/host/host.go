@@ -286,7 +286,7 @@ func (r *Registry) acquireDSMSession(hostID string, cfg synology.DSMConfig) *syn
 	r.dsmPool[hostID] = &pooledDSMSession{fingerprint: fp, sess: sess}
 	r.dsmMu.Unlock()
 	if oldSess != nil {
-		go oldSess.Close()
+		oldSess.Close()
 	}
 	return sess
 }
@@ -1613,10 +1613,10 @@ func (r *Registry) fillSavedCredentials(ctx context.Context, cur *Host, refs hos
 
 // applyDeviceTokenNonce 若带有测试连接暂存的设备令牌，则优先使用该令牌并不再提交 OTP。
 func (r *Registry) applyDeviceTokenNonce(in *CreateOrUpdateInput) {
-	if in.DeviceTokenNonce == "" || in.Transport != "dsm_api" {
+	if in.DeviceTokenNonce == "" || strings.TrimSpace(in.DSMURL) == "" {
 		return
 	}
-	if tok := r.takeDeviceToken(in.DeviceTokenNonce, in.DSMURL, in.DSMUser); tok != "" {
+	if tok := r.peekDeviceToken(in.DeviceTokenNonce, in.DSMURL, in.DSMUser); tok != "" {
 		in.DSMDeviceToken = tok
 		in.DSMOTPCode = ""
 	}
@@ -1641,6 +1641,9 @@ func (r *Registry) Create(ctx context.Context, in CreateOrUpdateInput, lang i18n
 	testRes := r.testConnection(ctx, in, lang)
 	if !testRes.OK {
 		return nil, buildSaveVerifyError(testRes, lang)
+	}
+	if in.DeviceTokenNonce != "" {
+		r.deleteDeviceTokenNonce(in.DeviceTokenNonce)
 	}
 	refineDetectedKind(&in, testRes.Info)
 
@@ -1687,6 +1690,7 @@ func (r *Registry) Create(ctx context.Context, in CreateOrUpdateInput, lang i18n
 		return nil, i18n.NewHostError("host.save_failed", err)
 	}
 	r.evictRuntimeAdapter(id)
+	r.closeDSMSession(id)
 	r.RefreshRuntimeAsync(id)
 	return r.Get(ctx, id)
 }
@@ -1731,6 +1735,9 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 	if !testRes.OK {
 		return nil, buildSaveVerifyError(testRes, lang)
 	}
+	if verifyIn.DeviceTokenNonce != "" {
+		r.deleteDeviceTokenNonce(verifyIn.DeviceTokenNonce)
+	}
 
 	infoJSON := marshalInfo(testRes.Info)
 	now := time.Now().Unix()
@@ -1756,26 +1763,37 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 			}
 			sshRef = ref
 		}
-		if in.DSMSecret != "" {
-			ref, err := r.saveSecret(ctx, tx, in.DSMSecret)
-			if err != nil {
-				return err
-			}
+		if in.Transport != "dsm_api" && strings.TrimSpace(in.DSMURL) == "" {
 			if dsmRef != "" {
 				obsolete = append(obsolete, dsmRef)
-			}
-			dsmRef = ref
-		}
-		// 令牌与已保存值相同时不重复写入
-		if testRes.DeviceToken != "" && testRes.DeviceToken != savedDID {
-			ref, err := r.saveSecret(ctx, tx, testRes.DeviceToken)
-			if err != nil {
-				return err
+				dsmRef = ""
 			}
 			if didRef != "" {
 				obsolete = append(obsolete, didRef)
+				didRef = ""
 			}
-			didRef = ref
+		} else {
+			if in.DSMSecret != "" {
+				ref, err := r.saveSecret(ctx, tx, in.DSMSecret)
+				if err != nil {
+					return err
+				}
+				if dsmRef != "" {
+					obsolete = append(obsolete, dsmRef)
+				}
+				dsmRef = ref
+			}
+			// 令牌与已保存值相同时不重复写入
+			if testRes.DeviceToken != "" && testRes.DeviceToken != savedDID {
+				ref, err := r.saveSecret(ctx, tx, testRes.DeviceToken)
+				if err != nil {
+					return err
+				}
+				if didRef != "" {
+					obsolete = append(obsolete, didRef)
+				}
+				didRef = ref
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE host SET name=?, kind=?, transport=?, address=?, port=?, ssh_user=?, ssh_auth=?,
@@ -1796,6 +1814,7 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 		return nil, i18n.NewHostError("host.save_failed", err)
 	}
 	r.evictRuntimeAdapter(id)
+	r.closeDSMSession(id)
 	r.RefreshRuntimeAsync(id)
 	return r.Get(ctx, id)
 }
@@ -2016,13 +2035,32 @@ func (r *Registry) testConnection(ctx context.Context, in CreateOrUpdateInput, l
 
 	var ad platform.Adapter
 	if in.Kind == "synology" || isSynologyTarget(ctx, sshTr) {
-		ad = synology.New("test", sshTr, synology.DSMConfig{
+		synoAd := synology.New("test", sshTr, synology.DSMConfig{
 			URL:           in.DSMURL,
 			Username:      in.DSMUser,
 			Secret:        in.DSMSecret,
+			OTPCode:       in.DSMOTPCode,
+			DeviceToken:   in.DSMDeviceToken,
 			Session:       "DKStoreTest",
 			SkipTLSVerify: true,
 		})
+		if strings.TrimSpace(in.DSMURL) != "" && strings.TrimSpace(in.DSMUser) != "" && in.DSMSecret != "" {
+			if lErr := synoAd.Login(ctx); lErr != nil {
+				var authErr *synology.DSMAuthError
+				if errors.As(lErr, &authErr) && authErr.NeedOTP {
+					res.NeedOTP = true
+				}
+				_ = synoAd.Close()
+				res.Steps = append(res.Steps, StepResult{
+					Step:    tr("群晖 DSM 网页接口登录与权限验证", "Synology DSM WebAPI login & permission check"),
+					Status:  "error",
+					Message: i18n.LocalizeErr(lang, lErr),
+				})
+				return res
+			}
+			res.DeviceToken = synoAd.DeviceToken()
+		}
+		ad = synoAd
 	} else {
 		ad = docker.New("test", sshTr)
 	}
@@ -2136,6 +2174,9 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 			h.Status = "offline"
 			h.LastError = i18n.EncodeHostConnError(err)
 			return nil, h, err
+		}
+		if newDID := ad.DeviceToken(); newDID != "" && newDID != dsmDeviceToken {
+			r.persistRefreshedDeviceToken(ctx, h.ID, refs.did, newDID)
 		}
 		return ad, h, nil
 	}
@@ -2270,10 +2311,48 @@ func (r *Registry) MarkOffline(ctx context.Context, id string, err error) {
 	_, _ = r.st.DB.ExecContext(ctx, `UPDATE host SET status='offline' WHERE id=?`, id)
 }
 
+func normalizeDSMTokenURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		if strings.HasSuffix(u, ":5001") {
+			u = "https://" + u
+		} else {
+			u = "http://" + u
+		}
+	}
+	return strings.ToLower(strings.TrimRight(u, "/"))
+}
+
+func (r *Registry) persistRefreshedDeviceToken(ctx context.Context, hostID, oldDIDRef, newDID string) {
+	if r.st == nil || r.st.DB == nil || newDID == "" {
+		return
+	}
+	pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = r.withTx(pCtx, func(tx *sql.Tx) error {
+		ref, err := r.saveSecret(pCtx, tx, newDID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(pCtx, `UPDATE host SET dsm_device_token_ref=? WHERE id=?`, ref, hostID); err != nil {
+			return err
+		}
+		if oldDIDRef != "" && oldDIDRef != ref {
+			_ = deleteSecrets(pCtx, tx, oldDIDRef)
+		}
+		return nil
+	})
+}
+
 // stashDeviceToken 暂存设备令牌（一次性、10 分钟有效），返回随机 nonce。
-func (r *Registry) stashDeviceToken(token, url, user string) string {
+func (r *Registry) stashDeviceToken(token, rawURL, user string) string {
 	nonce := newID("dt_")
 	now := time.Now()
+	normURL := normalizeDSMTokenURL(rawURL)
+	normUser := strings.TrimSpace(user)
 	r.tokMu.Lock()
 	defer r.tokMu.Unlock()
 	for k, v := range r.tokens {
@@ -2281,23 +2360,37 @@ func (r *Registry) stashDeviceToken(token, url, user string) string {
 			delete(r.tokens, k)
 		}
 	}
-	r.tokens[nonce] = stashedToken{token: token, url: url, user: user, expires: now.Add(deviceTokenTTL)}
+	r.tokens[nonce] = stashedToken{token: token, url: normURL, user: normUser, expires: now.Add(deviceTokenTTL)}
 	return nonce
 }
 
-// takeDeviceToken 取出并删除暂存令牌；过期或 DSM 地址/账号不一致时返回空串。
-func (r *Registry) takeDeviceToken(nonce, url, user string) string {
+// peekDeviceToken 读取暂存令牌但不提前销毁（防止保存前网络重试导致一次性动态码作废）。
+func (r *Registry) peekDeviceToken(nonce, rawURL, user string) string {
+	normURL := normalizeDSMTokenURL(rawURL)
+	normUser := strings.TrimSpace(user)
 	r.tokMu.Lock()
 	defer r.tokMu.Unlock()
 	v, ok := r.tokens[nonce]
 	if !ok {
 		return ""
 	}
-	delete(r.tokens, nonce)
-	if time.Now().After(v.expires) || v.url != url || v.user != user {
+	if time.Now().After(v.expires) {
+		delete(r.tokens, nonce)
+		return ""
+	}
+	if v.url != normURL || v.user != normUser {
 		return ""
 	}
 	return v.token
+}
+
+func (r *Registry) deleteDeviceTokenNonce(nonce string) {
+	if nonce == "" {
+		return
+	}
+	r.tokMu.Lock()
+	delete(r.tokens, nonce)
+	r.tokMu.Unlock()
 }
 
 func (r *Registry) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {

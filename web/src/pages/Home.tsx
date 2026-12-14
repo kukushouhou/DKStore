@@ -889,7 +889,7 @@ export default function HomePage() {
       {/* 首次尚无应用数据且正在扫描时，不渲染虚假 0 空结论 */}
       {isInitialScanning ? (
         <Card style={{ textAlign: 'center', padding: '36px 16px' }}>
-          <Space direction="vertical" size="middle" align="center">
+          <Space orientation="vertical" size="middle" align="center">
             <Spin />
             <Typography.Text type="secondary">{renderHeaderSubtitle()}</Typography.Text>
           </Space>

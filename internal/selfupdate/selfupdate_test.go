@@ -220,6 +220,38 @@ func TestExtractAndVerifyArch(t *testing.T) {
 	if err != nil || !bytes.Equal(extractedPE, peAmd64) {
 		t.Fatalf("extract from .zip failed: err=%v", err)
 	}
+
+	// 测试 OpenWrt / iStoreOS .run 自解压安装包（4096 对齐 Shell 头 -> tar.gz IPK -> data.tar.gz -> usr/bin/dkstore）提取
+	var dataTgz bytes.Buffer
+	dgz := gzip.NewWriter(&dataTgz)
+	dtw := tar.NewWriter(dgz)
+	_ = dtw.WriteHeader(&tar.Header{Name: "./usr/bin/dkstore", Mode: 0o755, Size: int64(len(elfAmd64)), Typeflag: tar.TypeReg})
+	_, _ = dtw.Write(elfAmd64)
+	_ = dtw.Close()
+	_ = dgz.Close()
+
+	var ipkTgz bytes.Buffer
+	pkGz := gzip.NewWriter(&ipkTgz)
+	pkTw := tar.NewWriter(pkGz)
+	_ = pkTw.WriteHeader(&tar.Header{Name: "./debian-binary", Mode: 0o644, Size: 4, Typeflag: tar.TypeReg})
+	_, _ = pkTw.Write([]byte("2.0\n"))
+	_ = pkTw.WriteHeader(&tar.Header{Name: "./data.tar.gz", Mode: 0o644, Size: int64(dataTgz.Len()), Typeflag: tar.TypeReg})
+	_, _ = pkTw.Write(dataTgz.Bytes())
+	_ = pkTw.Close()
+	_ = pkGz.Close()
+
+	shHdr := "#!/bin/sh\necho installing...\n# __PAYLOAD_PADDING__\n"
+	padLen := 4096 - len(shHdr)
+	var runBuf bytes.Buffer
+	runBuf.WriteString(shHdr)
+	runBuf.Write(bytes.Repeat([]byte("#"), padLen-1))
+	runBuf.WriteByte('\n')
+	runBuf.Write(ipkTgz.Bytes())
+
+	extractedRun, err := extractBinaryFromBytes(runBuf.Bytes(), "dkstore-openwrt-x86_64-1.0.0.run", 0)
+	if err != nil || !bytes.Equal(extractedRun, elfAmd64) {
+		t.Fatalf("extract from OpenWrt .run failed: err=%v", err)
+	}
 }
 
 func TestPolicyNotifyOnceAndManualSilent(t *testing.T) {
