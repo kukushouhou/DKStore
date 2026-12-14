@@ -52,9 +52,109 @@ function normalizeCustomUrl(raw?: string): string | null {
   return `http://${u}`
 }
 
+const NON_WEB_PORT_SET = new Set<number>([
+  21, 22, 25, 53, 110, 139, 143, 389, 445, 465, 554, 587, 636, 993, 995, 1433, 1521, 1883, 1935,
+  2181, 2379, 2380, 3306, 3389, 3478, 5432, 5672, 6379, 6881, 8554, 8883, 9042, 9092, 11211,
+  22000, 25565, 27017, 33060, 51413,
+])
+
+function isLoopbackHostIp(ip?: string): boolean {
+  const s = (ip || '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+  return s === '127.0.0.1' || s === '::1' || s === 'localhost'
+}
+
+function filterUsableWebPorts(ports?: ServicePortItem[]): ServicePortItem[] {
+  if (!ports || ports.length === 0) return []
+  return ports.filter((p) => {
+    if (p.protocol && p.protocol.toLowerCase() !== 'tcp') return false
+    if (isLoopbackHostIp(p.hostIp)) return false
+    const hp = Number.parseInt((p.hostPort || '').trim(), 10)
+    if (!Number.isFinite(hp) || hp <= 0 || hp > 65535) return false
+    const cp = Number.parseInt((p.containerPort || '').trim(), 10)
+    if (NON_WEB_PORT_SET.has(hp) || (Number.isFinite(cp) && NON_WEB_PORT_SET.has(cp))) {
+      return false
+    }
+    return true
+  })
+}
+
+const STATEFUL_OR_BG_NAME_RE =
+  /^(db|database|mysql|mariadb|postgres|postgresql|redis|valkey|mongo|mongodb|memcached|etcd|zookeeper|mosquitto|mqtt|kafka|nats|worker|celery|beat|sidekiq|cron|scheduler|migrate|migration|init)([-_]\d+)?$/i
+
+interface CustomUrlInheritCandidate {
+  name: string
+  service?: string
+  image?: string
+  state?: string
+  ports?: ServicePortItem[]
+  meta?: LocalMeta
+  isStateful?: boolean
+  isDatabase?: boolean
+  roleKind?: string
+}
+
+function isStatefulOrBackgroundItem(item: CustomUrlInheritCandidate): boolean {
+  if (
+    item.isStateful ||
+    item.isDatabase ||
+    item.roleKind === 'database' ||
+    item.roleKind === 'mq' ||
+    item.roleKind === 'middleware'
+  ) {
+    return true
+  }
+  const svc = (item.service || item.name || '').trim()
+  if (STATEFUL_OR_BG_NAME_RE.test(svc)) return true
+  const imgRepo = ((item.image || '').split('@')[0].split(':')[0].split('/').pop() || '').trim()
+  if (STATEFUL_OR_BG_NAME_RE.test(imgRepo)) return true
+  return false
+}
+
+function shouldChildInheritProjectCustomUrl(
+  projectName: string,
+  projectMeta: LocalMeta | undefined,
+  target: CustomUrlInheritCandidate,
+  siblings: CustomUrlInheritCandidate[],
+): string | null {
+  if (projectMeta?.accessMode !== 'custom') return null
+  const cu = normalizeCustomUrl(projectMeta.customUrl)
+  if (!cu) return null
+  if (target.state && target.state !== 'running') return null
+  if (target.meta?.accessMode === 'none' || target.meta?.accessMode === 'custom') return null
+  if (filterUsableWebPorts(target.ports).length > 0) return null
+  if (isStatefulOrBackgroundItem(target)) return null
+
+  const eligible = siblings.filter(
+    (s) =>
+      s.meta?.accessMode !== 'none' &&
+      filterUsableWebPorts(s.ports).length === 0 &&
+      !isStatefulOrBackgroundItem(s),
+  )
+  if (eligible.length <= 1) return cu
+
+  // 若存在多个无端口映射的非数据库服务，仅允许明确的主前端/主应用服务继承项目自定义地址
+  const projLow = projectName.trim().toLowerCase()
+  const isPrimary = (s: CustomUrlInheritCandidate) => {
+    const sn = (s.service || s.name || '').trim().toLowerCase()
+    return (
+      sn === projLow ||
+      sn === 'web' ||
+      sn === 'frontend' ||
+      sn === 'ui' ||
+      sn === 'app' ||
+      sn === 'server'
+    )
+  }
+  const primaries = eligible.filter(isPrimary)
+  if (primaries.length === 1 && primaries[0] === target) {
+    return cu
+  }
+  return null
+}
+
 function isUsableSpecificHostIp(ip?: string): boolean {
   const s = (ip || '').trim().replace(/^\[|\]$/g, '')
-  if (!s || s === '0.0.0.0' || s === '::' || s === '*' || s === '127.0.0.1' || s === '::1') {
+  if (!s || s === '0.0.0.0' || s === '::' || s === '*' || isLoopbackHostIp(s)) {
     return false
   }
   return true
@@ -83,12 +183,21 @@ export function resolveContainerUrl(
   if (mode === 'none') return null
   if (mode === 'custom') return normalizeCustomUrl(c.meta?.customUrl)
   if (c.state && c.state !== 'running') return null
-  const ports = c.ports ?? []
+  const ports = filterUsableWebPorts(c.ports)
   if (ports.length === 0) return null
   const picked =
     (c.meta?.fixedPort ? ports.find((p) => p.hostPort === c.meta?.fixedPort) : undefined) ??
     ports[0]
   return buildPortUrl(hostAddress, picked, c.meta?.scheme)
+}
+
+export function resolveTreeChildContainerUrl(
+  tree: AppRuntimeTree,
+  c: ContainerRuntimeStat,
+): string | null {
+  const direct = resolveContainerUrl(tree.hostAddress, c)
+  if (direct) return direct
+  return shouldChildInheritProjectCustomUrl(tree.name, tree.meta, c, tree.containers)
 }
 
 export interface PortCandidate {
@@ -110,7 +219,7 @@ function collectPortCandidates(
   for (const it of items) {
     if (it.meta?.accessMode === 'none') continue
     if (requireRunning && it.state && it.state !== 'running') continue
-    for (const p of it.ports ?? []) {
+    for (const p of filterUsableWebPorts(it.ports)) {
       if (!p.hostPort || seen.has(p.hostPort)) continue
       seen.add(p.hostPort)
       out.push({ port: p, ownerName: it.name })
@@ -159,7 +268,8 @@ export function resolveHomeCardUrl(app: AppCardItem): string | null {
     const svc = app.services[0]
     if (svc.meta?.accessMode === 'none') return null
     if (svc.meta?.accessMode === 'custom') return normalizeCustomUrl(svc.meta.customUrl)
-    if ((svc.ports?.length ?? 0) > 0) {
+    const usableSvcPorts = filterUsableWebPorts(svc.ports)
+    if (usableSvcPorts.length > 0) {
       if (!svc.meta?.accessMode) {
         if (app.meta?.accessMode === 'none') return null
         if (app.meta?.accessMode === 'custom') {
@@ -169,20 +279,12 @@ export function resolveHomeCardUrl(app: AppCardItem): string | null {
       }
       return resolveContainerUrl(app.hostAddress, {
         state: svc.state,
-        ports: svc.ports,
+        ports: usableSvcPorts,
         meta: svc.meta ?? app.meta,
       })
     }
-    if (
-      !svc.isDatabase &&
-      svc.roleKind !== 'database' &&
-      svc.roleKind !== 'mq' &&
-      svc.roleKind !== 'middleware' &&
-      app.meta?.accessMode === 'custom'
-    ) {
-      return normalizeCustomUrl(app.meta.customUrl)
-    }
-    return null
+    const rawProjName = app.projectName || app.appName || app.name
+    return shouldChildInheritProjectCustomUrl(rawProjName, app.meta, svc, pool)
   }
 
   const mode = app.meta?.accessMode || 'auto'
@@ -308,7 +410,7 @@ export function buildMetaContextFromTree(
   const isMulti = tree.containers.length > 1
   if (!isMulti) {
     const c = tree.containers[0]
-    const ports: PortCandidate[] = (c?.ports ?? []).map((p) => ({
+    const ports: PortCandidate[] = filterUsableWebPorts(c?.ports).map((p) => ({
       port: p,
       ownerName: c.name,
     }))
@@ -351,7 +453,7 @@ export function buildMetaContextFromTree(
       rawName: c.name,
       iconUrl: c.iconUrl,
       isProject: false,
-      ports: (c.ports ?? []).map((p) => ({ port: p, ownerName: c.name })),
+      ports: filterUsableWebPorts(c.ports).map((p) => ({ port: p, ownerName: c.name })),
       initialMeta: c.meta,
       serviceKey: svcKey,
       currentVersion: c.currentVersion,
@@ -424,7 +526,7 @@ export function buildMetaContextFromCard(
           rawName: rawProjName,
           iconUrl: app.iconUrl || s?.iconUrl,
           isProject: false,
-          ports: (s?.ports ?? []).map((p) => ({ port: p, ownerName: s.name })),
+          ports: filterUsableWebPorts(s?.ports).map((p) => ({ port: p, ownerName: s.name })),
           initialMeta: app.meta ?? s?.meta,
           serviceKey: s?.key,
           currentVersion: s?.currentVersion || app.summaryCurrent,
@@ -448,7 +550,7 @@ export function buildMetaContextFromCard(
       rawName: s.name,
       iconUrl: s.iconUrl,
       isProject: false,
-      ports: (s.ports ?? []).map((p) => ({ port: p, ownerName: s.name })),
+      ports: filterUsableWebPorts(s.ports).map((p) => ({ port: p, ownerName: s.name })),
       initialMeta: s.meta,
       serviceKey: s.key,
       currentVersion: s.currentVersion,

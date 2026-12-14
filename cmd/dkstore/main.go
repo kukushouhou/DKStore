@@ -186,6 +186,9 @@ func run() error {
 	go func() {
 		time.Sleep(800 * time.Millisecond)
 		selfupdate.MarkBootHealthy(cfg.DataDir)
+		wCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_, _ = hostReg.ListRuntimeContainers(wCtx, "", false)
 	}()
 
 	var reloadBin string

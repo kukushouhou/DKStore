@@ -56,8 +56,8 @@ import VersionPickerModal from '../components/VersionPickerModal'
 import {
   buildMetaContextFromTree,
   pickUserTagColor,
-  resolveContainerUrl,
   resolveTreeAccessUrl,
+  resolveTreeChildContainerUrl,
   type MetaModalContext,
 } from '../components/metaUtils'
 import { useI18n } from '../i18n'
@@ -1390,7 +1390,7 @@ export default function ContainersPage() {
                     const cAlias = (c.meta?.alias || '').trim()
                     const cTitle = cAlias || c.name
                     const hasCAlias = Boolean(cAlias && cAlias !== c.name)
-                    const cUrl = resolveContainerUrl(app.hostAddress, c)
+                    const cUrl = resolveTreeChildContainerUrl(app, c)
                     const cMetaKey = c.metaKey || `${app.key}/ctr/${c.name}`
                     const hasSubLine =
                       hasCAlias ||

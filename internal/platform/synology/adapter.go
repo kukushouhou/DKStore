@@ -1104,18 +1104,6 @@ func extractDSMDetailedWebPorts(c dsmContainerDetailed, listItem *dsmContainerLi
 	if listItem != nil {
 		raw = append(raw, extractDSMListWebPorts(*listItem)...)
 	}
-	if len(raw) == 0 && strings.EqualFold(anyString(c.HostConfig["NetworkMode"]), "host") && len(c.Config.ExposedPorts) > 0 {
-		for k := range c.Config.ExposedPorts {
-			cPort, proto, hasProto := strings.Cut(k, "/")
-			if !hasProto || proto == "" || strings.EqualFold(proto, "tcp") {
-				raw = append(raw, platform.PortBinding{
-					HostPort:      strings.TrimSpace(cPort),
-					ContainerPort: strings.TrimSpace(cPort),
-					Protocol:      "tcp",
-				})
-			}
-		}
-	}
 	return platform.FilterAndSortWebPorts(raw)
 }
 

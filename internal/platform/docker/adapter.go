@@ -38,8 +38,6 @@ type Adapter struct {
 	statsMu     sync.Mutex
 	prevCPU     map[string]cpuSample
 	prevHostCPU *hostCPUSample
-	hostPortsMu sync.Mutex
-	hostPorts   map[string][]platform.PortBinding
 }
 
 // New 创建原生 Docker 适配器。
@@ -227,56 +225,7 @@ func extractInspectWebPorts(csPorts []dockerSummaryPort, detail containerInspect
 		raw = append(raw, extractDockerPorts(map[string]any{"PortBindings": detail.NetworkSettings.Ports})...)
 	}
 	raw = append(raw, extractDockerPorts(detail.HostConfig)...)
-	if len(raw) == 0 {
-		netMode, _ := detail.HostConfig["NetworkMode"].(string)
-		if strings.EqualFold(strings.TrimSpace(netMode), "host") && len(detail.Config.ExposedPorts) > 0 {
-			for k := range detail.Config.ExposedPorts {
-				cPort, proto, hasProto := strings.Cut(k, "/")
-				if !hasProto || proto == "" || strings.EqualFold(proto, "tcp") {
-					raw = append(raw, platform.PortBinding{
-						HostPort:      strings.TrimSpace(cPort),
-						ContainerPort: strings.TrimSpace(cPort),
-						Protocol:      "tcp",
-					})
-				}
-			}
-		}
-	}
 	return platform.FilterAndSortWebPorts(raw)
-}
-
-func (a *Adapter) resolveHostModeWebPorts(ctx context.Context, cid string) []platform.PortBinding {
-	if cid == "" {
-		return nil
-	}
-	a.hostPortsMu.Lock()
-	if a.hostPorts == nil {
-		a.hostPorts = make(map[string][]platform.PortBinding)
-	}
-	if pts, ok := a.hostPorts[cid]; ok {
-		a.hostPortsMu.Unlock()
-		if len(pts) == 0 {
-			return nil
-		}
-		return append([]platform.PortBinding(nil), pts...)
-	}
-	a.hostPortsMu.Unlock()
-
-	iCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var detail containerInspect
-	if err := a.getJSON(iCtx, "/containers/"+url.PathEscape(cid)+"/json", &detail); err != nil {
-		return nil
-	}
-	pts := extractInspectWebPorts(nil, detail)
-	stored := pts
-	if stored == nil {
-		stored = []platform.PortBinding{}
-	}
-	a.hostPortsMu.Lock()
-	a.hostPorts[cid] = stored
-	a.hostPortsMu.Unlock()
-	return pts
 }
 
 func pickCustomIconLabel(labels map[string]string) string {
@@ -764,9 +713,6 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 		}
 		sv := statsMap[cs.ID]
 		cPorts := extractSummaryWebPorts(cs.Ports)
-		if len(cPorts) == 0 && strings.EqualFold(strings.TrimSpace(cs.HostConfig.NetworkMode), "host") {
-			cPorts = a.resolveHostModeWebPorts(ctx, cs.ID)
-		}
 		cStat := platform.ContainerRuntimeStat{
 			ID:         cs.ID[:minLen(len(cs.ID), 12)],
 			Name:       cName,

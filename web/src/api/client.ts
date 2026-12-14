@@ -172,6 +172,7 @@ export interface ContainerRuntimeStat {
   service?: string
   image: string
   currentVersion?: string
+  isStateful?: boolean
   uncomparable?: boolean
   policyMode?: ReminderPolicyMode
   policyPrefix?: string

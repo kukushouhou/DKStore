@@ -740,6 +740,7 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 		var svcPorts []platform.PortBinding
 		if portsJ != "" {
 			_ = json.Unmarshal([]byte(portsJ), &svcPorts)
+			svcPorts = platform.FilterAndSortWebPorts(svcPorts)
 		}
 
 		if curVer == "" {
@@ -949,6 +950,7 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 		var svcPorts []platform.PortBinding
 		if portsJ != "" {
 			_ = json.Unmarshal([]byte(portsJ), &svcPorts)
+			svcPorts = platform.FilterAndSortWebPorts(svcPorts)
 		}
 
 		if curVer == "" {

@@ -59,6 +59,7 @@ type ContainerRuntimeStat struct {
 	Service        string        `json:"service,omitempty"`
 	Image          string        `json:"image"`
 	CurrentVersion string        `json:"currentVersion,omitempty"`
+	IsStateful     bool          `json:"isStateful,omitempty"`
 	Uncomparable   bool          `json:"uncomparable,omitempty"`
 	PolicyMode     string        `json:"policyMode,omitempty"`
 	PolicyPrefix   string        `json:"policyPrefix,omitempty"`

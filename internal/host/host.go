@@ -540,18 +540,20 @@ func (r *Registry) saveHostRuntimeSnapshot(ctx context.Context, hostID string, w
 	)
 	_, _ = r.st.DB.ExecContext(wCtx, `UPDATE host SET status='online', last_error='', last_seen_at=? WHERE id=?`, now, hostID)
 
-	// 同步回填运行容器的对外端口映射到 service 表，确保首页在首次检查前或热升级后也能即时获取端口入口
+	// 同步回填运行容器的对外端口映射到 service 表（运行中但无有效映射端口时同步清空旧缓存，清理历史遗留的 ExposedPorts 或回环端口）
 	for _, app := range toSave {
 		for _, c := range app.Containers {
-			if len(c.Ports) == 0 {
-				continue
-			}
 			sk := runtimeContainerServiceKey(app.Key, c)
 			if sk == "" {
 				continue
 			}
-			if pb, err := json.Marshal(c.Ports); err == nil {
-				_, _ = r.st.DB.ExecContext(wCtx, `UPDATE service SET ports_json=? WHERE key=? AND gone_at IS NULL`, string(pb), sk)
+			cleanPorts := platform.FilterAndSortWebPorts(c.Ports)
+			if len(cleanPorts) > 0 {
+				if pb, err := json.Marshal(cleanPorts); err == nil {
+					_, _ = r.st.DB.ExecContext(wCtx, `UPDATE service SET ports_json=? WHERE key=? AND gone_at IS NULL`, string(pb), sk)
+				}
+			} else if strings.EqualFold(strings.TrimSpace(c.State), "running") {
+				_, _ = r.st.DB.ExecContext(wCtx, `UPDATE service SET ports_json='' WHERE key=? AND gone_at IS NULL`, sk)
 			}
 		}
 	}
@@ -655,6 +657,9 @@ func (r *Registry) ListCachedRuntimeContainers(ctx context.Context, hostIDFilter
 				for i := range trees {
 					trees[i].HostID = h.ID
 					trees[i].HostName = h.Name
+					for j := range trees[i].Containers {
+						trees[i].Containers[j].Ports = platform.FilterAndSortWebPorts(trees[i].Containers[j].Ports)
+					}
 					if age > 45 {
 						trees[i].StatsReady = false
 						trees[i].CPUPercent = 0
@@ -952,7 +957,7 @@ func (r *Registry) enrichRuntimeTrees(ctx context.Context, targets []Host, trees
 					if pj != "" {
 						var pts []platform.PortBinding
 						if json.Unmarshal([]byte(pj), &pts) == nil && len(pts) > 0 {
-							ex.ports = pts
+							ex.ports = platform.FilterAndSortWebPorts(pts)
 						}
 					}
 					ex.uncomparable = fKind == string(classify.KindUncomparable)
@@ -1029,8 +1034,10 @@ func (r *Registry) enrichRuntimeTrees(ctx context.Context, targets []Host, trees
 				}
 			}
 			c.ServiceKey = sk
+			c.Ports = platform.FilterAndSortWebPorts(c.Ports)
+			c.IsStateful = isSidecarStateful(c.Service, c.Name, c.Image)
 			ex := svcExtraMap[sk]
-			if len(c.Ports) == 0 && len(ex.ports) > 0 {
+			if !strings.EqualFold(strings.TrimSpace(c.State), "running") && len(c.Ports) == 0 && len(ex.ports) > 0 {
 				c.Ports = ex.ports
 			}
 			c.CurrentVersion = ex.currentVer

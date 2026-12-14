@@ -1243,7 +1243,7 @@ func (c *dsmClient) GetContainerProfile(ctx context.Context, name string) (profi
 	return data.Profile, data.Details.State.Running, nil
 }
 
-// GetContainerWebPorts 读取群晖单个容器的对外 Web 映射端口（兼容桥接端口映射与 host 网络模式 ExposedPorts）。
+// GetContainerWebPorts 读取群晖单个容器明确配置的对外 Web 映射端口（仅采集真实端口映射，不对 host 网络模式读取 ExposedPorts 猜测端口）。
 func (c *dsmClient) GetContainerWebPorts(ctx context.Context, name string) ([]platform.PortBinding, error) {
 	var data struct {
 		Profile map[string]any       `json:"profile"`
@@ -1260,22 +1260,6 @@ func (c *dsmClient) GetContainerWebPorts(ctx context.Context, name string) ([]pl
 		raw = append(raw, extractDSMPorts(data.Profile)...)
 	}
 	raw = append(raw, extractDSMDetailedWebPorts(data.Details, nil)...)
-	if len(raw) == 0 {
-		isHostNet := (data.Profile != nil && anyBool(data.Profile["use_host_network"])) ||
-			strings.EqualFold(anyString(data.Details.HostConfig["NetworkMode"]), "host")
-		if isHostNet && len(data.Details.Config.ExposedPorts) > 0 {
-			for k := range data.Details.Config.ExposedPorts {
-				cPort, proto, hasProto := strings.Cut(k, "/")
-				if !hasProto || proto == "" || strings.EqualFold(proto, "tcp") {
-					raw = append(raw, platform.PortBinding{
-						HostPort:      strings.TrimSpace(cPort),
-						ContainerPort: strings.TrimSpace(cPort),
-						Protocol:      "tcp",
-					})
-				}
-			}
-		}
-	}
 	return platform.FilterAndSortWebPorts(raw), nil
 }
 
