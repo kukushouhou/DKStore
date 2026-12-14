@@ -18,13 +18,15 @@ import (
 
 // CreateComposeSubmitRequest 是前端提交的新建 Compose 项目请求体。
 type CreateComposeSubmitRequest struct {
-	HostID      string  `json:"hostId"`
-	ProjectName string  `json:"projectName"`
-	ComposePath string  `json:"composePath"`
-	Content     string  `json:"content"`
-	EnvPath     string  `json:"envPath,omitempty"`
-	EnvContent  *string `json:"envContent,omitempty"`
-	StartAfter  *bool   `json:"startAfter,omitempty"`
+	HostID           string   `json:"hostId"`
+	ProjectName      string   `json:"projectName"`
+	ComposePath      string   `json:"composePath"`
+	Content          string   `json:"content"`
+	EnvPath          string   `json:"envPath,omitempty"`
+	EnvContent       *string  `json:"envContent,omitempty"`
+	CleanResiduals   bool     `json:"cleanResiduals,omitempty"`
+	CleanVolumeNames []string `json:"cleanVolumeNames,omitempty"`
+	StartAfter       *bool    `json:"startAfter,omitempty"`
 }
 
 // CreateStandaloneSubmitRequest 是前端提交的新建独立单容器请求体。
@@ -205,6 +207,40 @@ func (s *Service) CheckHostComposeSaveDir(ctx context.Context, hostID, projectNa
 	return locAd.CheckComposeSaveDir(ctx, strings.TrimSpace(projectName), nil, dirPath, subFolder)
 }
 
+// CleanHostComposeDir 清理目标机器上未被任何容器占用的闲置残留项目子目录及其关联命名数据卷（兼容按 hostId 或 appKey 调用）。
+func (s *Service) CleanHostComposeDir(ctx context.Context, hostID, appKey, dirPath string, volumeNames []string, lang i18n.Lang) (*platform.DeleteAppResult, error) {
+	resolvedHostID := strings.TrimSpace(hostID)
+	if resolvedHostID == "" && strings.TrimSpace(appKey) != "" {
+		hid, _, _, _, err := s.resolveAppTarget(ctx, appKey, lang)
+		if err != nil {
+			return nil, err
+		}
+		resolvedHostID = hid
+	}
+	if resolvedHostID == "" {
+		return nil, errors.New("missing hostId")
+	}
+	ad, _, err := s.hosts.OpenAdapter(ctx, resolvedHostID)
+	if err != nil {
+		return nil, err
+	}
+	defer ad.Close()
+	cleanAd, ok := ad.(platform.HostDirCleanupAdapter)
+	if !ok {
+		return nil, i18n.NewEngineError(i18n.MsgDeleteUnsupported)
+	}
+	res, err := cleanAd.CleanHostResidualDir(ctx, strings.TrimSpace(dirPath), volumeNames)
+	if err != nil {
+		var ue *platform.UpdateError
+		if errors.As(err, &ue) {
+			return nil, errors.New(i18n.FormatUpdateError(lang, ue.Code, i18n.LocalizeDetail(lang, ue.Message)))
+		}
+		return nil, err
+	}
+	localizeDeleteAppResult(res, lang)
+	return res, nil
+}
+
 // UploadHostFile 将用户从浏览器选择的本地配置文件或环境文件直接上传写入目标机器指定路径。
 func (s *Service) UploadHostFile(ctx context.Context, hostID, targetPath string, data []byte, mode uint32) (string, error) {
 	if len(data) > transport.MaxUploadFileBytes {
@@ -367,9 +403,12 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 	job.LogChunk = initHeader
 	job.LogOffset = len(initHeader)
 
+	storedReq := req
+	storedReq.CleanResiduals = false
+	storedReq.CleanVolumeNames = nil
 	payloadBytes, _ := json.Marshal(storedCreatePayload{
 		Mode:    "compose",
-		Compose: &req,
+		Compose: &storedReq,
 	})
 	if err := s.insertCreateJob(ctx, job, string(payloadBytes)); err != nil {
 		cleanupPlaceholder()
@@ -572,17 +611,18 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 		envMap = docker.ParseDotEnv([]byte(*req.EnvContent))
 	}
 
-	// 服务端兜底校验：确认所有宿主机目录挂载均已在目标机器存在（避免绕过前端直接提交）
+	// 服务端兜底校验：确认所有宿主机目录挂载均已在目标机器存在（若勾选清理旧残留，则跳过位于待清理项目目录内部的子目录预检，由清理后重建目录兜底）
 	if insAd, ok := ad.(platform.HostCreateInspectAdapter); ok {
 		normCompose := strings.ReplaceAll(strings.TrimSpace(req.ComposePath), "\\", "/")
 		if !strings.HasSuffix(strings.ToLower(normCompose), ".yaml") && !strings.HasSuffix(strings.ToLower(normCompose), ".yml") {
 			normCompose = path.Join(normCompose, "compose.yaml")
 		}
+		workDir := path.Dir(normCompose)
 		bindPaths := extractComposeBindPaths(req.Content, normCompose, req.ProjectName, envMap)
 		if len(bindPaths) > 0 {
 			if items, dErr := insAd.CheckHostDirs(ctx, bindPaths); dErr == nil {
 				for _, it := range items {
-					if !it.Exists {
+					if !it.Exists && !(req.CleanResiduals && platform.IsSubPathOrSame(workDir, it.Path)) {
 						tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
 						return
 					}
@@ -615,15 +655,17 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 	}
 
 	res, err := crAd.CreateComposeProject(ctx, platform.CreateProjectRequest{
-		ProjectName:   req.ProjectName,
-		ComposePath:   req.ComposePath,
-		Content:       req.Content,
-		EnvPath:       strings.TrimSpace(req.EnvPath),
-		EnvContent:    req.EnvContent,
-		StartAfter:    startAfter,
-		LayerSizes:    layerSizes,
-		MirrorPairs:   mirrorPairs,
-		RegistryAuths: regAuths,
+		ProjectName:      req.ProjectName,
+		ComposePath:      req.ComposePath,
+		Content:          req.Content,
+		EnvPath:          strings.TrimSpace(req.EnvPath),
+		EnvContent:       req.EnvContent,
+		CleanResiduals:   req.CleanResiduals,
+		CleanVolumeNames: req.CleanVolumeNames,
+		StartAfter:       startAfter,
+		LayerSizes:       layerSizes,
+		MirrorPairs:      mirrorPairs,
+		RegistryAuths:    regAuths,
 	}, func(p platform.PullProgress) {
 		tracker.handleProgress(ctx, &j, p)
 	})

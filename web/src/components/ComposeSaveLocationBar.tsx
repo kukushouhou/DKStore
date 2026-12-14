@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button,
   Checkbox,
@@ -11,17 +11,24 @@ import {
   Tag,
   Tooltip,
   Typography,
+  message,
   theme,
 } from 'antd'
 import {
   ArrowUpOutlined,
+  DeleteOutlined,
   ExclamationCircleOutlined,
   FolderOutlined,
   HddOutlined,
   PlusOutlined,
   RightOutlined,
 } from '@ant-design/icons'
-import { api, type SuggestedComposeDir } from '../api/client'
+import {
+  api,
+  type ComposeDirEntry,
+  type DeleteFileItem,
+  type SuggestedComposeDir,
+} from '../api/client'
 import { useI18n } from '../i18n'
 
 const SAFE_DIR_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
@@ -302,6 +309,11 @@ export default function ComposeSaveLocationBar({
   )
 }
 
+export interface ComposeFolderConfirmMeta {
+  cleanResiduals?: boolean
+  cleanVolumeNames?: string[]
+}
+
 export interface HostFolderPickerModalProps {
   open: boolean
   appKey?: string
@@ -312,7 +324,7 @@ export interface HostFolderPickerModalProps {
   suggestedDirs: SuggestedComposeDir[]
   initialFile?: string
   onClose: () => void
-  onConfirmFile: (fullFilePath: string) => void
+  onConfirmFile: (fullFilePath: string, meta?: ComposeFolderConfirmMeta) => void
 }
 
 export function HostFolderPickerModal({
@@ -368,7 +380,8 @@ function HostFolderPickerBody({
   onConfirmFile,
 }: Omit<HostFolderPickerModalProps, 'open'>) {
   const { token } = theme.useToken()
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
+  const listJoiner = locale === 'zh-CN' ? '、' : ', '
 
   const safeProjFolder = useMemo(() => {
     const clean = (projectName || '').trim()
@@ -390,6 +403,7 @@ function HostFolderPickerBody({
 
   const [curDir, setCurDir] = useState<string>(startDir)
   const [dirs, setDirs] = useState<string[]>([])
+  const [entriesMap, setEntriesMap] = useState<Record<string, ComposeDirEntry>>({})
   const [curWritable, setCurWritable] = useState<boolean>(true)
   const [homeDir, setHomeDir] = useState<string>('')
   const [loading, setLoading] = useState<boolean>(true)
@@ -406,48 +420,137 @@ function HostFolderPickerBody({
     targetFile: string
     kind: 'same' | 'other_stopped' | 'other_untracked'
     owner?: string
+    orphanVolumes: DeleteFileItem[]
+    selectedVolumes: string[]
   } | null>(null)
+  const [cleanTarget, setCleanTarget] = useState<{
+    dirPath: string
+    loading: boolean
+    submitting: boolean
+    orphanVolumes: DeleteFileItem[]
+    selectedVolumes: string[]
+  } | null>(null)
+
+  const loadSeqRef = useRef<number>(0)
+  const userNavigatedRef = useRef<boolean>(false)
 
   const loadDir = useCallback(
     async function fetchDir(targetPath: string, fallbackToRoot = false): Promise<void> {
+      const seq = ++loadSeqRef.current
       setLoading(true)
       setErrorNotice('')
       setOverwritePrompt(null)
+      setCleanTarget(null)
       try {
         const res = hostId
           ? await api.listHostDirs(hostId, targetPath)
           : await api.listAppComposeDirs(appKey || '', targetPath)
+        if (seq !== loadSeqRef.current) return
         setCurDir(normalizePosixDirClient(res.path))
         setDirs(res.dirs ?? [])
+        const nextMap: Record<string, ComposeDirEntry> = {}
+        for (const en of res.entries ?? []) {
+          if (en?.name) nextMap[en.name] = en
+        }
+        setEntriesMap(nextMap)
         setCurWritable(res.writable)
         if (res.homeDir) {
           setHomeDir(normalizePosixDirClient(res.homeDir))
         }
       } catch (e) {
+        if (seq !== loadSeqRef.current) return
         if (fallbackToRoot && targetPath !== '/') {
           await fetchDir('/', false)
           return
         }
         setErrorNotice((e as Error).message)
       } finally {
-        setLoading(false)
+        if (seq === loadSeqRef.current) {
+          setLoading(false)
+        }
       }
     },
     [appKey, hostId],
   )
 
   useEffect(() => {
+    if (userNavigatedRef.current) return
     void loadDir(startDir, true)
   }, [loadDir, startDir])
 
   const navigateTo = (nextPath: string) => {
+    userNavigatedRef.current = true
     const norm = normalizePosixDirClient(nextPath)
     setMkdirOpen(false)
     setMkdirName('')
     setUseProjSubfolder(false)
     setErrorNotice('')
     setOverwritePrompt(null)
+    setCleanTarget(null)
     void loadDir(norm, false)
+  }
+
+  const handleOpenCleanPanel = async (subName: string) => {
+    const targetSubDir = `${curDir === '/' ? '' : curDir}/${subName}`
+    setErrorNotice('')
+    setOverwritePrompt(null)
+    setMkdirOpen(false)
+    setCleanTarget({
+      dirPath: targetSubDir,
+      loading: true,
+      submitting: false,
+      orphanVolumes: [],
+      selectedVolumes: [],
+    })
+    try {
+      const res = hostId
+        ? await api.checkHostComposeDir(hostId, subName, targetSubDir, '')
+        : await api.checkAppComposeDir(appKey || '', targetSubDir, '')
+      const vols = res.orphanVolumes ?? []
+      const defaults = vols.filter((v) => !v.protected && v.defaultSelect).map((v) => v.path)
+      setCleanTarget((prev) =>
+        prev && prev.dirPath === targetSubDir
+          ? {
+              ...prev,
+              loading: false,
+              orphanVolumes: vols,
+              selectedVolumes: defaults,
+            }
+          : prev,
+      )
+    } catch {
+      setCleanTarget((prev) =>
+        prev && prev.dirPath === targetSubDir ? { ...prev, loading: false } : prev,
+      )
+    }
+  }
+
+  const handleConfirmCleanDir = async () => {
+    if (!cleanTarget) return
+    const { dirPath, selectedVolumes } = cleanTarget
+    setCleanTarget((prev) => (prev ? { ...prev, submitting: true } : prev))
+    setErrorNotice('')
+    try {
+      const res = hostId
+        ? await api.cleanHostComposeDir(hostId, dirPath, selectedVolumes)
+        : await api.cleanAppComposeDir(appKey || '', dirPath, selectedVolumes)
+      const failed = res.result?.failedFiles ?? []
+      if (failed.length > 0) {
+        message.warning(
+          t.composeSaveLocation.cleanDirPartialMsg.replace(
+            '{reason}',
+            failed.map((f) => `${f.path}: ${f.reason}`).join('; '),
+          ),
+        )
+      } else {
+        message.success(t.composeSaveLocation.cleanDirSuccessMsg.replace('{path}', dirPath))
+      }
+      setCleanTarget(null)
+      await loadDir(curDir, false)
+    } catch (e) {
+      setErrorNotice((e as Error).message)
+      setCleanTarget((prev) => (prev ? { ...prev, submitting: false } : prev))
+    }
   }
 
   const quickJumpItems = useMemo(() => {
@@ -549,10 +652,15 @@ function HostFolderPickerBody({
         res.existKind === 'other_stopped' ||
         res.existKind === 'other_untracked'
       ) {
+        const vols = res.orphanVolumes ?? []
+        const defaults = vols.filter((v) => !v.protected && v.defaultSelect).map((v) => v.path)
+        setCleanTarget(null)
         setOverwritePrompt({
           targetFile: res.targetFile,
           kind: res.existKind,
           owner: res.owner,
+          orphanVolumes: vols,
+          selectedVolumes: defaults,
         })
         return
       }
@@ -804,15 +912,22 @@ function HostFolderPickerBody({
           ) : (
             dirs.map((name, idx) => {
               const full = `${curDir === '/' ? '' : curDir}/${name}`
+              const entry = entriesMap[name]
+              const hasResidual = Boolean(
+                entry && !entry.inUseBy && (entry.hasCompose || entry.hasEnv),
+              )
+              const isCleanActive = cleanTarget?.dirPath === full
               return (
                 <Flex
                   key={full}
                   align="center"
                   justify="space-between"
+                  gap={8}
                   onClick={() => navigateTo(full)}
                   style={{
                     padding: '8px 12px',
                     cursor: 'pointer',
+                    backgroundColor: isCleanActive ? token.colorWarningBg : 'transparent',
                     borderBottom:
                       idx < dirs.length - 1
                         ? `1px solid ${token.colorSplit}`
@@ -820,15 +935,22 @@ function HostFolderPickerBody({
                     transition: 'background-color 0.12s ease',
                   }}
                   onMouseEnter={(e) => {
-                    e.currentTarget.style.backgroundColor = token.colorFillAlter
+                    if (!isCleanActive) {
+                      e.currentTarget.style.backgroundColor = token.colorFillAlter
+                    }
                   }}
                   onMouseLeave={(e) => {
-                    e.currentTarget.style.backgroundColor = 'transparent'
+                    if (!isCleanActive) {
+                      e.currentTarget.style.backgroundColor = 'transparent'
+                    }
                   }}
                 >
-                  <Flex align="center" gap={8} style={{ minWidth: 0 }}>
+                  <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
                     <FolderOutlined
-                      style={{ color: token.colorPrimary, flexShrink: 0 }}
+                      style={{
+                        color: hasResidual ? token.colorWarning : token.colorPrimary,
+                        flexShrink: 0,
+                      }}
                     />
                     <Typography.Text
                       ellipsis
@@ -836,10 +958,49 @@ function HostFolderPickerBody({
                     >
                       {name}
                     </Typography.Text>
+                    {hasResidual && (
+                      <Tag
+                        color="warning"
+                        variant="filled"
+                        style={{ margin: 0, fontSize: 11, lineHeight: '18px', flexShrink: 0 }}
+                      >
+                        {t.composeSaveLocation.residualBadge}
+                      </Tag>
+                    )}
                   </Flex>
-                  <RightOutlined
-                    style={{ fontSize: 10, color: token.colorTextQuaternary }}
-                  />
+
+                  <Flex align="center" gap={8} style={{ flexShrink: 0 }}>
+                    {entry?.inUseBy ? (
+                      <Typography.Text
+                        type="secondary"
+                        ellipsis={{ tooltip: entry.inUseBy }}
+                        style={{ fontSize: 11.5, maxWidth: 160 }}
+                      >
+                        {(entry.inUseState === 'stopped'
+                          ? t.composeSaveLocation.inUseStoppedPrefix
+                          : t.composeSaveLocation.inUseRunningPrefix) + entry.inUseBy}
+                      </Typography.Text>
+                    ) : (
+                      entry?.canDelete && (
+                        <Button
+                          type="link"
+                          danger
+                          size="small"
+                          icon={<DeleteOutlined />}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleOpenCleanPanel(name)
+                          }}
+                          style={{ padding: '0 4px', height: 22, fontSize: 12 }}
+                        >
+                          {t.composeSaveLocation.cleanDirActionBtn}
+                        </Button>
+                      )
+                    )}
+                    <RightOutlined
+                      style={{ fontSize: 10, color: token.colorTextQuaternary }}
+                    />
+                  </Flex>
                 </Flex>
               )
             })
@@ -873,51 +1034,305 @@ function HostFolderPickerBody({
             </Checkbox>
           )}
 
-          {overwritePrompt ? (
+          {cleanTarget ? (
             <Flex
-              wrap="wrap"
-              align="center"
-              justify="space-between"
+              vertical
               gap={8}
               style={{
-                padding: '6px 10px',
+                padding: '10px 12px',
                 borderRadius: token.borderRadius,
-                border: `1px solid ${token.colorWarning}`,
+                border: `1px solid ${token.colorErrorBorder}`,
                 background: token.colorBgContainer,
               }}
             >
-              <Typography.Text style={{ fontSize: 12 }}>
-                {overwritePrompt.kind === 'other_stopped' ? (
-                  <>
-                    {t.composeSaveLocation.promptOverwriteStoppedBefore}
-                    <Typography.Text code style={{ fontSize: 12 }}>
-                      {overwritePrompt.owner}
+              <div>
+                <Typography.Text strong style={{ fontSize: 12.5, color: token.colorError }}>
+                  {t.composeSaveLocation.cleanDirConfirmTitle.replace(
+                    '{path}',
+                    cleanTarget.dirPath,
+                  )}
+                </Typography.Text>
+                <Typography.Text
+                  type="secondary"
+                  style={{ display: 'block', fontSize: 12, marginTop: 2 }}
+                >
+                  {t.composeSaveLocation.cleanDirConfirmDesc}
+                </Typography.Text>
+              </div>
+
+              {cleanTarget.loading ? (
+                <Flex align="center" gap={8} style={{ padding: '4px 0' }}>
+                  <Spin size="small" />
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {t.deleteModal.loadingPreview}
+                  </Typography.Text>
+                </Flex>
+              ) : (
+                cleanTarget.orphanVolumes.length > 0 && (
+                  <div>
+                    <Typography.Text
+                      type="secondary"
+                      style={{ fontSize: 12, display: 'block', marginBottom: 4 }}
+                    >
+                      {t.composeSaveLocation.cleanDirVolumesLabel}
                     </Typography.Text>
-                    {t.composeSaveLocation.promptOverwriteStoppedAfter}
-                  </>
-                ) : overwritePrompt.kind === 'same' ? (
-                  t.composeSaveLocation.promptOverwriteSame
-                ) : (
-                  t.composeSaveLocation.promptOverwriteOther
-                )}
-              </Typography.Text>
-              <Flex align="center" gap={8}>
+                    <Flex
+                      vertical
+                      gap={4}
+                      style={{
+                        maxHeight: 116,
+                        overflowY: 'auto',
+                        padding: '6px 8px',
+                        borderRadius: token.borderRadiusSM,
+                        background: token.colorFillAlter,
+                      }}
+                    >
+                      {cleanTarget.orphanVolumes.map((vol) => {
+                        const checked =
+                          !vol.protected && cleanTarget.selectedVolumes.includes(vol.path)
+                        const refSuffix =
+                          vol.protected && (vol.referencedBy?.length ?? 0) > 0
+                            ? t.composeSaveLocation.cleanDirVolumeRefSuffix.replace(
+                                '{names}',
+                                (vol.referencedBy ?? []).join(listJoiner),
+                              )
+                            : ''
+                        return (
+                          <Checkbox
+                            key={vol.id}
+                            checked={checked}
+                            disabled={vol.protected || cleanTarget.submitting}
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked
+                              setCleanTarget((prev) => {
+                                if (!prev) return prev
+                                const next = nextChecked
+                                  ? Array.from(new Set([...prev.selectedVolumes, vol.path]))
+                                  : prev.selectedVolumes.filter((v) => v !== vol.path)
+                                return { ...prev, selectedVolumes: next }
+                              })
+                            }}
+                            style={{ fontSize: 12 }}
+                          >
+                            <Tag
+                              variant="filled"
+                              color={vol.reason === 'external_bind' ? 'warning' : 'orange'}
+                              style={{ marginInlineEnd: 6, fontSize: 11 }}
+                            >
+                              {vol.reason === 'external_bind'
+                                ? t.deleteModal.kindExternalVolume
+                                : t.deleteModal.kindVolume}
+                            </Tag>
+                            <span style={{ fontFamily: token.fontFamilyCode }}>{vol.path}</span>
+                            {vol.target && (
+                              <span style={{ color: token.colorTextTertiary }}>
+                                {' '}
+                                → {vol.target}
+                              </span>
+                            )}
+                            {refSuffix && (
+                              <span style={{ color: token.colorWarning }}>{refSuffix}</span>
+                            )}
+                          </Checkbox>
+                        )
+                      })}
+                    </Flex>
+                  </div>
+                )
+              )}
+
+              {errorNotice && (
+                <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                  {errorNotice}
+                </Typography.Text>
+              )}
+
+              <Flex justify="flex-end" gap={8}>
                 <Button
                   size="small"
-                  onClick={() => setOverwritePrompt(null)}
+                  disabled={cleanTarget.submitting}
+                  onClick={() => {
+                    setCleanTarget(null)
+                    setErrorNotice('')
+                  }}
                 >
                   {t.composeSaveLocation.cancelBtn}
                 </Button>
                 <Button
                   size="small"
                   type="primary"
-                  style={{ background: token.colorWarning, borderColor: token.colorWarning }}
-                  onClick={() => onConfirmFile(overwritePrompt.targetFile)}
+                  danger
+                  loading={cleanTarget.submitting}
+                  disabled={cleanTarget.loading}
+                  onClick={() => {
+                    void handleConfirmCleanDir()
+                  }}
                 >
-                  {t.composeSaveLocation.confirmOverwriteBtn}
+                  {t.composeSaveLocation.cleanDirConfirmBtn}
                 </Button>
               </Flex>
             </Flex>
+          ) : overwritePrompt ? (
+            Boolean(hostId) &&
+            (overwritePrompt.kind === 'same' || overwritePrompt.kind === 'other_untracked') ? (
+              <Flex
+                vertical
+                gap={8}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: token.borderRadius,
+                  border: `1px solid ${token.colorWarning}`,
+                  background: token.colorBgContainer,
+                }}
+              >
+                <Typography.Text style={{ fontSize: 12.5 }}>
+                  {t.composeSaveLocation.reinstallResidualDesc.replace(
+                    '{volHint}',
+                    overwritePrompt.orphanVolumes.length > 0
+                      ? t.composeSaveLocation.reinstallResidualVolHint.replace(
+                          '{n}',
+                          String(overwritePrompt.orphanVolumes.length),
+                        )
+                      : '',
+                  )}
+                </Typography.Text>
+
+                {overwritePrompt.orphanVolumes.length > 0 && (
+                  <Flex
+                    vertical
+                    gap={4}
+                    style={{
+                      maxHeight: 110,
+                      overflowY: 'auto',
+                      padding: '6px 8px',
+                      borderRadius: token.borderRadiusSM,
+                      background: token.colorFillAlter,
+                    }}
+                  >
+                    {overwritePrompt.orphanVolumes.map((vol) => {
+                      const checked =
+                        !vol.protected && overwritePrompt.selectedVolumes.includes(vol.path)
+                      const refSuffix =
+                        vol.protected && (vol.referencedBy?.length ?? 0) > 0
+                          ? t.composeSaveLocation.cleanDirVolumeRefSuffix.replace(
+                              '{names}',
+                              (vol.referencedBy ?? []).join(listJoiner),
+                            )
+                          : ''
+                      return (
+                        <Checkbox
+                          key={vol.id}
+                          checked={checked}
+                          disabled={vol.protected}
+                          onChange={(e) => {
+                            const nextChecked = e.target.checked
+                            setOverwritePrompt((prev) => {
+                              if (!prev) return prev
+                              const next = nextChecked
+                                ? Array.from(new Set([...prev.selectedVolumes, vol.path]))
+                                : prev.selectedVolumes.filter((v) => v !== vol.path)
+                              return { ...prev, selectedVolumes: next }
+                            })
+                          }}
+                          style={{ fontSize: 12 }}
+                        >
+                          <Tag
+                            variant="filled"
+                            color={vol.reason === 'external_bind' ? 'warning' : 'orange'}
+                            style={{ marginInlineEnd: 6, fontSize: 11 }}
+                          >
+                            {vol.reason === 'external_bind'
+                              ? t.deleteModal.kindExternalVolume
+                              : t.deleteModal.kindVolume}
+                          </Tag>
+                          <span style={{ fontFamily: token.fontFamilyCode }}>{vol.path}</span>
+                          {vol.target && (
+                            <span style={{ color: token.colorTextTertiary }}> → {vol.target}</span>
+                          )}
+                          {refSuffix && (
+                            <span style={{ color: token.colorWarning }}>{refSuffix}</span>
+                          )}
+                        </Checkbox>
+                      )
+                    })}
+                  </Flex>
+                )}
+
+                <Flex wrap="wrap" justify="flex-end" gap={8}>
+                  <Button size="small" onClick={() => setOverwritePrompt(null)}>
+                    {t.composeSaveLocation.cancelBtn}
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={() =>
+                      onConfirmFile(overwritePrompt.targetFile, {
+                        cleanResiduals: false,
+                        cleanVolumeNames: [],
+                      })
+                    }
+                  >
+                    {t.composeSaveLocation.reinstallOverwriteBtn}
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    onClick={() =>
+                      onConfirmFile(overwritePrompt.targetFile, {
+                        cleanResiduals: true,
+                        cleanVolumeNames: overwritePrompt.selectedVolumes,
+                      })
+                    }
+                  >
+                    {t.composeSaveLocation.reinstallCleanBtn}
+                  </Button>
+                </Flex>
+              </Flex>
+            ) : (
+              <Flex
+                wrap="wrap"
+                align="center"
+                justify="space-between"
+                gap={8}
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: token.borderRadius,
+                  border: `1px solid ${token.colorWarning}`,
+                  background: token.colorBgContainer,
+                }}
+              >
+                <Typography.Text style={{ fontSize: 12 }}>
+                  {overwritePrompt.kind === 'other_stopped' ? (
+                    <>
+                      {t.composeSaveLocation.promptOverwriteStoppedBefore}
+                      <Typography.Text code style={{ fontSize: 12 }}>
+                        {overwritePrompt.owner}
+                      </Typography.Text>
+                      {t.composeSaveLocation.promptOverwriteStoppedAfter}
+                    </>
+                  ) : overwritePrompt.kind === 'same' ? (
+                    t.composeSaveLocation.promptOverwriteSame
+                  ) : (
+                    t.composeSaveLocation.promptOverwriteOther
+                  )}
+                </Typography.Text>
+                <Flex align="center" gap={8}>
+                  <Button
+                    size="small"
+                    onClick={() => setOverwritePrompt(null)}
+                  >
+                    {t.composeSaveLocation.cancelBtn}
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    style={{ background: token.colorWarning, borderColor: token.colorWarning }}
+                    onClick={() => onConfirmFile(overwritePrompt.targetFile)}
+                  >
+                    {t.composeSaveLocation.confirmOverwriteBtn}
+                  </Button>
+                </Flex>
+              </Flex>
+            )
           ) : (
             <Flex align="center" justify="space-between" gap={12}>
               <div style={{ minWidth: 0, flex: 1 }}>

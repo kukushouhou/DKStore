@@ -112,7 +112,25 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 
 	// 2. 删除用户明确勾选并经二次确认的 Docker 数据卷与宿主机路径
 	if len(selectedSet) > 0 {
-		var hostPaths []string
+		type pendingHostPath struct {
+			id   string
+			kind platform.DeleteFileKind
+			path string
+		}
+		var pendingPaths []pendingHostPath
+		pathMeta := make(map[string]pendingHostPath)
+		addPendingPath := func(id string, kind platform.DeleteFileKind, p string) {
+			np := platform.NormalizeHostPath(p)
+			if np == "" || platform.IsProtectedHostPath(np) {
+				return
+			}
+			entry := pendingHostPath{id: id, kind: kind, path: np}
+			pendingPaths = append(pendingPaths, entry)
+			if _, exists := pathMeta[np]; !exists {
+				pathMeta[np] = entry
+			}
+		}
+
 		for _, item := range plan.preview.Files {
 			if item.Protected || !selectedSet[item.ID] {
 				continue
@@ -121,22 +139,35 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 			case platform.DeleteFileVolume:
 				resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(item.Path)+"?force=1", nil, nil)
 				if err != nil {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("volume %s: %v", item.Path, err))
+					reason := i18n.DetailOf(err)
+					res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+						ID:     item.ID,
+						Kind:   platform.DeleteFileVolume,
+						Path:   item.Path,
+						Reason: reason,
+					})
+					res.Warnings = append(res.Warnings, fmt.Sprintf("volume %s: %s", item.Path, reason))
 					continue
 				}
 				status := resp.StatusCode
 				body := readBodyString(resp.Body)
 				_ = resp.Body.Close()
 				if status >= 300 && status != http.StatusNotFound {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("volume %s: HTTP %d %s", item.Path, status, body))
+					reason := fmt.Sprintf("HTTP %d %s", status, strings.TrimSpace(body))
+					res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+						ID:     item.ID,
+						Kind:   platform.DeleteFileVolume,
+						Path:   item.Path,
+						Reason: reason,
+					})
+					res.Warnings = append(res.Warnings, fmt.Sprintf("volume %s: %s", item.Path, reason))
 					continue
 				}
 				res.RemovedFiles++
 
 			case platform.DeleteFileProjectDir:
 				if strings.HasPrefix(item.ID, "project_file:") {
-					hostPaths = append(hostPaths, item.Path)
-					res.RemovedFiles++
+					addPendingPath(item.ID, platform.DeleteFileProjectDir, item.Path)
 					continue
 				}
 				// 若用户勾选了项目目录，但特意取消了项目目录内某个子挂载目录，则仅删除编排配置文件以保护未勾选的子目录数据
@@ -150,28 +181,61 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 				}
 				if hasUncheckedChild {
 					for _, cf := range plan.resolvedCfgPaths {
-						if !platform.IsProtectedHostPath(cf) {
-							hostPaths = append(hostPaths, cf)
-						}
+						addPendingPath("project_file:"+cf, platform.DeleteFileProjectDir, cf)
 					}
 				} else {
-					hostPaths = append(hostPaths, item.Path)
+					addPendingPath(item.ID, platform.DeleteFileProjectDir, item.Path)
 				}
-				res.RemovedFiles++
 
 			case platform.DeleteFileBindMount:
-				hostPaths = append(hostPaths, item.Path)
-				res.RemovedFiles++
+				addPendingPath(item.ID, platform.DeleteFileBindMount, item.Path)
 			}
 		}
 
-		dedupPaths := dedupHostPathsForRemoval(hostPaths)
+		rawPaths := make([]string, 0, len(pendingPaths))
+		for _, pp := range pendingPaths {
+			rawPaths = append(rawPaths, pp.path)
+		}
+		dedupPaths := dedupHostPathsForRemoval(rawPaths)
 		if len(dedupPaths) > 0 {
 			cleanTr, ok := a.tr.(transport.CleanupTransport)
 			if !ok {
+				reason := i18n.EngineDetail(i18n.MsgDeleteUnsupported)
+				for _, dp := range dedupPaths {
+					meta := pathMeta[dp]
+					if meta.kind == "" {
+						meta.kind = platform.DeleteFileProjectDir
+					}
+					res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+						ID:     meta.id,
+						Kind:   meta.kind,
+						Path:   dp,
+						Reason: reason,
+					})
+				}
 				res.Warnings = append(res.Warnings, i18n.EngineMessage(i18n.ZhCN, i18n.MsgDeleteUnsupported))
-			} else if err := cleanTr.RemoveHostPaths(ctx, dedupPaths); err != nil {
-				return nil, err
+			} else if err := cleanTr.RemoveHostPaths(ctx, dedupPaths); err == nil {
+				res.RemovedFiles += len(dedupPaths)
+			} else {
+				// 批量删除出错时逐项重试，确保未受阻的路径完成清理并精确回报失败项
+				for _, dp := range dedupPaths {
+					if singleErr := cleanTr.RemoveHostPaths(ctx, []string{dp}); singleErr == nil {
+						res.RemovedFiles++
+					} else {
+						meta := pathMeta[dp]
+						if meta.kind == "" {
+							meta.kind = platform.DeleteFileProjectDir
+						}
+						reason := i18n.DetailOf(singleErr)
+						res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+							ID:     meta.id,
+							Kind:   meta.kind,
+							Path:   dp,
+							Reason: reason,
+						})
+						res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s", dp, reason))
+					}
+				}
 			}
 		}
 	}
@@ -322,7 +386,13 @@ func (a *Adapter) inspectDeletePlan(
 	}
 	putFile := func(item platform.DeleteFileItem) {
 		if existing, ok := fileMap[item.ID]; ok {
-			if item.DefaultSelect && !existing.Protected {
+			if existing.Target == "" && item.Target != "" {
+				existing.Target = item.Target
+			}
+			if item.Reason == "external_bind" && existing.Kind == platform.DeleteFileVolume && !existing.Protected {
+				existing.DefaultSelect = false
+				existing.Reason = "external_bind"
+			} else if item.DefaultSelect && !existing.Protected && !(existing.Kind == platform.DeleteFileVolume && existing.Reason == "external_bind") {
 				existing.DefaultSelect = true
 				existing.Reason = ""
 			}
@@ -475,6 +545,8 @@ func (a *Adapter) inspectDeletePlan(
 	cleanWorkDir := platform.NormalizeHostPath(workDir)
 
 	var resolvedCfgPaths []string
+	var composeYAMLBlobs [][]byte
+	envVars := make(map[string]string)
 	if isProject {
 		seenCfg := make(map[string]bool)
 		addCfg := func(p string) {
@@ -484,37 +556,47 @@ func (a *Adapter) inspectDeletePlan(
 				resolvedCfgPaths = append(resolvedCfgPaths, np)
 			}
 		}
-		for _, cf := range cfgFiles {
-			full := resolvePath(cleanWorkDir, cf)
-			if b, err := a.tr.ReadFile(ctx, full); err == nil {
-				addCfg(full)
-				for _, img := range parseComposeImages(b, nil) {
-					addImage(img)
-				}
-			}
-		}
-		if len(resolvedCfgPaths) == 0 && cleanWorkDir != "" {
-			for _, alt := range []string{"compose.yaml", "docker-compose.yml", "docker-compose.yaml", "compose.yml"} {
-				full := resolvePath(cleanWorkDir, alt)
-				if b, err := a.tr.ReadFile(ctx, full); err == nil {
-					addCfg(full)
-					for _, img := range parseComposeImages(b, nil) {
-						addImage(img)
-					}
-					break
-				}
-			}
-		}
 		for _, ef := range envFiles {
 			full := resolvePath(cleanWorkDir, ef)
-			if _, err := a.tr.ReadFile(ctx, full); err == nil {
+			if eb, err := a.tr.ReadFile(ctx, full); err == nil {
 				addCfg(full)
+				for k, v := range ParseDotEnv(eb) {
+					envVars[k] = v
+				}
 			}
 		}
 		if cleanWorkDir != "" {
 			dotEnv := resolvePath(cleanWorkDir, ".env")
-			if _, err := a.tr.ReadFile(ctx, dotEnv); err == nil {
+			if eb, err := a.tr.ReadFile(ctx, dotEnv); err == nil {
 				addCfg(dotEnv)
+				for k, v := range ParseDotEnv(eb) {
+					if _, exists := envVars[k]; !exists {
+						envVars[k] = v
+					}
+				}
+			}
+		}
+		for _, cf := range cfgFiles {
+			full := resolvePath(cleanWorkDir, cf)
+			if b, err := a.tr.ReadFile(ctx, full); err == nil {
+				addCfg(full)
+				composeYAMLBlobs = append(composeYAMLBlobs, b)
+				for _, img := range parseComposeImages(b, envVars) {
+					addImage(img)
+				}
+			}
+		}
+		if len(composeYAMLBlobs) == 0 && cleanWorkDir != "" {
+			for _, alt := range []string{"compose.yaml", "docker-compose.yml", "docker-compose.yaml", "compose.yml"} {
+				full := resolvePath(cleanWorkDir, alt)
+				if b, err := a.tr.ReadFile(ctx, full); err == nil {
+					addCfg(full)
+					composeYAMLBlobs = append(composeYAMLBlobs, b)
+					for _, img := range parseComposeImages(b, envVars) {
+						addImage(img)
+					}
+					break
+				}
 			}
 		}
 
@@ -522,11 +604,12 @@ func (a *Adapter) inspectDeletePlan(
 			if platform.IsProtectedHostPath(cleanWorkDir) {
 				for _, cf := range resolvedCfgPaths {
 					if !platform.IsProtectedHostPath(cf) {
+						tgt := filepath.Base(cf)
 						putFile(platform.DeleteFileItem{
 							ID:            "project_file:" + cf,
 							Kind:          platform.DeleteFileProjectDir,
 							Path:          cf,
-							Target:        "compose.yaml",
+							Target:        tgt,
 							DefaultSelect: true,
 							Protected:     false,
 						})
@@ -541,6 +624,19 @@ func (a *Adapter) inspectDeletePlan(
 					DefaultSelect: true,
 					Protected:     false,
 				})
+				// 若用户指定了位于项目目录外部的自定义 .env 或附加配置文件，单独列出供一并清理
+				for _, cf := range resolvedCfgPaths {
+					if !platform.IsSubPathOrSame(cleanWorkDir, cf) && !platform.IsProtectedHostPath(cf) {
+						putFile(platform.DeleteFileItem{
+							ID:            "project_file:" + cf,
+							Kind:          platform.DeleteFileProjectDir,
+							Path:          cf,
+							Target:        filepath.Base(cf),
+							DefaultSelect: true,
+							Protected:     false,
+						})
+					}
+				}
 			}
 		} else {
 			for _, cf := range resolvedCfgPaths {
@@ -549,11 +645,40 @@ func (a *Adapter) inspectDeletePlan(
 						ID:            "project_file:" + cf,
 						Kind:          platform.DeleteFileProjectDir,
 						Path:          cf,
-						Target:        "compose.yaml",
+						Target:        filepath.Base(cf),
 						DefaultSelect: true,
 						Protected:     false,
 					})
 				}
+			}
+		}
+
+		// 补充 Compose YAML 中声明的命名数据卷与绑定目录（兼容部分服务容器已停止/尚未创建的场景）
+		for _, yb := range composeYAMLBlobs {
+			declVols, declBinds, _ := ParseComposeDeclaredResources(yb, cleanWorkDir, projName, envVars)
+			for _, dv := range declVols {
+				defaultSel := !dv.External
+				reason := ""
+				if dv.External {
+					reason = "external_bind"
+				}
+				putFile(platform.DeleteFileItem{
+					ID:            "volume:" + dv.VolumeName,
+					Kind:          platform.DeleteFileVolume,
+					Path:          dv.VolumeName,
+					Target:        dv.Target,
+					DefaultSelect: defaultSel,
+					Protected:     false,
+					Reason:        reason,
+				})
+			}
+			for _, db := range declBinds {
+				collectedMounts = append(collectedMounts, rawMountItem{
+					typ: "bind",
+					src: db.HostPath,
+					dst: db.Target,
+					rw:  !db.ReadOnly,
+				})
 			}
 		}
 	}
@@ -947,7 +1072,13 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 	}
 	putFile := func(item platform.DeleteFileItem) {
 		if existing, ok := fileMap[item.ID]; ok {
-			if item.DefaultSelect && !existing.Protected {
+			if existing.Target == "" && item.Target != "" {
+				existing.Target = item.Target
+			}
+			if item.Reason == "external_bind" && existing.Kind == platform.DeleteFileVolume && !existing.Protected {
+				existing.DefaultSelect = false
+				existing.Reason = "external_bind"
+			} else if item.DefaultSelect && !existing.Protected && !(existing.Kind == platform.DeleteFileVolume && existing.Reason == "external_bind") {
 				existing.DefaultSelect = true
 				existing.Reason = ""
 			}

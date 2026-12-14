@@ -332,6 +332,43 @@ func (s *Server) handleCheckHostComposeDir(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleCleanComposeDir(w http.ResponseWriter, r *http.Request) {
+	lang := s.langOf(r)
+	if s.d.Updater == nil {
+		writeError(w, lang, http.StatusInternalServerError, "updater_unavailable", "")
+		return
+	}
+	hostID := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		HostID      string   `json:"hostId"`
+		AppKey      string   `json:"appKey"`
+		Key         string   `json:"key"`
+		Path        string   `json:"path"`
+		VolumeNames []string `json:"volumeNames"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if hostID == "" {
+		hostID = strings.TrimSpace(body.HostID)
+	}
+	appKey := strings.TrimSpace(body.AppKey)
+	if appKey == "" {
+		appKey = strings.TrimSpace(body.Key)
+	}
+	if strings.TrimSpace(body.Path) == "" {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", "missing path")
+		return
+	}
+	res, err := s.d.Updater.CleanHostComposeDir(r.Context(), hostID, appKey, body.Path, body.VolumeNames, lang)
+	if err != nil {
+		writeError(w, lang, http.StatusBadRequest, "bad_request", i18n.LocalizeError(lang, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
 func (s *Server) handleUploadHostFile(w http.ResponseWriter, r *http.Request) {
 	lang := s.langOf(r)
 	if s.d.Updater == nil {

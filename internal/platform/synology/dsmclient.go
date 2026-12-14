@@ -626,7 +626,9 @@ type dsmContainerDetailed struct {
 	Mounts []struct {
 		Type        string `json:"Type"`
 		Name        string `json:"Name"`
+		Source      string `json:"Source"`
 		Destination string `json:"Destination"`
+		RW          *bool  `json:"RW"`
 	} `json:"Mounts"`
 	HostConfig      map[string]any `json:"HostConfig"`
 	NetworkSettings struct {
@@ -1218,6 +1220,23 @@ func (c *dsmClient) UpgradeByRepository(ctx context.Context, repository string) 
 			}
 		}
 	}
+}
+
+// GetContainerDetails 读取单个容器的 DSM profile 与底层 Docker Engine details（含 Mounts 命名卷与绑定目录）。
+func (c *dsmClient) GetContainerDetails(ctx context.Context, name string) (profile map[string]any, details dsmContainerDetailed, err error) {
+	var data struct {
+		Profile map[string]any       `json:"profile"`
+		Details dsmContainerDetailed `json:"details"`
+	}
+	if err := c.call(ctx, "SYNO.Docker.Container", "1", "get", map[string]string{
+		"name": jsonParam(name),
+	}, &data); err != nil {
+		return nil, dsmContainerDetailed{}, err
+	}
+	if data.Profile != nil {
+		normalizeProfilePortBindings(data.Profile)
+	}
+	return data.Profile, data.Details, nil
 }
 
 // GetContainerProfile 读取单个容器的 DSM profile 配置及当前运行状态。

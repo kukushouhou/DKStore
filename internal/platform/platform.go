@@ -346,20 +346,40 @@ type ProjectComposeInspection struct {
 	ExtraFileServices []string              `json:"extraFileServices,omitempty"`
 }
 
-// ComposeHostDirList 描述远程或本机文件夹浏览器的单级目录返回体。
-type ComposeHostDirList struct {
-	Path     string   `json:"path"`
-	Dirs     []string `json:"dirs"`
-	Writable bool     `json:"writable"`
-	HomeDir  string   `json:"homeDir,omitempty"`
+// ComposeDirEntry 描述文件夹选择器中单个子文件夹的容器占用与残留配置摘要。
+type ComposeDirEntry struct {
+	Name       string `json:"name"`
+	InUseBy    string `json:"inUseBy,omitempty"`
+	InUseState string `json:"inUseState,omitempty"` // running | stopped
+	CanDelete  bool   `json:"canDelete"`
+	HasCompose bool   `json:"hasCompose,omitempty"`
+	HasEnv     bool   `json:"hasEnv,omitempty"`
 }
 
-// ComposeDirCheckResult 描述用户在文件夹选择器点击「确定选择」时的权限与同名配置归属核验结果。
+// ComposeHostDirList 描述远程或本机文件夹浏览器的单级目录返回体。
+type ComposeHostDirList struct {
+	Path     string            `json:"path"`
+	Dirs     []string          `json:"dirs"`
+	Entries  []ComposeDirEntry `json:"entries,omitempty"`
+	Writable bool              `json:"writable"`
+	HomeDir  string            `json:"homeDir,omitempty"`
+}
+
+// ComposeDirCheckResult 描述用户在文件夹选择器点击「确定选择」或「清理目录」时的权限、归属与残留卷核验结果。
 type ComposeDirCheckResult struct {
-	TargetFile string `json:"targetFile"`
-	Writable   bool   `json:"writable"`
-	ExistKind  string `json:"existKind"` // none | same | other_stopped | other_running | other_untracked
-	Owner      string `json:"owner,omitempty"`
+	TargetFile    string           `json:"targetFile"`
+	Writable      bool             `json:"writable"`
+	ExistKind     string           `json:"existKind"` // none | same | other_stopped | other_running | other_untracked
+	Owner         string           `json:"owner,omitempty"`
+	HasCompose    bool             `json:"hasCompose,omitempty"`
+	HasEnv        bool             `json:"hasEnv,omitempty"`
+	OrphanVolumes []DeleteFileItem `json:"orphanVolumes,omitempty"`
+}
+
+// HostDirCleanupAdapter 扩展 Adapter，提供闲置残留项目目录及其关联命名数据卷的安全清理能力。
+type HostDirCleanupAdapter interface {
+	Adapter
+	CleanHostResidualDir(ctx context.Context, dirPath string, volumeNames []string) (*DeleteAppResult, error)
 }
 
 // ComposeLocationAdapter 扩展 Adapter，提供原配置文件缺失/无权时的反推预检、远端目录浏览、安全建目录与同名归属核验。
@@ -415,13 +435,22 @@ type DeleteAppRequest struct {
 	FileIDs      []string
 }
 
+// DeleteFailedItem 记录单个未能完成清理的关联路径或数据卷项及失败原因。
+type DeleteFailedItem struct {
+	ID     string         `json:"id,omitempty"`
+	Kind   DeleteFileKind `json:"kind"`
+	Path   string         `json:"path"`
+	Reason string         `json:"reason"`
+}
+
 // DeleteAppResult 汇总删除容器/项目及清理镜像、关联文件的执行结果。
 type DeleteAppResult struct {
-	RemovedContainers int      `json:"removedContainers"`
-	RemovedImages     int      `json:"removedImages"`
-	SkippedImages     []string `json:"skippedImages,omitempty"`
-	RemovedFiles      int      `json:"removedFiles"`
-	Warnings          []string `json:"warnings,omitempty"`
+	RemovedContainers int                `json:"removedContainers"`
+	RemovedImages     int                `json:"removedImages"`
+	SkippedImages     []string           `json:"skippedImages,omitempty"`
+	RemovedFiles      int                `json:"removedFiles"`
+	FailedFiles       []DeleteFailedItem `json:"failedFiles,omitempty"`
+	Warnings          []string           `json:"warnings,omitempty"`
 }
 
 // AppDeleteAdapter 扩展 Adapter，提供独立容器与整项目的删除预览及执行能力。
@@ -597,15 +626,17 @@ type DirCheckItem struct {
 
 // CreateProjectRequest 是新建 Compose 项目的输入参数。
 type CreateProjectRequest struct {
-	ProjectName   string
-	ComposePath   string
-	Content       string
-	EnvPath       string
-	EnvContent    *string
-	RegistryAuths map[string]string
-	StartAfter    bool
-	LayerSizes    map[string]int64
-	MirrorPairs   []MirrorPair
+	ProjectName      string
+	ComposePath      string
+	Content          string
+	EnvPath          string
+	EnvContent       *string
+	CleanResiduals   bool
+	CleanVolumeNames []string
+	RegistryAuths    map[string]string
+	StartAfter       bool
+	LayerSizes       map[string]int64
+	MirrorPairs      []MirrorPair
 }
 
 // CreateStandaloneRequest 是新建独立单容器的输入参数。

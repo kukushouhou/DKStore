@@ -13,11 +13,13 @@ import {
   message,
   theme,
 } from 'antd'
-import { ExclamationCircleFilled } from '@ant-design/icons'
+import { CheckCircleFilled, ExclamationCircleFilled, WarningFilled } from '@ant-design/icons'
 import {
   api,
   showApiError,
   type DeleteAppPreviewResponse,
+  type DeleteAppResult,
+  type DeleteFailedItem,
   type DeleteFileItem,
 } from '../api/client'
 import { useI18n } from '../i18n'
@@ -87,6 +89,7 @@ function DeleteAppModalBody({
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([])
   const [secondConfirmOpen, setSecondConfirmOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [partialResult, setPartialResult] = useState<DeleteAppResult | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -190,23 +193,27 @@ function DeleteAppModalBody({
         return
       }
 
-      await api.deleteApp({
+      const res = await api.deleteApp({
         appKey,
         deleteImages,
         fileIds: effectiveFileItems.map((f) => f.id),
       })
       setSecondConfirmOpen(false)
+      void queryClient.invalidateQueries({ queryKey: ['overview'] })
+      void queryClient.invalidateQueries({ queryKey: ['containers'] })
+      void queryClient.invalidateQueries({ queryKey: ['containers-fast'] })
+      void queryClient.invalidateQueries({ queryKey: ['containers-cached'] })
+      onDeleted?.()
+      if ((res.result?.failedFiles?.length ?? 0) > 0) {
+        setPartialResult(res.result)
+        return
+      }
       message.success(
         (isProject ? t.deleteModal.deletedProjectMsg : t.deleteModal.deletedContainerMsg).replace(
           '{name}',
           targetName,
         ),
       )
-      void queryClient.invalidateQueries({ queryKey: ['overview'] })
-      void queryClient.invalidateQueries({ queryKey: ['containers'] })
-      void queryClient.invalidateQueries({ queryKey: ['containers-fast'] })
-      void queryClient.invalidateQueries({ queryKey: ['containers-cached'] })
-      onDeleted?.()
       onClose()
     } catch (e) {
       showApiError(e)
@@ -232,16 +239,22 @@ function DeleteAppModalBody({
       )
     }
     if (item.kind === 'project_dir') {
+      const isSingleFile = item.id.startsWith('project_file:')
       return (
         <Tag variant="filled" color="error" style={{ margin: 0, flexShrink: 0 }}>
-          {t.deleteModal.kindProjectDir}
+          {isSingleFile ? t.deleteModal.kindProjectFile : t.deleteModal.kindProjectDir}
         </Tag>
       )
     }
     if (item.kind === 'volume') {
+      const isExtVol = item.reason === 'external_bind'
       return (
-        <Tag variant="filled" color="orange" style={{ margin: 0, flexShrink: 0 }}>
-          {t.deleteModal.kindVolume}
+        <Tag
+          variant="filled"
+          color={isExtVol ? 'warning' : 'orange'}
+          style={{ margin: 0, flexShrink: 0 }}
+        >
+          {isExtVol ? t.deleteModal.kindExternalVolume : t.deleteModal.kindVolume}
         </Tag>
       )
     }
@@ -259,16 +272,44 @@ function DeleteAppModalBody({
     )
   }
 
+  const renderFailedKindTag = (item: DeleteFailedItem) => {
+    if (item.kind === 'project_dir') {
+      const isSingleFile = Boolean(item.id?.startsWith('project_file:'))
+      return (
+        <Tag variant="filled" color="error" style={{ margin: 0, flexShrink: 0 }}>
+          {isSingleFile ? t.deleteModal.kindProjectFile : t.deleteModal.kindProjectDir}
+        </Tag>
+      )
+    }
+    if (item.kind === 'volume') {
+      return (
+        <Tag variant="filled" color="orange" style={{ margin: 0, flexShrink: 0 }}>
+          {t.deleteModal.kindVolume}
+        </Tag>
+      )
+    }
+    return (
+      <Tag variant="filled" color="error" style={{ margin: 0, flexShrink: 0 }}>
+        {t.deleteModal.kindBindMount}
+      </Tag>
+    )
+  }
+
   const renderFileReason = (item: DeleteFileItem): string => {
     switch (item.reason) {
       case 'referenced_by_containers':
         return ''
       case 'system_protected':
         return t.deleteModal.reasonProtected
-      case 'external_bind':
-        return t.deleteModal.reasonExternal
+      case 'external_bind': {
+        const base =
+          item.kind === 'volume' ? t.deleteModal.reasonExternalVolume : t.deleteModal.reasonExternal
+        return item.target ? `${base} · → ${item.target}` : base
+      }
       case 'readonly_bind':
-        return t.deleteModal.reasonReadonly
+        return item.target
+          ? `${t.deleteModal.reasonReadonly} · → ${item.target}`
+          : t.deleteModal.reasonReadonly
       case 'dsm_api_host_path_unsupported':
         return t.deleteModal.reasonDsmUnsupported
       default:
@@ -333,6 +374,141 @@ function DeleteAppModalBody({
     (deleteFiles ||
       cleanableFiles.length === 0 ||
       (isComposeRemoval && hasReferencedFiles))
+
+  if (partialResult) {
+    const failedList = partialResult.failedFiles ?? []
+    const skippedImgs = partialResult.skippedImages ?? []
+    const partialSub = (
+      isProject ? t.deleteModal.partialSubProject : t.deleteModal.partialSubContainer
+    )
+      .replace('{host}', hostName)
+      .replace('{count}', String(failedList.length))
+
+    return (
+      <Flex vertical gap={14}>
+        <Flex
+          align="flex-start"
+          justify="space-between"
+          gap={12}
+          style={{
+            paddingBottom: 12,
+            borderBottom: `1px solid ${token.colorSplit}`,
+          }}
+        >
+          <Flex align="flex-start" gap={10} style={{ minWidth: 0, flex: 1 }}>
+            <WarningFilled
+              style={{ color: token.colorWarning, fontSize: 18, marginTop: 3, flexShrink: 0 }}
+            />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <Typography.Title level={5} style={{ margin: 0 }}>
+                {t.deleteModal.partialTitle}
+              </Typography.Title>
+              <Typography.Text
+                type="secondary"
+                style={{ fontSize: token.fontSizeSM, display: 'block', marginTop: 4 }}
+              >
+                {partialSub}
+              </Typography.Text>
+            </div>
+          </Flex>
+          <Tag variant="filled" color="success" style={{ margin: 0, flexShrink: 0 }}>
+            {t.deleteModal.partialDoneChip}
+          </Tag>
+        </Flex>
+
+        <Flex
+          align="center"
+          gap={8}
+          style={{
+            padding: '8px 12px',
+            borderRadius: token.borderRadius,
+            background: token.colorSuccessBg,
+            border: `1px solid ${token.colorSuccessBorder}`,
+          }}
+        >
+          <CheckCircleFilled style={{ color: token.colorSuccess, flexShrink: 0 }} />
+          <Typography.Text style={{ fontSize: token.fontSizeSM }}>
+            {isProject && containers.length > 0
+              ? t.deleteModal.partialRemovedContainersOk.replace(
+                  '{names}',
+                  containers.join(listJoiner),
+                )
+              : t.deleteModal.partialRemovedSingleOk.replace('{name}', targetName)}
+          </Typography.Text>
+        </Flex>
+
+        <Flex
+          vertical
+          gap={8}
+          style={{
+            padding: '10px 12px',
+            borderRadius: token.borderRadiusLG,
+            border: `1px solid ${token.colorWarningBorder}`,
+            background: token.colorFillAlter,
+            maxHeight: 220,
+            overflowY: 'auto',
+          }}
+        >
+          {failedList.map((f, idx) => (
+            <div
+              key={`${f.path}-${idx}`}
+              style={{
+                padding: '6px 8px',
+                borderRadius: token.borderRadiusSM,
+                background: token.colorBgContainer,
+              }}
+            >
+              <Flex align="flex-start" gap={8}>
+                {renderFailedKindTag(f)}
+                <Typography.Text
+                  style={{
+                    fontFamily: token.fontFamilyCode,
+                    fontSize: token.fontSizeSM,
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  {f.path}
+                </Typography.Text>
+              </Flex>
+              <Typography.Text
+                type="secondary"
+                style={{ fontSize: token.fontSizeSM, display: 'block', marginTop: 4 }}
+              >
+                {t.deleteModal.partialFailedReasonPrefix}
+                {f.reason}
+              </Typography.Text>
+            </div>
+          ))}
+        </Flex>
+
+        {skippedImgs.length > 0 && (
+          <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+            {t.deleteModal.partialSkippedImagesNote
+              .replace('{count}', String(skippedImgs.length))
+              .replace('{names}', skippedImgs.join(listJoiner))}
+          </Typography.Text>
+        )}
+
+        <Flex
+          wrap="wrap"
+          align="center"
+          justify="space-between"
+          gap={8}
+          style={{
+            paddingTop: 12,
+            borderTop: `1px solid ${token.colorSplit}`,
+          }}
+        >
+          <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+            {t.deleteModal.partialLaterCleanHint}
+          </Typography.Text>
+          <Button type="primary" onClick={onClose}>
+            {t.deleteModal.partialAckBtn}
+          </Button>
+        </Flex>
+      </Flex>
+    )
+  }
 
   return (
     <>

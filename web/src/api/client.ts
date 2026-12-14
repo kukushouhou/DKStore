@@ -562,9 +562,19 @@ export interface AppComposeResponse {
   extraFileServices?: string[]
 }
 
+export interface ComposeDirEntry {
+  name: string
+  inUseBy?: string
+  inUseState?: 'running' | 'stopped' | string
+  canDelete: boolean
+  hasCompose?: boolean
+  hasEnv?: boolean
+}
+
 export interface ComposeHostDirListResponse {
   path: string
   dirs: string[]
+  entries?: ComposeDirEntry[]
   writable: boolean
   homeDir?: string
 }
@@ -574,6 +584,9 @@ export interface ComposeDirCheckResponse {
   writable: boolean
   existKind: 'none' | 'same' | 'other_stopped' | 'other_running' | 'other_untracked'
   owner?: string
+  hasCompose?: boolean
+  hasEnv?: boolean
+  orphanVolumes?: DeleteFileItem[]
 }
 
 export interface UpdateAppComposePayload {
@@ -625,11 +638,19 @@ export interface DeleteAppPayload {
   fileIds: string[]
 }
 
+export interface DeleteFailedItem {
+  id?: string
+  kind: 'project_dir' | 'volume' | 'bind_mount'
+  path: string
+  reason: string
+}
+
 export interface DeleteAppResult {
   removedContainers: number
   removedImages: number
   skippedImages?: string[]
   removedFiles: number
+  failedFiles?: DeleteFailedItem[]
   warnings?: string[]
 }
 
@@ -1019,6 +1040,8 @@ export interface CreateComposePayload {
   content: string
   envPath?: string
   envContent?: string
+  cleanResiduals?: boolean
+  cleanVolumeNames?: string[]
   startAfter?: boolean
 }
 
@@ -1125,6 +1148,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ appKey, path, subFolder }),
     }),
+  cleanAppComposeDir: (appKey: string, path: string, volumeNames: string[] = []) =>
+    request<{ ok: boolean; result: DeleteAppResult }>('/apps/compose-clean-dir', {
+      method: 'POST',
+      body: JSON.stringify({ appKey, path, volumeNames }),
+    }),
   updateAppCompose: (payload: UpdateAppComposePayload) =>
     request<{ ok: boolean; job?: UpdateJobItem; items?: UpdateJobItem[] }>('/apps/compose-update', {
       method: 'POST',
@@ -1203,6 +1231,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ projectName, path, subFolder }),
     }),
+  cleanHostComposeDir: (hostId: string, path: string, volumeNames: string[] = []) =>
+    request<{ ok: boolean; result: DeleteAppResult }>(
+      `/hosts/${encodeURIComponent(hostId)}/clean-compose-dir`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ path, volumeNames }),
+      },
+    ),
   uploadHostFile: async (
     hostId: string,
     file: File,

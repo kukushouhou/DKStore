@@ -436,18 +436,83 @@ func (a *Adapter) CreateComposeProject(
 			}
 		}
 	}
-	if chk, cErr := a.CheckComposeSaveDir(ctx, "", nil, workDir, ""); cErr == nil && chk != nil && chk.ExistKind == "other_running" {
+	if chk, cErr := a.CheckComposeSaveDir(ctx, "", nil, workDir, ""); cErr == nil && chk != nil && (chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
 		return nil, &platform.UpdateError{
 			Code:    "external_conflict",
 			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
 		}
 	}
 
-	// 确保项目存放目录已创建
+	// 若用户选择“清理旧残留并全新安装”，在写入新配置前先清理旧残留文件与指定的孤立命名卷
+	if req.CleanResiduals {
+		emit(platform.PullProgress{
+			Phase:      "precheck",
+			StatusText: "Cleaning residual files and orphan volumes",
+			Percent:    1,
+			LogChunk:   "Cleaning residual files and orphan volumes before clean install...\r\n",
+		})
+		if len(req.CleanVolumeNames) > 0 {
+			refs := a.collectOtherContainerMountRefs(ctx, existingList, nil)
+			volItems := make([]platform.DeleteFileItem, 0, len(req.CleanVolumeNames))
+			seenV := make(map[string]bool, len(req.CleanVolumeNames))
+			for _, rawV := range req.CleanVolumeNames {
+				vn := strings.TrimSpace(rawV)
+				if vn == "" || seenV[vn] {
+					continue
+				}
+				seenV[vn] = true
+				volItems = append(volItems, platform.DeleteFileItem{
+					ID:            "volume:" + vn,
+					Kind:          platform.DeleteFileVolume,
+					Path:          vn,
+					DefaultSelect: true,
+				})
+			}
+			applyMountReferenceProtection(volItems, refs)
+			for _, it := range volItems {
+				if it.Protected {
+					continue
+				}
+				if resp, dErr := execTr.RequestDocker(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(it.Path)+"?force=1", nil, nil); dErr == nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
+		if cleanTr, ok := a.tr.(transport.CleanupTransport); ok {
+			if !platform.IsProtectedHostPath(workDir) {
+				_ = cleanTr.RemoveHostPaths(ctx, []string{workDir})
+			} else {
+				var oldCfgFiles []string
+				for _, fn := range []string{"compose.yaml", "docker-compose.yml", "docker-compose.yaml", "compose.yml", ".env"} {
+					p := path.Join(workDir, fn)
+					if !platform.IsProtectedHostPath(p) {
+						oldCfgFiles = append(oldCfgFiles, p)
+					}
+				}
+				if len(oldCfgFiles) > 0 {
+					_ = cleanTr.RemoveHostPaths(ctx, oldCfgFiles)
+				}
+			}
+		}
+	}
+
+	// 确保项目存放目录已创建（若刚清理了整个项目目录，同步重建位于项目目录内部的子挂载目录）
 	if err := a.EnsureHostDir(ctx, workDir); err != nil {
 		return nil, &platform.UpdateError{
 			Code:    "recreate_failed",
 			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, i18n.DetailOf(err)),
+		}
+	}
+	if req.CleanResiduals {
+		var preEnv map[string]string
+		if req.EnvContent != nil {
+			preEnv = ParseDotEnv([]byte(*req.EnvContent))
+		}
+		_, declBinds, _ := ParseComposeDeclaredResources([]byte(req.Content), workDir, projName, preEnv)
+		for _, db := range declBinds {
+			if db.HostPath != "" && db.HostPath != workDir && platform.IsSubPathOrSame(workDir, db.HostPath) {
+				_ = a.EnsureHostDir(ctx, db.HostPath)
+			}
 		}
 	}
 

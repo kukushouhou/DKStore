@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
+  Checkbox,
   Empty,
   Flex,
   Grid,
@@ -33,6 +34,7 @@ import { useNavigate } from 'react-router'
 import {
   api,
   showApiError,
+  type DeleteFileItem,
   type HostItem,
   type HostRuntimeStat,
   type PublicRepoSearchItem,
@@ -417,6 +419,17 @@ function CreateContainerModalBody({
   const [folderPickerOpen, setFolderPickerOpen] = useState(false)
   const [suggestedDirs, setSuggestedDirs] = useState<SuggestedComposeDir[]>([])
   const [loadingStep4, setLoadingStep4] = useState(false)
+  const [residualCleanChoice, setResidualCleanChoice] = useState<{
+    forDir: string
+    cleanResiduals: boolean
+    cleanVolumeNames: string[]
+  } | null>(null)
+  const [step3ResidualPrompt, setStep3ResidualPrompt] = useState<{
+    dir: string
+    orphanVolumes: DeleteFileItem[]
+    selectedVolumes: string[]
+  } | null>(null)
+  const listJoiner = locale === 'zh-CN' ? '、' : ', '
 
   // 预取目标机器快捷目录供第 3 步文件夹浏览器使用
   useEffect(() => {
@@ -526,7 +539,7 @@ function CreateContainerModalBody({
     setMaxReachedStep((m) => Math.max(m, 3))
   }
 
-  const advanceFromStep3 = async () => {
+  const advanceFromStep3 = async (bypassResidualCheck = false) => {
     const cleanName = entityName.trim()
     if (!cleanName || !ENTITY_NAME_RE.test(cleanName)) {
       message.warning(t.createContainer.step3MissingNameErr)
@@ -537,6 +550,45 @@ function CreateContainerModalBody({
     if (effectiveMode === 'compose' && (!cleanDir || !cleanDir.startsWith('/'))) {
       message.warning(t.createContainer.step3MissingDirErr)
       return
+    }
+
+    if (
+      effectiveMode === 'compose' &&
+      selectedHostId &&
+      !bypassResidualCheck &&
+      (!residualCleanChoice || residualCleanChoice.forDir !== cleanDir)
+    ) {
+      setLoadingStep4(true)
+      try {
+        const chk = await api.checkHostComposeDir(selectedHostId, cleanName, cleanDir, '')
+        if (!chk.writable) {
+          message.warning(t.composeSaveLocation.errDirNotWritable)
+          return
+        }
+        if (chk.existKind === 'other_running') {
+          message.error(
+            t.composeSaveLocation.errInUseRunning.replace('{owner}', chk.owner || ''),
+          )
+          return
+        }
+        const vols = chk.orphanVolumes ?? []
+        if (
+          (chk.existKind === 'same' || chk.existKind === 'other_untracked') &&
+          (chk.hasCompose || chk.hasEnv || vols.length > 0)
+        ) {
+          const defaults = vols.filter((v) => !v.protected && v.defaultSelect).map((v) => v.path)
+          setStep3ResidualPrompt({
+            dir: cleanDir,
+            orphanVolumes: vols,
+            selectedVolumes: defaults,
+          })
+          return
+        }
+      } catch {
+        // 新路径尚不存在或无法预检时直接放行，由创建阶段自动建立目录
+      } finally {
+        setLoadingStep4(false)
+      }
     }
 
     const sig = JSON.stringify({
@@ -691,6 +743,8 @@ function CreateContainerModalBody({
         const shouldSendEnv =
           envText.trim() !== '' || scanComposeTemplateVars(yamlText).length > 0
         const finalEnvPath = (envPath.trim() || `${cleanDir}/.env`).trim()
+        const shouldClean =
+          residualCleanChoice?.forDir === cleanDir && residualCleanChoice.cleanResiduals
         const res = await api.createAppCompose({
           hostId: selectedHostId,
           projectName: cleanName,
@@ -698,6 +752,8 @@ function CreateContainerModalBody({
           content: yamlText,
           envPath: shouldSendEnv ? finalEnvPath : undefined,
           envContent: shouldSendEnv ? envText : undefined,
+          cleanResiduals: shouldClean ? true : undefined,
+          cleanVolumeNames: shouldClean ? residualCleanChoice.cleanVolumeNames : undefined,
           startAfter: startAfterCreate,
         })
         if (res.job) {
@@ -1760,7 +1816,14 @@ function CreateContainerModalBody({
                   </Typography.Text>
                   <Input
                     value={composeDir}
-                    onChange={(e) => setComposeDir(e.target.value)}
+                    onChange={(e) => {
+                      const nextVal = e.target.value
+                      setComposeDir(nextVal)
+                      const nextClean = nextVal.trim().replace(/\/+$/, '')
+                      if (residualCleanChoice && residualCleanChoice.forDir !== nextClean) {
+                        setResidualCleanChoice(null)
+                      }
+                    }}
                     placeholder={t.createContainer.composeDirPlaceholder}
                     style={{ fontFamily: token.fontFamilyCode }}
                     suffix={
@@ -1798,6 +1861,27 @@ function CreateContainerModalBody({
                       )}
                     </Typography.Text>
                   )}
+                  {residualCleanChoice?.forDir === cleanComposeDir &&
+                    residualCleanChoice.cleanResiduals && (
+                      <Typography.Text
+                        style={{
+                          fontSize: 12,
+                          display: 'block',
+                          marginTop: 4,
+                          color: token.colorPrimary,
+                        }}
+                      >
+                        {t.createContainer.composeCleanInstallHint.replace(
+                          '{volPart}',
+                          residualCleanChoice.cleanVolumeNames.length > 0
+                            ? t.createContainer.composeCleanInstallVolPart.replace(
+                                '{n}',
+                                String(residualCleanChoice.cleanVolumeNames.length),
+                              )
+                            : '',
+                        )}
+                      </Typography.Text>
+                    )}
                 </div>
               </div>
             ) : (
@@ -2001,12 +2085,145 @@ function CreateContainerModalBody({
         suggestedDirs={suggestedDirs}
         initialFile={cleanComposeDir ? `${cleanComposeDir}/compose.yaml` : undefined}
         onClose={() => setFolderPickerOpen(false)}
-        onConfirmFile={(filePath) => {
-          const dir = filePath.replace(/\/compose\.ya?ml$/i, '').replace(/\/docker-compose\.ya?ml$/i, '')
-          setComposeDir(dir || '/')
+        onConfirmFile={(filePath, meta) => {
+          const dir =
+            filePath.replace(/\/compose\.ya?ml$/i, '').replace(/\/docker-compose\.ya?ml$/i, '') ||
+            '/'
+          setComposeDir(dir)
+          if (meta) {
+            setResidualCleanChoice({
+              forDir: dir.replace(/\/+$/, ''),
+              cleanResiduals: Boolean(meta.cleanResiduals),
+              cleanVolumeNames: meta.cleanVolumeNames ?? [],
+            })
+          } else {
+            setResidualCleanChoice(null)
+          }
           setFolderPickerOpen(false)
         }}
       />
+
+      {/* 手动输入已存在残留配置目录后点击下一步时的安装方式选择弹窗 */}
+      <Modal
+        open={Boolean(step3ResidualPrompt)}
+        onCancel={() => setStep3ResidualPrompt(null)}
+        footer={null}
+        width={480}
+        destroyOnHidden
+        title={t.createContainer.residualModalTitle}
+      >
+        {step3ResidualPrompt && (
+          <Flex vertical gap={12}>
+            <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+              {t.createContainer.residualModalDesc.replace('{dir}', step3ResidualPrompt.dir)}
+            </Typography.Text>
+
+            {step3ResidualPrompt.orphanVolumes.length > 0 && (
+              <div>
+                <Typography.Text
+                  type="secondary"
+                  style={{ fontSize: 12, display: 'block', marginBottom: 6 }}
+                >
+                  {t.composeSaveLocation.cleanDirVolumesLabel}
+                </Typography.Text>
+                <Flex
+                  vertical
+                  gap={6}
+                  style={{
+                    maxHeight: 150,
+                    overflowY: 'auto',
+                    padding: '8px 10px',
+                    borderRadius: token.borderRadius,
+                    background: token.colorFillAlter,
+                    border: `1px solid ${token.colorBorderSecondary}`,
+                  }}
+                >
+                  {step3ResidualPrompt.orphanVolumes.map((vol) => {
+                    const checked =
+                      !vol.protected && step3ResidualPrompt.selectedVolumes.includes(vol.path)
+                    const refSuffix =
+                      vol.protected && (vol.referencedBy?.length ?? 0) > 0
+                        ? t.composeSaveLocation.cleanDirVolumeRefSuffix.replace(
+                            '{names}',
+                            (vol.referencedBy ?? []).join(listJoiner),
+                          )
+                        : ''
+                    return (
+                      <Checkbox
+                        key={vol.id}
+                        checked={checked}
+                        disabled={vol.protected}
+                        onChange={(e) => {
+                          const nextChecked = e.target.checked
+                          setStep3ResidualPrompt((prev) => {
+                            if (!prev) return prev
+                            const next = nextChecked
+                              ? Array.from(new Set([...prev.selectedVolumes, vol.path]))
+                              : prev.selectedVolumes.filter((v) => v !== vol.path)
+                            return { ...prev, selectedVolumes: next }
+                          })
+                        }}
+                        style={{ fontSize: 12.5 }}
+                      >
+                        <Tag
+                          variant="filled"
+                          color={vol.reason === 'external_bind' ? 'warning' : 'orange'}
+                          style={{ marginInlineEnd: 6, fontSize: 11 }}
+                        >
+                          {vol.reason === 'external_bind'
+                            ? t.deleteModal.kindExternalVolume
+                            : t.deleteModal.kindVolume}
+                        </Tag>
+                        <span style={{ fontFamily: token.fontFamilyCode }}>{vol.path}</span>
+                        {vol.target && (
+                          <span style={{ color: token.colorTextTertiary }}> → {vol.target}</span>
+                        )}
+                        {refSuffix && <span style={{ color: token.colorWarning }}>{refSuffix}</span>}
+                      </Checkbox>
+                    )
+                  })}
+                </Flex>
+              </div>
+            )}
+
+            <Flex wrap="wrap" justify="flex-end" gap={8} style={{ paddingTop: 4 }}>
+              <Button onClick={() => setStep3ResidualPrompt(null)}>
+                {t.createContainer.cancelBtn}
+              </Button>
+              <Button
+                onClick={() => {
+                  const dir = step3ResidualPrompt.dir
+                  setResidualCleanChoice({
+                    forDir: dir,
+                    cleanResiduals: false,
+                    cleanVolumeNames: [],
+                  })
+                  setStep3ResidualPrompt(null)
+                  void advanceFromStep3(true)
+                }}
+              >
+                {t.createContainer.residualKeepOverwriteBtn}
+              </Button>
+              <Button
+                type="primary"
+                onClick={() => {
+                  const dir = step3ResidualPrompt.dir
+                  const vols = step3ResidualPrompt.selectedVolumes
+                  setResidualCleanChoice({
+                    forDir: dir,
+                    cleanResiduals: true,
+                    cleanVolumeNames: vols,
+                  })
+                  setStep3ResidualPrompt(null)
+                  void advanceFromStep3(true)
+                }}
+              >
+                {t.createContainer.residualCleanInstallBtn}
+              </Button>
+            </Flex>
+          </Flex>
+        )}
+      </Modal>
 
       {/* 点击「立即安装」时按需弹出的私有镜像仓库凭证窗口，保存后自动继续安装 */}
       <RegistryCredentialModal

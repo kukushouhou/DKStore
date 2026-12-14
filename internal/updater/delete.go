@@ -241,7 +241,20 @@ func (s *Service) DeleteApp(ctx context.Context, req AppDeleteSubmitRequest, lan
 	if s.hosts != nil {
 		s.hosts.RefreshRuntimeAsync(hostID)
 	}
+	localizeDeleteAppResult(res, lang)
 	return res, nil
+}
+
+func localizeDeleteAppResult(res *platform.DeleteAppResult, lang i18n.Lang) {
+	if res == nil {
+		return
+	}
+	for i := range res.FailedFiles {
+		res.FailedFiles[i].Reason = i18n.LocalizeDetail(lang, res.FailedFiles[i].Reason)
+	}
+	for i := range res.Warnings {
+		res.Warnings[i] = i18n.LocalizeDetail(lang, res.Warnings[i])
+	}
 }
 
 func (s *Service) purgeDeletedAppState(ctx context.Context, hostID, appKey string) {

@@ -38,6 +38,8 @@ const (
 	MsgCreateMissingPath     = "create.missing_path"      // 未填写目标机器存放文件夹
 	MsgCreateInvalidName     = "create.invalid_name"      // 名称不合法
 	MsgCreateMissingBindDir  = "create.missing_bind_dir"  // 目标机器尚无此文件夹: %s
+	MsgCleanDirProtected     = "clean.dir_protected"      // 系统或共享根目录受保护不可删除
+	MsgCleanDirInUse         = "clean.dir_in_use"         // 该目录仍被现有容器或项目引用: %s
 
 	// Docker 引擎更新执行（platform/docker）
 	MsgDockerContainerNotFound = "docker.container_not_found" // 未找到目标服务容器 (%s/%s)
@@ -114,6 +116,8 @@ var engineMessages = map[string][2]string{
 	MsgCreateMissingPath:     {"请选择目标机器存放文件夹（保存 compose.yaml）", "Please select a project folder on the target machine (to save compose.yaml)"},
 	MsgCreateInvalidName:     {"名称不合法，请以字母或数字开头，仅使用英文字母、数字、连字符、下划线或圆点", "Invalid name; start with a letter or digit and use only letters, digits, hyphens, underscores, or dots"},
 	MsgCreateMissingBindDir:  {"目标机器尚无此文件夹（%s），请先在挂载目录栏点击创建文件夹", "Folder %s does not exist on the target machine; please create it in the Volume Mounts section first"},
+	MsgCleanDirProtected:     {"系统关键目录或共享文件夹根目录受保护，不能直接清理", "System directories and shared folder roots are protected and cannot be deleted"},
+	MsgCleanDirInUse:         {"该目录仍被现有容器或项目（%s）引用，不能直接清理", "This folder is still referenced by existing container(s) or project (%s) and cannot be cleaned"},
 
 	MsgDockerContainerNotFound: {"未找到目标服务容器（%s/%s）", "Target service container not found (%s/%s)"},
 	MsgDockerNoContainerName:   {"无法读取原容器名称", "Unable to read the original container name"},

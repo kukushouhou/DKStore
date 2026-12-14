@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/kukushouhou/DKStore/internal/i18n"
 	"github.com/kukushouhou/DKStore/internal/platform"
@@ -221,11 +222,133 @@ func (c *dsmClient) doDownloadDSMFile(ctx context.Context, sid, shareFilePath st
 	return data, nil
 }
 
+// isDSMSharedFolderRoot 判断群晖共享路径是否为根 "/" 或顶层共享文件夹根（如 "/docker"、"/homes"），此类路径严禁通过 FileStation 删除。
+func isDSMSharedFolderRoot(sharePath string) bool {
+	clean := path.Clean("/" + strings.TrimSpace(sharePath))
+	if clean == "/" || clean == "." {
+		return true
+	}
+	return strings.Count(strings.Trim(clean, "/"), "/") == 0
+}
+
+// batchStatDSMPaths 通过单次 SYNO.FileStation.List getinfo 批量检测一组共享路径是否存在，用于目录浏览时快速标记残留配置。
+func (c *dsmClient) batchStatDSMPaths(ctx context.Context, sharePaths []string) map[string]bool {
+	out := make(map[string]bool, len(sharePaths))
+	if len(sharePaths) == 0 {
+		return out
+	}
+	cleanList := make([]string, 0, len(sharePaths))
+	seen := make(map[string]bool, len(sharePaths))
+	for _, raw := range sharePaths {
+		cl := path.Clean("/" + strings.TrimSpace(raw))
+		if cl == "/" || cl == "." || seen[cl] {
+			continue
+		}
+		seen[cl] = true
+		cleanList = append(cleanList, cl)
+	}
+	if len(cleanList) == 0 {
+		return out
+	}
+	var data struct {
+		Files []struct {
+			Path  string `json:"path"`
+			IsDir bool   `json:"isdir"`
+			Code  int    `json:"code"`
+		} `json:"files"`
+	}
+	if err := c.call(ctx, "SYNO.FileStation.List", "2", "getinfo", map[string]string{
+		"path": jsonParam(cleanList),
+	}, &data); err == nil && len(data.Files) > 0 {
+		for i, f := range data.Files {
+			if f.Code != 0 {
+				continue
+			}
+			p := path.Clean("/" + strings.TrimSpace(f.Path))
+			if p != "/" && p != "." {
+				out[p] = true
+			} else if i < len(cleanList) {
+				out[cleanList[i]] = true
+			}
+		}
+		return out
+	}
+	for _, cl := range cleanList {
+		if ex, _, sErr := c.statDSMPath(ctx, cl); sErr == nil && ex {
+			out[cl] = true
+		}
+	}
+	return out
+}
+
+// deleteDSMSharePathRecursive 通过 SYNO.FileStation.Delete v2 递归删除共享文件夹下的普通子目录或单文件（严格拒绝删除共享文件夹根目录）。
+func (c *dsmClient) deleteDSMSharePathRecursive(ctx context.Context, sharePath string) error {
+	clean := path.Clean("/" + strings.TrimSpace(sharePath))
+	if isDSMSharedFolderRoot(clean) {
+		return i18n.NewEngineError(i18n.MsgCleanDirProtected)
+	}
+	if exists, _, sErr := c.statDSMPath(ctx, clean); sErr == nil && !exists {
+		return nil
+	}
+
+	var startRes struct {
+		TaskID string `json:"taskid"`
+	}
+	startErr := c.call(ctx, "SYNO.FileStation.Delete", "2", "start", map[string]string{
+		"path":      jsonParam([]string{clean}),
+		"recursive": "true",
+	}, &startRes)
+	if startErr == nil && strings.TrimSpace(startRes.TaskID) != "" {
+		pollWait := 250 * time.Millisecond
+		if taskPollInterval < pollWait && taskPollInterval > 0 {
+			pollWait = taskPollInterval
+		}
+		ticker := time.NewTicker(pollWait)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+				var st struct {
+					Finished bool `json:"finished"`
+					Errors   []struct {
+						Code int    `json:"code"`
+						Path string `json:"path"`
+					} `json:"errors"`
+				}
+				if err := c.call(ctx, "SYNO.FileStation.Delete", "2", "status", map[string]string{
+					"taskid": jsonParam(startRes.TaskID),
+				}, &st); err != nil {
+					return err
+				}
+				if !st.Finished {
+					continue
+				}
+				for _, fe := range st.Errors {
+					if fe.Code != 0 && fe.Code != 408 && fe.Code != 401 {
+						return &DSMError{API: "SYNO.FileStation.Delete", Method: "status", Code: fe.Code}
+					}
+				}
+				return nil
+			}
+		}
+	}
+
+	err := c.call(ctx, "SYNO.FileStation.Delete", "2", "delete", map[string]string{
+		"path":      jsonParam([]string{clean}),
+		"recursive": "true",
+	}, nil)
+	var de *DSMError
+	if errors.As(err, &de) && (de.Code == 408 || de.Code == 401) {
+		return nil
+	}
+	return err
+}
+
 // deleteDSMFile 尽力删除新建失败回滚时产生的单文件（如 .env）。
 func (c *dsmClient) deleteDSMFile(ctx context.Context, shareFilePath string) error {
-	return c.call(ctx, "SYNO.FileStation.Delete", "2", "delete", map[string]string{
-		"path": jsonParam([]string{shareFilePath}),
-	}, nil)
+	return c.deleteDSMSharePathRecursive(ctx, shareFilePath)
 }
 
 // ensureRegistryRegistered 确保第三方仓库域名已在群晖 SYNO.Docker.Registry 列表中注册（不写入全局账号密码，由每次 pull_start 按镜像独立传参认证，避免多作者同域名凭证覆盖）。

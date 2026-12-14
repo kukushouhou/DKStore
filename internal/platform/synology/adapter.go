@@ -1648,6 +1648,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	}
 
 	var removedImages []string
+	var removalPreview *platform.DeleteAppPreview
 	seenRemovedImg := make(map[string]bool)
 	addRemovedImg := func(ref string) {
 		ref = strings.TrimSpace(ref)
@@ -1666,6 +1667,15 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			if removedSet[svc] {
 				addRemovedImg(img)
 			}
+		}
+		if len(opts.DeleteRemovedFileIDs) > 0 {
+			removalPreview, _ = a.PreviewComposeServiceRemoval(ctx, platform.ComposeRemovalPreviewRequest{
+				AppName:         appName,
+				Source:          platform.SourceDSMProject,
+				Project:         project,
+				NewYAML:         newYAML,
+				RemovedServices: removedSvcs,
+			})
 		}
 	}
 
@@ -1754,6 +1764,13 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			projName = strings.TrimSpace(appName)
 		}
 		a.cleanupRemovedDSMProjectContainers(ctx, project.DSMProjectID, projName, removedSet)
+		if removalPreview != nil && len(opts.DeleteRemovedFileIDs) > 0 {
+			spWork, realWork, ok := a.dsmCli.resolveDSMSharePath(ctx, detail.Path)
+			if !ok {
+				realWork = platform.NormalizeHostPath(detail.Path)
+			}
+			a.executeDSMServiceRemovalCleanup(ctx, spWork, realWork, removalPreview, opts.DeleteRemovedFileIDs)
+		}
 		if opts.DeleteRemovedImages {
 			for _, imgRef := range removedImages {
 				_ = a.dsmCli.DeleteImage(ctx, imgRef)

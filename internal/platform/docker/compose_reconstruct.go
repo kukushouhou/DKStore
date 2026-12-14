@@ -2,6 +2,8 @@ package docker
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"net/url"
 	"path"
 	"sort"
@@ -180,7 +182,120 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	}, nil
 }
 
-// ListComposeHostDirs 列出宿主机指定路径下的子文件夹列表。
+type dirOccupant struct {
+	label   string
+	running bool
+	workDir string
+	mounts  []string
+}
+
+func (a *Adapter) collectContainerDirOccupants(ctx context.Context, list []containerSummary) []dirOccupant {
+	out := make([]dirOccupant, 0, len(list))
+	for _, cs := range list {
+		if cs.Labels["dkstore.self"] == "true" {
+			continue
+		}
+		cProj := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
+		var cName string
+		for _, n := range cs.Names {
+			if clean := strings.TrimPrefix(strings.TrimSpace(n), "/"); clean != "" {
+				cName = clean
+				break
+			}
+		}
+		label := cProj
+		if label == "" {
+			label = cName
+		}
+		if label == "" {
+			label = shortID(cs.ID)
+		}
+		stLower := strings.ToLower(strings.TrimSpace(cs.State))
+		running := stLower == "running" || stLower == "restarting"
+
+		cWorkRaw := strings.TrimSpace(cs.Labels["com.docker.compose.project.working_dir"])
+		cWork := ""
+		if cWorkRaw != "" {
+			cWork = normalizeComposePosixPath(cWorkRaw)
+		}
+		var mounts []string
+		for _, cf := range splitFiles(cs.Labels["com.docker.compose.project.config_files"]) {
+			full := resolvePath(cWorkRaw, cf)
+			if dir := posixDirOf(full); dir != "" && dir != "/" {
+				mounts = append(mounts, dir)
+			}
+		}
+		for _, m := range cs.Mounts {
+			if strings.EqualFold(strings.TrimSpace(m.Type), "bind") || m.Type == "" {
+				norm := platform.NormalizeHostPath(m.Source)
+				if norm != "" && norm != "/etc/localtime" && norm != "/etc/timezone" {
+					mounts = append(mounts, norm)
+				}
+			}
+		}
+		if len(cs.Mounts) == 0 && a.tr != nil {
+			var raw map[string]any
+			if a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &raw) == nil {
+				ps, _ := extractMountsFromRawInspect(raw)
+				mounts = append(mounts, ps...)
+			}
+		}
+		out = append(out, dirOccupant{
+			label:   label,
+			running: running,
+			workDir: cWork,
+			mounts:  mounts,
+		})
+	}
+	return out
+}
+
+func matchDirOccupant(targetDir string, occupants []dirOccupant) (owner string, state string) {
+	normDir := platform.NormalizeHostPath(targetDir)
+	if normDir == "" {
+		return "", ""
+	}
+	var runOwners, stopOwners []string
+	seenRun := make(map[string]bool)
+	seenStop := make(map[string]bool)
+	for _, oc := range occupants {
+		hit := false
+		if oc.workDir != "" && platform.IsSubPathOrSame(normDir, oc.workDir) {
+			hit = true
+		}
+		if !hit {
+			for _, mp := range oc.mounts {
+				if platform.PathsOverlap(normDir, mp) {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			continue
+		}
+		if oc.running {
+			if !seenRun[oc.label] {
+				seenRun[oc.label] = true
+				runOwners = append(runOwners, oc.label)
+			}
+		} else {
+			if !seenStop[oc.label] {
+				seenStop[oc.label] = true
+				stopOwners = append(stopOwners, oc.label)
+			}
+		}
+	}
+	if len(runOwners) > 0 {
+		return strings.Join(runOwners, ", "), "running"
+	}
+	if len(stopOwners) > 0 {
+		return strings.Join(stopOwners, ", "), "stopped"
+	}
+	return "", ""
+}
+
+// ListComposeHostDirs 列出宿主机指定路径下的子文件夹列表，并附带各子目录的容器占用与残留配置摘要。
 func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*platform.ComposeHostDirList, error) {
 	fsTr, ok := a.tr.(transport.HostFSTransport)
 	if !ok {
@@ -190,12 +305,80 @@ func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*pla
 	if err != nil {
 		return nil, err
 	}
-	return &platform.ComposeHostDirList{
+	out := &platform.ComposeHostDirList{
 		Path:     res.Path,
 		Dirs:     res.Dirs,
 		Writable: res.Writable,
 		HomeDir:  res.HomeDir,
-	}, nil
+	}
+	if !res.Writable || len(res.Dirs) == 0 || res.Path == "" || res.Path == "/" {
+		return out, nil
+	}
+
+	var list []containerSummary
+	_ = a.getJSON(ctx, "/containers/json?all=1", &list)
+	occupants := a.collectContainerDirOccupants(ctx, list)
+
+	entries := make([]platform.ComposeDirEntry, len(res.Dirs))
+	var probePaths []string
+	probeDirIdx := make(map[string]int)
+	for i, d := range res.Dirs {
+		subFull := path.Join(res.Path, d)
+		owner, st := matchDirOccupant(subFull, occupants)
+		protected := platform.IsProtectedHostPath(subFull)
+		canDel := !protected && owner == ""
+		entries[i] = platform.ComposeDirEntry{
+			Name:       d,
+			InUseBy:    owner,
+			InUseState: st,
+			CanDelete:  canDel,
+		}
+		if canDel && len(probeDirIdx) < 60 {
+			probeDirIdx[subFull] = i
+			probePaths = append(probePaths,
+				path.Join(subFull, "compose.yaml"),
+				path.Join(subFull, "docker-compose.yml"),
+				path.Join(subFull, ".env"),
+			)
+		}
+	}
+
+	if len(probePaths) > 0 {
+		if dirTr, ok := a.tr.(transport.HostDirInspectTransport); ok {
+			if states, cErr := dirTr.CheckDirectories(ctx, probePaths); cErr == nil {
+				for _, st := range states {
+					if !st.Exists {
+						continue
+					}
+					parent := path.Dir(strings.ReplaceAll(st.Path, "\\", "/"))
+					idx, has := probeDirIdx[parent]
+					if !has {
+						continue
+					}
+					base := path.Base(st.Path)
+					if base == ".env" {
+						entries[idx].HasEnv = true
+					} else {
+						entries[idx].HasCompose = true
+					}
+				}
+			}
+		} else {
+			for subFull, idx := range probeDirIdx {
+				if st, pErr := fsTr.ProbeFileAccess(ctx, path.Join(subFull, "compose.yaml")); pErr == nil && st.Exists {
+					entries[idx].HasCompose = true
+				} else if st2, pErr2 := fsTr.ProbeFileAccess(ctx, path.Join(subFull, "docker-compose.yml")); pErr2 == nil && st2.Exists {
+					entries[idx].HasCompose = true
+				}
+				if stEnv, eErr := fsTr.ProbeFileAccess(ctx, path.Join(subFull, ".env")); eErr == nil && stEnv.Exists {
+					entries[idx].HasEnv = true
+				}
+			}
+		}
+	}
+
+	out.Entries = entries
+	return out, nil
 }
 
 // CreateComposeHostDir 在宿主机指定父目录下安全创建新文件夹并返回完整路径。
@@ -255,28 +438,53 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 		curProj = strings.TrimSpace(project.Name)
 	}
 
-	// 读取已有 compose.yaml 内容（若存在且可读）用于识别归属
+	hasCompose := access.Exists
+	actualComposeFile := targetFile
+	if !hasCompose {
+		for _, alt := range []string{"docker-compose.yml", "docker-compose.yaml", "compose.yml"} {
+			cand := path.Join(targetDir, alt)
+			if altSt, aErr := fsTr.ProbeFileAccess(ctx, cand); aErr == nil && altSt.Exists {
+				hasCompose = true
+				actualComposeFile = cand
+				access.Readable = altSt.Readable
+				break
+			}
+		}
+	}
+	hasEnv := false
+	var envMap map[string]string
+	dotEnvFile := path.Join(targetDir, ".env")
+	if envSt, eErr := fsTr.ProbeFileAccess(ctx, dotEnvFile); eErr == nil && envSt.Exists {
+		hasEnv = true
+		if eb, rErr := a.tr.ReadFile(ctx, dotEnvFile); rErr == nil {
+			envMap = ParseDotEnv(eb)
+		}
+	}
+
+	// 读取已有 compose.yaml 内容（若存在且可读）用于识别归属与声明的数据卷
 	var existingYAML string
+	var existingYAMLBytes []byte
 	var fileDeclProj string
 	fileContainerNames := make(map[string]bool)
 	fileServiceNames := make(map[string]bool)
 	fileImageRepos := make(map[string]bool)
-	if access.Exists && access.Readable {
-		if b, rErr := a.tr.ReadFile(ctx, targetFile); rErr == nil {
+	if hasCompose && access.Readable {
+		if b, rErr := a.tr.ReadFile(ctx, actualComposeFile); rErr == nil {
+			existingYAMLBytes = b
 			existingYAML = string(b)
 			var doc struct {
 				Name     string                    `yaml:"name"`
 				Services map[string]map[string]any `yaml:"services"`
 			}
 			if yaml.Unmarshal(b, &doc) == nil {
-				fileDeclProj = strings.TrimSpace(doc.Name)
+				fileDeclProj = strings.TrimSpace(ExpandEnv(doc.Name, envMap))
 				for sName, sMap := range doc.Services {
 					fileServiceNames[strings.TrimSpace(sName)] = true
 					if cn, ok := sMap["container_name"].(string); ok && strings.TrimSpace(cn) != "" {
 						fileContainerNames[strings.TrimPrefix(strings.TrimSpace(cn), "/")] = true
 					}
 					if img, ok := sMap["image"].(string); ok && strings.TrimSpace(img) != "" {
-						repo, _ := splitPullImageAndTag(img)
+						repo, _ := splitPullImageAndTag(ExpandEnv(img, envMap))
 						fileImageRepos[normalizeRepoName(repo)] = true
 					}
 				}
@@ -322,7 +530,7 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 			}
 		}
 
-		if cProj != "" && cProj == curProj {
+		if project != nil && cProj != "" && cProj == curProj {
 			if cSvc != "" {
 				curProjServices[cSvc] = true
 			}
@@ -337,19 +545,29 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 		}
 
 		matchedOther := false
-		if cWork != "" && cWork == targetDir {
+		if cWork != "" && platform.IsSubPathOrSame(targetDir, cWork) {
 			matchedOther = true
 		}
 		if !matchedOther {
 			for _, cf := range splitFiles(cs.Labels["com.docker.compose.project.config_files"]) {
 				full := resolvePath(cWorkRaw, cf)
-				if posixDirOf(full) == targetDir {
+				if platform.IsSubPathOrSame(targetDir, posixDirOf(full)) {
 					matchedOther = true
 					break
 				}
 			}
 		}
-		if !matchedOther && access.Exists {
+		if !matchedOther {
+			for _, m := range cs.Mounts {
+				if strings.EqualFold(strings.TrimSpace(m.Type), "bind") || m.Type == "" {
+					if norm := platform.NormalizeHostPath(m.Source); norm != "" && norm != "/etc/localtime" && norm != "/etc/timezone" && platform.PathsOverlap(targetDir, norm) {
+						matchedOther = true
+						break
+					}
+				}
+			}
+		}
+		if !matchedOther && hasCompose {
 			if fileDeclProj != "" && cProj == fileDeclProj {
 				matchedOther = true
 			} else if dispName != "" && fileContainerNames[dispName] {
@@ -384,14 +602,8 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 			Writable:   true,
 			ExistKind:  "other_running",
 			Owner:      strings.Join(runningOwners, ", "),
-		}, nil
-	}
-
-	if !access.Exists {
-		return &platform.ComposeDirCheckResult{
-			TargetFile: targetFile,
-			Writable:   true,
-			ExistKind:  "none",
+			HasCompose: hasCompose,
+			HasEnv:     hasEnv,
 		}, nil
 	}
 
@@ -401,11 +613,23 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 			Writable:   true,
 			ExistKind:  "other_stopped",
 			Owner:      strings.Join(stoppedOwners, ", "),
+			HasCompose: hasCompose,
+			HasEnv:     hasEnv,
 		}, nil
 	}
 
-	isSame := sameByWorkDir || (fileDeclProj != "" && fileDeclProj == curProj)
-	if !isSame && existingYAML != "" && len(fileImageRepos) > 0 {
+	orphanVols := a.discoverResidualOrphanVolumes(ctx, targetDir, curProj, fileDeclProj, existingYAMLBytes, envMap, list)
+
+	if !hasCompose && !hasEnv && len(orphanVols) == 0 {
+		return &platform.ComposeDirCheckResult{
+			TargetFile: targetFile,
+			Writable:   true,
+			ExistKind:  "none",
+		}, nil
+	}
+
+	isSame := sameByWorkDir || (fileDeclProj != "" && curProj != "" && strings.EqualFold(fileDeclProj, curProj))
+	if !isSame && existingYAML != "" && len(fileImageRepos) > 0 && len(curProjRepos) > 0 {
 		allMatch := true
 		for r := range fileImageRepos {
 			if !curProjRepos[r] {
@@ -417,19 +641,205 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 			isSame = true
 		}
 	}
+	if !isSame && curProj != "" && strings.EqualFold(path.Base(targetDir), curProj) && (hasCompose || hasEnv || len(orphanVols) > 0) {
+		isSame = true
+	}
+	existKind := "other_untracked"
 	if isSame {
-		return &platform.ComposeDirCheckResult{
-			TargetFile: targetFile,
-			Writable:   true,
-			ExistKind:  "same",
-		}, nil
+		existKind = "same"
 	}
 
 	return &platform.ComposeDirCheckResult{
-		TargetFile: targetFile,
-		Writable:   true,
-		ExistKind:  "other_untracked",
+		TargetFile:    targetFile,
+		Writable:      true,
+		ExistKind:     existKind,
+		HasCompose:    hasCompose,
+		HasEnv:        hasEnv,
+		OrphanVolumes: orphanVols,
 	}, nil
+}
+
+func (a *Adapter) discoverResidualOrphanVolumes(
+	ctx context.Context,
+	targetDir string,
+	curProj string,
+	fileDeclProj string,
+	yamlBytes []byte,
+	envMap map[string]string,
+	containers []containerSummary,
+) []platform.DeleteFileItem {
+	var volResp struct {
+		Volumes []struct {
+			Name   string            `json:"Name"`
+			Labels map[string]string `json:"Labels"`
+		} `json:"Volumes"`
+	}
+	existingSet := make(map[string]bool)
+	existingByProj := make(map[string][]string)
+	hasEngineVols := a.getJSON(ctx, "/volumes", &volResp) == nil
+	if hasEngineVols {
+		for _, v := range volResp.Volumes {
+			vn := strings.TrimSpace(v.Name)
+			if vn == "" || IsAnonymousVolumeName(vn) {
+				continue
+			}
+			existingSet[vn] = true
+			if lp := strings.ToLower(strings.TrimSpace(v.Labels["com.docker.compose.project"])); lp != "" {
+				existingByProj[lp] = append(existingByProj[lp], vn)
+			}
+		}
+	}
+
+	var items []platform.DeleteFileItem
+	seen := make(map[string]bool)
+	addVol := func(vn, target string, external bool) {
+		vn = strings.TrimSpace(vn)
+		if vn == "" || seen[vn] || IsAnonymousVolumeName(vn) {
+			return
+		}
+		if hasEngineVols && !existingSet[vn] {
+			return
+		}
+		seen[vn] = true
+		defaultSel := !external
+		reason := ""
+		if external {
+			reason = "external_bind"
+		}
+		items = append(items, platform.DeleteFileItem{
+			ID:            "volume:" + vn,
+			Kind:          platform.DeleteFileVolume,
+			Path:          vn,
+			Target:        target,
+			DefaultSelect: defaultSel,
+			Protected:     false,
+			Reason:        reason,
+		})
+	}
+
+	if len(yamlBytes) > 0 {
+		declVols, _, _ := ParseComposeDeclaredResources(yamlBytes, targetDir, fileDeclProj, envMap)
+		for _, dv := range declVols {
+			addVol(dv.VolumeName, dv.Target, dv.External)
+		}
+	}
+
+	for _, candProj := range []string{fileDeclProj, path.Base(targetDir), curProj} {
+		norm := NormalizeComposeProjectPrefix(candProj)
+		if norm == "" {
+			continue
+		}
+		for _, vn := range existingByProj[norm] {
+			addVol(vn, "", false)
+		}
+	}
+
+	if len(items) > 0 {
+		refs := a.collectOtherContainerMountRefs(ctx, containers, nil)
+		applyMountReferenceProtection(items, refs)
+		sortDeleteFileItems(items)
+	}
+	return items
+}
+
+// CleanHostResidualDir 清理未被任何容器占用的闲置残留项目目录及其关联的命名数据卷。
+func (a *Adapter) CleanHostResidualDir(ctx context.Context, dirPath string, volumeNames []string) (*platform.DeleteAppResult, error) {
+	cleanDir := platform.NormalizeHostPath(dirPath)
+	if cleanDir == "" || platform.IsProtectedHostPath(cleanDir) {
+		return nil, i18n.NewEngineError(i18n.MsgCleanDirProtected)
+	}
+	execTr, ok := a.tr.(transport.ExecutableTransport)
+	if !ok {
+		return nil, i18n.NewEngineError(i18n.MsgDeleteUnsupported)
+	}
+	cleanTr, ok := a.tr.(transport.CleanupTransport)
+	if !ok {
+		return nil, i18n.NewEngineError(i18n.MsgDeleteUnsupported)
+	}
+
+	var list []containerSummary
+	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
+		return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+	}
+	occupants := a.collectContainerDirOccupants(ctx, list)
+	if owner, _ := matchDirOccupant(cleanDir, occupants); owner != "" {
+		return nil, i18n.NewEngineError(i18n.MsgCleanDirInUse, owner)
+	}
+
+	res := &platform.DeleteAppResult{}
+	if len(volumeNames) > 0 {
+		refs := a.collectOtherContainerMountRefs(ctx, list, nil)
+		volItems := make([]platform.DeleteFileItem, 0, len(volumeNames))
+		seenV := make(map[string]bool, len(volumeNames))
+		for _, rawV := range volumeNames {
+			vn := strings.TrimSpace(rawV)
+			if vn == "" || seenV[vn] {
+				continue
+			}
+			seenV[vn] = true
+			volItems = append(volItems, platform.DeleteFileItem{
+				ID:            "volume:" + vn,
+				Kind:          platform.DeleteFileVolume,
+				Path:          vn,
+				DefaultSelect: true,
+			})
+		}
+		applyMountReferenceProtection(volItems, refs)
+		for _, it := range volItems {
+			if it.Protected {
+				reason := strings.Join(it.ReferencedBy, ", ")
+				res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+					ID:     it.ID,
+					Kind:   platform.DeleteFileVolume,
+					Path:   it.Path,
+					Reason: reason,
+				})
+				res.Warnings = append(res.Warnings, fmt.Sprintf("volume %s referenced by %s", it.Path, reason))
+				continue
+			}
+			resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(it.Path)+"?force=1", nil, nil)
+			if err != nil {
+				reason := i18n.DetailOf(err)
+				res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+					ID:     it.ID,
+					Kind:   platform.DeleteFileVolume,
+					Path:   it.Path,
+					Reason: reason,
+				})
+				res.Warnings = append(res.Warnings, fmt.Sprintf("volume %s: %s", it.Path, reason))
+				continue
+			}
+			status := resp.StatusCode
+			body := readBodyString(resp.Body)
+			_ = resp.Body.Close()
+			if status >= 300 && status != http.StatusNotFound {
+				reason := fmt.Sprintf("HTTP %d %s", status, strings.TrimSpace(body))
+				res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+					ID:     it.ID,
+					Kind:   platform.DeleteFileVolume,
+					Path:   it.Path,
+					Reason: reason,
+				})
+				res.Warnings = append(res.Warnings, fmt.Sprintf("volume %s: %s", it.Path, reason))
+				continue
+			}
+			res.RemovedFiles++
+		}
+	}
+
+	if err := cleanTr.RemoveHostPaths(ctx, []string{cleanDir}); err != nil {
+		reason := i18n.DetailOf(err)
+		res.FailedFiles = append(res.FailedFiles, platform.DeleteFailedItem{
+			ID:     "project_dir:" + cleanDir,
+			Kind:   platform.DeleteFileProjectDir,
+			Path:   cleanDir,
+			Reason: reason,
+		})
+		res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s", cleanDir, reason))
+		return res, nil
+	}
+	res.RemovedFiles++
+	return res, nil
 }
 
 type reconstructedServiceSpec struct {
