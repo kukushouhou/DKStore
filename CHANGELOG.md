@@ -6,6 +6,14 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+### 问题修复
+- **参数配置顶栏展开入口高度不齐修复**：修复新增与更新容器的参数配置顶栏中，「项目配置 (compose.yaml)」「展开查看/编辑 compose.yaml」「.env 环境文件」与右侧「创建完成后立即启动」文字大小不一、上下错位的问题，统一顶栏及各参数卡片标题栏操作项的文字大小与水平对齐 ([`0172f35`](https://github.com/kukushouhou/DKStore/commit/0172f35))
+
+---
+
+### Fixes
+- **Config Editor Toolbar Action Alignment Fix**: Fixed uneven text sizes and vertical misalignment across the configuration title, `View / edit compose.yaml`, `.env file`, and `Start immediately after creation` controls in the container creation and update configuration toolbar, aligning all toolbar and card header actions on a uniform horizontal baseline ([`0172f35`](https://github.com/kukushouhou/DKStore/commit/0172f35))
+
 ## [v1.0.0-beta.7] - 2026-12-14
 
 ### 新功能
