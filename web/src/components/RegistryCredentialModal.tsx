@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
@@ -72,6 +72,21 @@ export function parseRegistryInputRef(raw: string): {
 
   const firstSlash = s.indexOf('/')
   if (firstSlash < 0) {
+    const colonIdx = s.indexOf(':')
+    if (colonIdx > 0) {
+      const hostPart = s.slice(0, colonIdx).trim()
+      const restPart = s.slice(colonIdx + 1).trim()
+      const isHostWithPort =
+        (hostPart.includes('.') || hostPart.toLowerCase() === 'localhost') && /^\d+$/.test(restPart)
+      if (!isHostWithPort && !hostPart.includes('.') && hostPart.toLowerCase() !== 'localhost') {
+        const imgName = hostPart.toLowerCase()
+        return {
+          domain: 'docker.io',
+          segments: ['library', imgName],
+          sampleImage: `docker.io/library/${imgName}:${restPart || 'latest'}`,
+        }
+      }
+    }
     let dom = s.toLowerCase()
     if (dom === 'index.docker.io' || dom === 'registry-1.docker.io') dom = 'docker.io'
     return { domain: dom, segments: [], sampleImage: '' }
@@ -151,6 +166,11 @@ export default function RegistryCredentialModal({
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null)
   const [saving, setSaving] = useState(false)
+  const existingCredsRef = useRef(existingCreds)
+
+  useEffect(() => {
+    existingCredsRef.current = existingCreds
+  }, [existingCreds])
 
   useEffect(() => {
     if (!open) return
@@ -163,7 +183,7 @@ export default function RegistryCredentialModal({
           ? `${parsed.domain}/${parsed.segments[0]}`
           : parsed.domain
       setSelectedScope(defaultScope)
-      const matched = existingCreds.find(
+      const matched = existingCredsRef.current.find(
         (c) => c.registry === defaultScope || defaultScope.startsWith(`${c.registry}/`),
       )
       setUsername(
@@ -184,7 +204,22 @@ export default function RegistryCredentialModal({
     setSelectedScope('')
     setUsername('')
     setSecret('')
-  }, [editingCred, existingCreds, open, pendingImage])
+  }, [editingCred, open, pendingImage])
+
+  useEffect(() => {
+    if (!open || !pendingImage || existingCreds.length === 0) return
+    const parsed = parseRegistryInputRef(pendingImage)
+    const defaultScope =
+      parsed.domain && parsed.segments.length >= 1
+        ? `${parsed.domain}/${parsed.segments[0]}`
+        : parsed.domain
+    const matched = existingCreds.find(
+      (c) => c.registry === defaultScope || defaultScope.startsWith(`${c.registry}/`),
+    )
+    if (matched?.username) {
+      setUsername((prev) => (prev ? prev : matched.username))
+    }
+  }, [existingCreds, open, pendingImage])
 
   const parsedRef = useMemo(() => parseRegistryInputRef(rawAddress), [rawAddress])
 

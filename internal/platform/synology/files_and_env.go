@@ -299,6 +299,11 @@ func (c *dsmClient) deleteDSMSharePathRecursive(ctx context.Context, sharePath s
 		"recursive": "true",
 	}, &startRes)
 	if startErr == nil && strings.TrimSpace(startRes.TaskID) != "" {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+		}
 		pollWait := 250 * time.Millisecond
 		if taskPollInterval < pollWait && taskPollInterval > 0 {
 			pollWait = taskPollInterval

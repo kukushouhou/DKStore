@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -48,6 +49,15 @@ type Deps struct {
 // Server 组装 HTTP 路由。
 type Server struct {
 	d Deps
+
+	loginLimitMu sync.Mutex
+	loginFails   map[string]loginFailRecord
+}
+
+type loginFailRecord struct {
+	fails        int
+	blockedUntil time.Time
+	lastFailAt   time.Time
 }
 
 // New 创建 API 服务。
@@ -68,7 +78,7 @@ func New(d Deps) *Server {
 			})
 		}
 	}
-	return &Server{d: d}
+	return &Server{d: d, loginFails: make(map[string]loginFailRecord)}
 }
 
 // Handler 返回根 http.Handler。
@@ -181,8 +191,11 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) langOf(r *http.Request) i18n.Lang {
-	cfg := s.d.Notify.LoadConfig(r.Context())
-	return i18n.FromRequest(r, i18n.Normalize(cfg.Locale))
+	var saved string
+	if s.d.Notify != nil {
+		saved = s.d.Notify.LoadConfig(r.Context()).Locale
+	}
+	return i18n.FromRequest(r, i18n.Normalize(saved))
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -256,15 +269,76 @@ func (s *Server) writeAuthError(w http.ResponseWriter, r *http.Request, err erro
 	}
 }
 
+func clientAttemptKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "local"
+}
+
+func (s *Server) checkLoginAllowed(r *http.Request) bool {
+	key := clientAttemptKey(r)
+	now := time.Now()
+	s.loginLimitMu.Lock()
+	defer s.loginLimitMu.Unlock()
+	if rec, ok := s.loginFails[key]; ok {
+		if now.Before(rec.blockedUntil) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) recordLoginResult(r *http.Request, ok bool) {
+	key := clientAttemptKey(r)
+	now := time.Now()
+	s.loginLimitMu.Lock()
+	defer s.loginLimitMu.Unlock()
+	if len(s.loginFails) > 256 {
+		for k, v := range s.loginFails {
+			if now.Sub(v.lastFailAt) > 15*time.Minute {
+				delete(s.loginFails, k)
+			}
+		}
+	}
+	if ok {
+		delete(s.loginFails, key)
+		return
+	}
+	rec := s.loginFails[key]
+	if now.Sub(rec.lastFailAt) > 10*time.Minute {
+		rec.fails = 0
+	}
+	rec.fails++
+	rec.lastFailAt = now
+	if rec.fails >= 8 {
+		backoff := time.Duration(min(30, (rec.fails-7)*3)) * time.Second
+		rec.blockedUntil = now.Add(backoff)
+	}
+	s.loginFails[key] = rec
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLoginAllowed(r) {
+		writeError(w, s.langOf(r), http.StatusTooManyRequests, "too_many_requests", "")
+		return
+	}
 	var body struct {
 		Password string `json:"password"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if err := s.d.Auth.Login(r.Context(), w, body.Password); err != nil {
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			s.recordLoginResult(r, false)
+		}
 		s.writeAuthError(w, r, err)
 		return
 	}
+	s.recordLoginResult(r, true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -273,9 +347,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleIssueDeviceTicket 仅允许受信任本机网关 Unix Socket 调用（如 OpenWrt LuCI rpcd），签发一次性设备免登交接票据。
+// handleIssueDeviceTicket 仅允许受信任本机 root 网关 Unix Socket 调用（如 OpenWrt LuCI rpcd），签发一次性设备免登交接票据。
 func (s *Server) handleIssueDeviceTicket(w http.ResponseWriter, r *http.Request) {
-	if !hostauth.IsTrustedGateway(r.Context()) {
+	if !hostauth.IsTrustedRootGateway(r.Context()) {
 		writeError(w, s.langOf(r), http.StatusForbidden, "forbidden", "")
 		return
 	}
@@ -295,7 +369,7 @@ func (s *Server) handleDeviceHandoff(w http.ResponseWriter, r *http.Request) {
 // handleSetup 首次设置管理员密码（仅未设置密码时可用；套件模式下必须已通过宿主管理员认证），成功后直接登录。
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	st := s.d.Auth.Status(r.Context(), r)
-	if st.Mode == auth.ModeDevice && !st.Authenticated {
+	if st.Mode != auth.ModeSetupRequired && !st.Authenticated {
 		writeError(w, s.langOf(r), http.StatusUnauthorized, "unauthorized", "")
 		return
 	}
@@ -312,6 +386,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 // handleSetPassword 修改管理员密码（必须已设置密码并提供旧密码；若为飞牛免密设备态首次设置密码则直接初始化）。
 func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLoginAllowed(r) {
+		writeError(w, s.langOf(r), http.StatusTooManyRequests, "too_many_requests", "")
+		return
+	}
 	var body struct {
 		OldPassword string `json:"oldPassword"`
 		NewPassword string `json:"newPassword"`
@@ -327,6 +405,7 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.d.Auth.SetPassword(r.Context(), w, body.OldPassword, body.NewPassword); err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
+			s.recordLoginResult(r, false)
 			// 旧密码错误不应让前端误判为会话失效（401），用 400 返回
 			writeError(w, s.langOf(r), http.StatusBadRequest, "invalid_credentials", "")
 			return
@@ -334,6 +413,7 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthError(w, r, err)
 		return
 	}
+	s.recordLoginResult(r, true)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

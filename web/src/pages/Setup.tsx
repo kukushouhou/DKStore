@@ -33,6 +33,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import {
   api,
   ApiError,
+  copyTextSafe,
   showApiError,
   type AuthStatus,
   type HostInput,
@@ -232,7 +233,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
           }
         : {
             name: finalName,
-            kind: authStatus?.installMode === 'synology' ? 'synology' : 'docker',
+            kind: authStatus?.installMode === 'synology_spk' ? 'synology' : 'docker',
             transport: 'ssh',
             address: sshAddress.trim() || '127.0.0.1',
             port: sshPort || 22,
@@ -891,8 +892,9 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
                     type="text"
                     icon={<CopyOutlined />}
                     onClick={() => {
-                      navigator.clipboard.writeText(COMPOSE_SNIPPET)
-                      message.success(t.detail.copied)
+                      void copyTextSafe(COMPOSE_SNIPPET).then((ok) => {
+                        if (ok) message.success(t.detail.copied)
+                      })
                     }}
                   >
                     {t.detail.copyCmd}
@@ -928,8 +930,9 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
                     type="text"
                     icon={<CopyOutlined />}
                     onClick={() => {
-                      navigator.clipboard.writeText(DOCKER_RUN_SNIPPET)
-                      message.success(t.detail.copied)
+                      void copyTextSafe(DOCKER_RUN_SNIPPET).then((ok) => {
+                        if (ok) message.success(t.detail.copied)
+                      })
                     }}
                   >
                     {t.detail.copyCmd}

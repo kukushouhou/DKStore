@@ -98,7 +98,7 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 
 	if lcTr, ok := execTr.(transport.ComposeLifecycleTransport); ok && req.Project != nil && (len(req.Project.ConfigFiles) > 0 || req.Project.WorkingDir != "") {
 		if action == string(platform.ActionStart) && len(projContainerIDs) == 0 {
-			if _, err := lcTr.ExecComposeAction(ctx, req.Project.WorkingDir, req.Project.ConfigFiles, req.Project.EnvFiles, projName, "up", []string{"-d", "--no-build"}); err == nil {
+			if _, err := lcTr.ExecComposeAction(ctx, req.Project.WorkingDir, req.Project.ConfigFiles, req.Project.EnvFiles, projName, "up", nil); err == nil {
 				return nil
 			}
 		} else if _, err := lcTr.ExecComposeAction(ctx, req.Project.WorkingDir, req.Project.ConfigFiles, req.Project.EnvFiles, projName, action, nil); err == nil {

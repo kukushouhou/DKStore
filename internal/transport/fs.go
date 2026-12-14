@@ -70,7 +70,26 @@ type HostFileWriteTransport interface {
 
 const MaxUploadFileBytes = 32 << 20 // 32 MiB
 
-// ValidateFullWriteFilePath 校验写入目标主机单文件的完整绝对路径是否安全。
+func isSensitiveFileBaseName(base string) bool {
+	switch strings.ToLower(strings.TrimSpace(base)) {
+	case "secret.key", "dkstore.db", "dkstore.db-wal", "dkstore.db-shm",
+		"authorized_keys", "authorized_keys2", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+		"shadow", "gshadow", "sudoers", "master.passwd":
+		return true
+	}
+	return false
+}
+
+func hasForbiddenSegment(slashPath string) bool {
+	for _, seg := range strings.Split(slashPath, "/") {
+		if strings.EqualFold(seg, ".ssh") {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateFullWriteFilePath 校验读写目标主机单文件的完整绝对路径是否安全。
 func ValidateFullWriteFilePath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.ContainsRune(trimmed, 0) || strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, "\\") {
@@ -84,7 +103,7 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 			return "", err
 		}
 		base := path.Base(normSlash)
-		if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t:*?\"<>|") {
+		if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t:*?\"<>|") || isSensitiveFileBaseName(base) || hasForbiddenSegment(cleanDir+"/"+base) {
 			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 		}
 		return cleanDir + "/" + base, nil
@@ -93,7 +112,7 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	clean := path.Clean(normSlash)
-	if clean == "/" || clean == "." {
+	if clean == "/" || clean == "." || hasForbiddenSegment(clean) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	dir := path.Dir(clean)
@@ -101,7 +120,7 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 		return "", err
 	}
 	base := path.Base(clean)
-	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t") {
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t") || isSensitiveFileBaseName(base) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	return clean, nil
@@ -109,12 +128,37 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 
 func isForbiddenCreateDir(p string) bool {
 	clean := normalizePosixDir(p)
-	if clean == "/" || isPseudoReadOnlyDir(clean) {
+	if clean == "/" || isPseudoReadOnlyDir(clean) || hasForbiddenSegment(clean) {
 		return true
 	}
-	for _, sys := range []string{"/bin", "/boot", "/etc", "/lib", "/lib32", "/lib64", "/run", "/sbin", "/usr", "/var/run", "/var/lock", "/var/packages"} {
+	for _, sys := range []string{
+		"/bin", "/boot", "/etc", "/lib", "/lib32", "/lib64", "/run", "/sbin", "/usr",
+		"/var/run", "/var/lock", "/var/packages", "/var/apps", "/var/lib/docker", "/var/lib/dkstore",
+	} {
 		if clean == sys || strings.HasPrefix(clean, sys+"/") {
 			return true
+		}
+	}
+	// 拦截飞牛 fnOS 系统套件内部目录（/vol1/@appcenter、/vol1/@appconf、/vol1/@apphome 等）
+	if strings.HasPrefix(clean, "/vol") {
+		rest := clean[len("/vol"):]
+		idx := strings.IndexByte(rest, '/')
+		if idx > 0 {
+			allDigits := true
+			for i := 0; i < idx; i++ {
+				if rest[i] < '0' || rest[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				sub := rest[idx:]
+				for _, fnSys := range []string{"/@appcenter", "/@appconf", "/@apphome"} {
+					if sub == fnSys || strings.HasPrefix(sub, fnSys+"/") {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
@@ -129,8 +173,14 @@ func validateFullCreateDirPath(raw string) (string, error) {
 	normSlash := strings.ReplaceAll(trimmed, "\\", "/")
 	if len(normSlash) >= 3 && normSlash[1] == ':' && normSlash[2] == '/' {
 		cleanWin := normSlash[:2] + path.Clean(normSlash[2:])
-		if cleanWin == normSlash[:2]+"/" {
+		if cleanWin == normSlash[:2]+"/" || hasForbiddenSegment(cleanWin[2:]) {
 			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+		}
+		lowerSub := strings.ToLower(cleanWin[2:])
+		for _, winSys := range []string{"/windows", "/program files", "/program files (x86)", "/programdata"} {
+			if lowerSub == winSys || strings.HasPrefix(lowerSub, winSys+"/") {
+				return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+			}
 		}
 		for _, seg := range strings.Split(strings.TrimPrefix(cleanWin[2:], "/"), "/") {
 			if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\r\n\t:*?\"<>|") {

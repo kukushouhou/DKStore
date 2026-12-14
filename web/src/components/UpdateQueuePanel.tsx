@@ -384,6 +384,16 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                           {t.home.errLinkMirror}
                         </Typography.Link>
                       )}
+                      {job.errorAction === 'cred' && job.targetImageRef && (
+                        <Typography.Link
+                          onClick={() =>
+                            useUIStore.getState().setActiveRegCredTarget(job.targetImageRef || null)
+                          }
+                          style={{ fontSize: 12, fontWeight: 500, whiteSpace: 'nowrap' }}
+                        >
+                          {t.home.errLinkCred}
+                        </Typography.Link>
+                      )}
                       <Typography.Link
                         onClick={() => setActiveLogJobId(job.id)}
                         style={{ fontSize: 12, whiteSpace: 'nowrap' }}

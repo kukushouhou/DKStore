@@ -206,6 +206,7 @@ interface UIState {
   queuePillPulseSeq: number
   activeLogJobId: string | null
   activeMirrorHostId: string | null
+  activeRegCredTarget: string | null
   createModalOpen: boolean
   createInitialHostId: string | null
   setThemeMode: (m: ThemeMode) => void
@@ -221,6 +222,7 @@ interface UIState {
   onQueuePanelExitComplete: () => void
   setActiveLogJobId: (jobId: string | null) => void
   setActiveMirrorHostId: (hostId: string | null) => void
+  setActiveRegCredTarget: (target: string | null) => void
   openCreateModal: (hostId?: string | null) => void
   closeCreateModal: () => void
   dismissQueueJob: (jobId: string) => void
@@ -243,6 +245,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   queuePillPulseSeq: 0,
   activeLogJobId: null,
   activeMirrorHostId: null,
+  activeRegCredTarget: null,
   createModalOpen: false,
   createInitialHostId: null,
   setThemeMode: (m) => {
@@ -328,6 +331,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
   setActiveLogJobId: (jobId) => set({ activeLogJobId: jobId }),
   setActiveMirrorHostId: (hostId) => set({ activeMirrorHostId: hostId }),
+  setActiveRegCredTarget: (target) => set({ activeRegCredTarget: target }),
   openCreateModal: (hostId) =>
     set({ createModalOpen: true, createInitialHostId: hostId ?? null }),
   closeCreateModal: () =>

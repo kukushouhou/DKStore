@@ -320,3 +320,70 @@ func TestFnOSGatewayVerify(t *testing.T) {
 		t.Fatalf("non-admin gateway user must fail: %+v", res)
 	}
 }
+
+func TestSynologyDSM7NonRootWebAPIFallback_RejectsForgedCookieAndNonAdmin(t *testing.T) {
+	dsmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ck, _ := r.Cookie("id")
+		sid := ""
+		if ck != nil {
+			sid = ck.Value
+		}
+		switch r.URL.Path {
+		case "/webman/login.cgi":
+			switch sid {
+			case "real_admin_sid_12345678":
+				_, _ = w.Write([]byte(`{"SynoToken":"tok_admin","result":"success","success":true}`))
+			case "real_family_sid_12345678":
+				_, _ = w.Write([]byte(`{"SynoToken":"tok_bob","result":"success","success":true}`))
+			default:
+				_, _ = w.Write([]byte(`{"reason":"error_cantlogin","result":"error","success":false}`))
+			}
+		case "/webapi/entry.cgi":
+			tok := r.Header.Get("X-SYNO-TOKEN")
+			if sid == "real_admin_sid_12345678" && tok == "tok_admin" {
+				_, _ = w.Write([]byte(`{"data":{"username":"kukushouhou"},"success":true}`))
+				return
+			}
+			if sid == "real_family_sid_12345678" && tok == "tok_bob" {
+				_, _ = w.Write([]byte(`{"data":{"username":"bob"},"success":true}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"error":{"code":119},"success":false}`))
+		}
+	}))
+	defer dsmSrv.Close()
+
+	// Simulate DSM 7 non-root package user: authenticate.cgi ALWAYS fails with exit code 5
+	fr := &fakeRunner{fn: func(name string, args []string, env []string) ([]byte, error) {
+		if name == synoAuthCGI {
+			return nil, errors.New("exit status 5")
+		}
+		if name == synoIDBin && len(args) >= 2 {
+			if args[1] == "kukushouhou" {
+				return []byte("users administrators docker\n"), nil
+			}
+			return []byte("users\n"), nil
+		}
+		return nil, errors.New("unexpected")
+	}}
+	v := New(ModeSynology, fr.run, synoFS())
+	v.synoWebAPIURL = dsmSrv.URL
+
+	// 1. Forged 16+ char id cookie MUST be rejected!
+	forged := v.Verify(context.Background(), reqWithCookies(map[string]string{"id": "12345678901234567890"}))
+	if forged.OK || forged.Reason != ReasonSessionInvalid {
+		t.Fatalf("forged 16+ char cookie must be rejected, got %+v", forged)
+	}
+
+	// 2. Logged-in non-admin family DSM user MUST be rejected with ReasonNotAdmin!
+	nonAdmin := v.Verify(context.Background(), reqWithCookies(map[string]string{"id": "real_family_sid_12345678"}))
+	if nonAdmin.OK || nonAdmin.Reason != ReasonNotAdmin || nonAdmin.User != "bob" {
+		t.Fatalf("non-admin DSM user must be rejected with ReasonNotAdmin, got %+v", nonAdmin)
+	}
+
+	// 3. Real DSM administrator session passes cleanly!
+	adminRes := v.Verify(context.Background(), reqWithCookies(map[string]string{"id": "real_admin_sid_12345678"}))
+	if !adminRes.OK || adminRes.User != "kukushouhou" {
+		t.Fatalf("real DSM admin session should pass, got %+v", adminRes)
+	}
+}

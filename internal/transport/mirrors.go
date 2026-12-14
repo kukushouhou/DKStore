@@ -1331,10 +1331,12 @@ func ProbeMirrorViaGoHTTP(ctx context.Context, mirrorURL string) (bool, int64, s
 	hc := &http.Client{
 		Timeout: 7 * time.Second,
 		Transport: &http.Transport{
-			Proxy:           http.ProxyFromEnvironment,
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			Proxy:             http.ProxyFromEnvironment,
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+	defer hc.CloseIdleConnections()
 	_ = os.Getenv("HTTPS_PROXY")
 	start := time.Now()
 	req, err := http.NewRequestWithContext(pctx, http.MethodGet, clean+"/v2/", nil)

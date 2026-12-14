@@ -140,7 +140,7 @@ func (c *Client) clearRegistryUpstream404Cache(ctx context.Context, regHost stri
 	if c == nil || c.st == nil || c.st.DB == nil || regHost == "" {
 		return
 	}
-	_, _ = c.st.DB.ExecContext(ctx, `DELETE FROM http_cache WHERE key LIKE ?`, "up404:"+regHost+"/%")
+	_, _ = c.st.DB.ExecContext(ctx, `DELETE FROM registry_cache WHERE k LIKE ?`, "up404:"+regHost+"/%")
 }
 
 // getCredentialForRepo 按最长前缀匹配查找适用于指定 (reg, repo) 的已存仓库凭证。

@@ -517,8 +517,10 @@ func (a *Adapter) CreateComposeProject(
 	}
 
 	fileExistedBefore := false
-	if _, rErr := a.tr.ReadFile(ctx, composePath); rErr == nil {
+	var prevComposeBytes []byte
+	if oldCompose, rErr := a.tr.ReadFile(ctx, composePath); rErr == nil {
 		fileExistedBefore = true
+		prevComposeBytes = oldCompose
 	}
 
 	defaultEnvPath := path.Join(workDir, ".env")
@@ -689,11 +691,14 @@ func (a *Adapter) CreateComposeProject(
 
 	if runErr != nil {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+		if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+			_, _ = cleanTr.ExecComposeDown(rctx, workDir, cfgFiles, envFiles, projName, false)
+		}
 		rollbackEnv(rctx)
-		if !fileExistedBefore {
-			if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
-				_ = cleanTr.RemoveHostPaths(rctx, []string{composePath})
-			}
+		if fileExistedBefore {
+			_ = execTr.WriteFileAtomic(rctx, composePath, prevComposeBytes, "")
+		} else if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+			_ = cleanTr.RemoveHostPaths(rctx, []string{composePath})
 		}
 		cancel()
 		errCode := "recreate_failed"

@@ -148,6 +148,11 @@ type dialRuntimeCall struct {
 	err  error
 }
 
+type pooledDSMSession struct {
+	fingerprint string
+	sess        *synology.DSMSession
+}
+
 // Registry 管理主机与凭证。
 type Registry struct {
 	st  *store.Store
@@ -155,6 +160,9 @@ type Registry struct {
 
 	tokMu  sync.Mutex
 	tokens map[string]stashedToken
+
+	dsmMu   sync.Mutex
+	dsmPool map[string]*pooledDSMSession
 
 	rtMu          sync.Mutex
 	rtPool        map[string]*pooledRuntimeAdapter
@@ -174,6 +182,7 @@ func NewRegistry(st *store.Store, box *secret.Box) *Registry {
 		st:            st,
 		box:           box,
 		tokens:        make(map[string]stashedToken),
+		dsmPool:       make(map[string]*pooledDSMSession),
 		rtPool:        make(map[string]*pooledRuntimeAdapter),
 		rtInflight:    make(map[string]*dialRuntimeCall),
 		infoProbeAt:   make(map[string]time.Time),
@@ -245,7 +254,69 @@ func (r *Registry) Close() error {
 	for _, ad := range toClose {
 		_ = ad.Close()
 	}
+	r.closeAllDSMSessions()
 	return nil
+}
+
+func dsmConfigFingerprint(cfg synology.DSMConfig) string {
+	return strings.TrimRight(strings.TrimSpace(cfg.URL), "/") + "\x00" +
+		strings.TrimSpace(cfg.Username) + "\x00" +
+		cfg.Secret + "\x00" +
+		cfg.DeviceToken
+}
+
+func (r *Registry) acquireDSMSession(hostID string, cfg synology.DSMConfig) *synology.DSMSession {
+	if strings.TrimSpace(cfg.URL) == "" {
+		return nil
+	}
+	fp := dsmConfigFingerprint(cfg)
+	var oldSess *synology.DSMSession
+	r.dsmMu.Lock()
+	if r.dsmPool == nil {
+		r.dsmPool = make(map[string]*pooledDSMSession)
+	}
+	if cur := r.dsmPool[hostID]; cur != nil && cur.fingerprint == fp && cur.sess != nil {
+		sess := cur.sess
+		r.dsmMu.Unlock()
+		return sess
+	} else if cur != nil {
+		oldSess = cur.sess
+	}
+	sess := synology.NewSharedDSMSession(cfg)
+	r.dsmPool[hostID] = &pooledDSMSession{fingerprint: fp, sess: sess}
+	r.dsmMu.Unlock()
+	if oldSess != nil {
+		go oldSess.Close()
+	}
+	return sess
+}
+
+func (r *Registry) closeDSMSession(hostID string) {
+	r.dsmMu.Lock()
+	var oldSess *synology.DSMSession
+	if cur := r.dsmPool[hostID]; cur != nil {
+		oldSess = cur.sess
+		delete(r.dsmPool, hostID)
+	}
+	r.dsmMu.Unlock()
+	if oldSess != nil {
+		oldSess.Close()
+	}
+}
+
+func (r *Registry) closeAllDSMSessions() {
+	r.dsmMu.Lock()
+	var list []*synology.DSMSession
+	for id, cur := range r.dsmPool {
+		if cur != nil && cur.sess != nil {
+			list = append(list, cur.sess)
+		}
+		delete(r.dsmPool, id)
+	}
+	r.dsmMu.Unlock()
+	for _, s := range list {
+		s.Close()
+	}
 }
 
 func (r *Registry) evictRuntimeAdapter(hostID string) {
@@ -1751,6 +1822,7 @@ func buildSaveVerifyError(res *TestResult, lang i18n.Lang) error {
 // Delete 删除主机（级联删除其下的 app / service）及其加密凭据记录。
 func (r *Registry) Delete(ctx context.Context, id string) error {
 	r.evictRuntimeAdapter(id)
+	r.closeDSMSession(id)
 	return r.withTx(ctx, func(tx *sql.Tx) error {
 		refs, err := loadRefs(ctx, tx, id)
 		if err != nil {
@@ -1815,6 +1887,7 @@ func (r *Registry) testConnection(ctx context.Context, in CreateOrUpdateInput, l
 			Secret:        in.DSMSecret,
 			OTPCode:       in.DSMOTPCode,
 			DeviceToken:   in.DSMDeviceToken,
+			Session:       "DKStoreTest",
 			SkipTLSVerify: true,
 		})
 		defer ad.Close()
@@ -1947,11 +2020,13 @@ func (r *Registry) testConnection(ctx context.Context, in CreateOrUpdateInput, l
 			URL:           in.DSMURL,
 			Username:      in.DSMUser,
 			Secret:        in.DSMSecret,
+			Session:       "DKStoreTest",
 			SkipTLSVerify: true,
 		})
 	} else {
 		ad = docker.New("test", sshTr)
 	}
+	defer ad.Close()
 	info, err := ad.Probe(ctx)
 	if err != nil {
 		res.Steps = append(res.Steps, StepResult{
@@ -2047,9 +2122,11 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 		SkipTLSVerify: true,
 	}
 
+	dsmSess := r.acquireDSMSession(h.ID, dsmCfg)
+
 	if h.Transport == "dsm_api" {
 		h.TransportMode = "dsm_api"
-		ad := synology.New(h.ID, nil, dsmCfg)
+		ad := synology.NewWithSharedSession(h.ID, nil, dsmCfg, dsmSess)
 		// 主动登录一次：登录失败时立即标记离线
 		if err := ad.Login(ctx); err != nil {
 			_ = ad.Close()
@@ -2065,7 +2142,7 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 	if h.Transport == "local" {
 		tr := transport.NewLocal("")
 		if h.Kind == "synology" || isSynologyTarget(ctx, tr) {
-			return synology.New(h.ID, tr, dsmCfg), h, nil
+			return synology.NewWithSharedSession(h.ID, tr, dsmCfg, dsmSess), h, nil
 		}
 		return docker.New(h.ID, tr), h, nil
 	}
@@ -2126,7 +2203,7 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 			h.Kind = "synology"
 			_, _ = r.st.DB.ExecContext(ctx, `UPDATE host SET kind='synology' WHERE id=?`, h.ID)
 		}
-		return synology.New(h.ID, sshTr, dsmCfg), h, nil
+		return synology.NewWithSharedSession(h.ID, sshTr, dsmCfg, dsmSess), h, nil
 	}
 	if h.Kind != "fnos" && isFnOSTarget(ctx, sshTr) {
 		h.Kind = "fnos"

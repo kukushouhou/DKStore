@@ -39,6 +39,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   api,
   ApiError,
+  copyTextSafe,
   showApiError,
   type HostInput,
   type HostItem,
@@ -825,8 +826,9 @@ export default function HostsPage() {
                               size="small"
                               icon={<CopyOutlined />}
                               onClick={() => {
-                                navigator.clipboard.writeText(generatedPubKey)
-                                message.success(t.detail.copied)
+                                void copyTextSafe(generatedPubKey).then((ok) => {
+                                  if (ok) message.success(t.detail.copied)
+                                })
                               }}
                             >
                               {t.detail.copyCmd}

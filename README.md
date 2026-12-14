@@ -1,4 +1,4 @@
-# DKStore — Intuitive, Hassle-Free Docker App Updater
+# DKStore — Intuitive, Lightweight Docker Manager & App Updater
 
 <p>
   <strong>English</strong> · <a href="./README_zh-CN.md">简体中文</a> · <a href="./CHANGELOG.md">Changelog</a> · <a href="https://github.com/kukushouhou/DKStore/releases">Releases</a>
@@ -12,37 +12,40 @@
   <img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64%20%7C%20armv7-2496ed?style=flat-square" alt="Docker Multi-Arch" />
 </p>
 
-**DKStore** is a Docker app updater that **coexists seamlessly with native NAS Docker managers** (such as Synology Container Manager and fnOS Docker), with native installer packages for Synology DSM, fnOS, and iStoreOS / OpenWrt. Check real version numbers behind `latest`, upgrade or roll back existing containers in place without migrating stacks, and **restore your own paths, ports, and passwords in one click** when pasting new upstream configs.
+**DKStore** is a lightweight Docker container manager and app updater designed for home NAS and personal servers. It **coexists seamlessly with native NAS Docker managers** (such as Synology Container Manager and fnOS Docker) via native installer packages for Synology DSM, fnOS, and iStoreOS / OpenWrt — letting you see real version numbers behind `latest`, deploy or edit containers visually, upgrade or roll back in place without migrating stacks, and clean up residual directories on uninstall.
 
 ---
 
 ## Key Highlights
 
 - **Native Platform Packages & Seamless NAS Manager Coexistence**  
-  Ships native installers for Synology DSM (`.spk`), fnOS (`.fpk`), iStoreOS (`.run`), and OpenWrt (`.ipk`/`.apk`) alongside Docker, Linux, and Windows builds — install from your system center and launch directly from the desktop without a second login. **No stack migration needed**: containers created in Synology Container Manager, fnOS Docker, or CLI upgrade in place while remaining fully managed in your native UI (single-service upgrades never restart sibling databases, and system package containers stay read-only), with **SSH-free Synology access** and multi-host SSH management built in.
+  Ships native installers for Synology DSM (`.spk`), fnOS (`.fpk`), iStoreOS (`.run`), and OpenWrt (`.ipk`/`.apk`) alongside Docker, Linux, and Windows builds — install from your system center and launch directly from the desktop without a second login. **No stack migration needed**: containers created in Synology Container Manager, fnOS Docker, or CLI can be managed and upgraded in place while remaining fully managed in your native UI (single-service upgrades never restart sibling databases, and system package containers stay read-only), with **SSH-free Synology access** and multi-host SSH management built in.
   <p><a href="./assets/screenshots/hosts-en.png"><img src="./assets/screenshots/hosts-en.png" width="560" alt="Native Install & Multi-Device Management" /></a></p>
 
-- **Paste New Configs & Click "Restore Personalized" in One Step**  
-  No more line-by-line copying when upstream releases change `compose.yaml` or `docker run` templates: the top config and bottom visual form stay in live two-way sync, and clicking **"Restore Personalized"** brings back your custom paths, ports, and passwords while keeping the new image version and newly added options. Missing original `compose.yaml` files are reconstructed automatically from running containers with a visual folder picker.
+- **Visual Container Creation Wizard, `.env` Upload & Scoped Registry Credentials**  
+  Create standalone containers or multi-service Compose projects via online registry search, image name, `docker run` commands, or `compose.yaml` imports; check live host port conflicts (with one-click random free-port assignment) and browse/create target host folders; manage collapsible `.env` / `env_file` panels with required-variable (`${VAR:?hint}`) prompts, random secret generation, one-step local file upload, and registry/namespace/single-image scoped private registry credentials.
+
+- **Edit Configs Anytime, Compare Diffs & Click "Restore Personalized"**  
+  Open any container or project from the Containers list to edit ports, bind mounts, named volumes, and environment variables visually (with a **Compare Old Config** diff view); when pasting new upstream `compose.yaml` or `docker run` templates, the top text and bottom visual form stay in live two-way sync, and clicking **"Restore Personalized"** restores your custom paths, ports, and passwords while keeping the new image version and newly added options.
   <p><a href="./assets/screenshots/config-update-en.png"><img src="./assets/screenshots/config-update-en.png" width="560" alt="Update with Config & Restore Personalized" /></a></p>
 
-- **See Real Versions, Pick Tags & Lock Version Prefixes**  
-  Looks up the real version behind `latest` (e.g., `latest (v1.4.1)`), separates routine updates from **Caution Updates** (major jumps and databases) with direct links to release notes, and offers a **Pre-release** toggle, **By Version / By Time** sorting, and **version prefix locking** (e.g., stay on `2.x`).
+- **See Real Versions, Skip Releases & Lock Version Prefixes**  
+  Resolves the real version behind `latest` (e.g., `latest (v1.4.1)`) and highlights same-version image rebuild hashes, separates routine updates from **Caution Updates** (major jumps and databases) with direct links to release notes, and supports one-click **Skip Version**, muting removed `404` upstream repositories, a **Pre-release** toggle, **By Version / By Time** sorting, and **version prefix locking** (e.g., stay on `2.x`).
   <p>
     <a href="./assets/screenshots/updates-en.png"><img src="./assets/screenshots/updates-en.png" width="405" alt="App Updates Home" /></a>
     <a href="./assets/screenshots/version-picker-en.png"><img src="./assets/screenshots/version-picker-en.png" width="405" alt="Version Picker" /></a>
   </p>
 
-- **One-Click Web Access, Start/Stop Controls & Custom Labels**  
-  Click an app icon to open its web UI directly; set custom display names, external URLs, notes, and filterable tags, and start, stop, or restart containers from Home cards or the Containers list (updating a stopped container lets you choose **Update Only** or **Update & Start**).
+- **One-Click Web Access, Health-Check Tooltips & Clean Uninstall**  
+  Click an app icon to open its web UI directly; set custom display names, external URLs, notes, and filterable tags, and hover `Unhealthy` badges to inspect health-check failure output; uninstalling projects optionally cleans up dedicated project folders, `compose.yaml`, `.env`, and named Docker volumes (strictly protecting shared-folder roots and shared volumes), with inline residual folder cleanup when browsing directories or reinstalling under an existing name.
   <p><a href="./assets/screenshots/containers-en.png"><img src="./assets/screenshots/containers-en.png" width="560" alt="Containers List" /></a></p>
 
 - **Clear Error Reasons, Auto-Resume & One-Click Rollback**  
-  Resumes interrupted image downloads automatically; translates daemon errors into clear reasons (timeouts, full disk, port conflicts) with a one-click **Retry** button and automatic config restoration on startup failure; saves version history and logs for instant **Roll Back**.
+  Resumes interrupted image downloads automatically; translates daemon errors into clear reasons (timeouts, full disk, port conflicts, missing registry credentials) with quick mirror/credential links, one-click **Retry**, and automatic config restoration on startup failure; saves version history and logs for instant **Roll Back**.
   <p><a href="./assets/screenshots/history-en.png"><img src="./assets/screenshots/history-en.png" width="560" alt="Update History & Rollback" /></a></p>
 
-- **Push Notifications & DKStore Self-Update**  
-  Supports scheduled checks and push alerts via **Telegram, Bark, WeCom, ntfy, and Webhooks**; DKStore itself supports Auto Update, Notify Only, or one-click online / offline package upgrades across all platforms with all data preserved.
+- **10-Provider Push Notifications & DKStore Self-Update**  
+  Supports multi-instance notification channels across **Telegram, Bark, WeCom, DingTalk Bot, Feishu Bot, ServerChan, PushPlus, Gotify, ntfy, and Custom Webhooks**; DKStore itself supports Auto Update, Notify Only, or one-click online / offline package upgrades across all platforms with all data preserved.
   <p><a href="./assets/screenshots/settings-en.png"><img src="./assets/screenshots/settings-en.png" width="560" alt="DKStore Self-Update & Settings" /></a></p>
 
 ---
@@ -119,7 +122,7 @@ services:
 
 ## Development & Building from Source
 
-Requires Go `1.24+` and Node.js `20+` (the production web bundle in `web/dist/app` is embedded into the Go binary at compile time).
+Requires Go `1.27+` and Node.js `24+` (the production web bundle in `web/dist/app` is embedded into the Go binary at compile time).
 
 ```bash
 # 1. Build embedded web frontend
@@ -132,6 +135,6 @@ go run ./cmd/dkstore --listen :8090 --data ./data
 go vet ./... && go test ./...
 
 # 4. Build all multi-platform release packages into dist/
-go run ./tools/build_release.go -version v0.7.0
+go run ./tools/build_release.go -version "v1.0.0"
 ```
 

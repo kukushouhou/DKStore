@@ -470,7 +470,7 @@ function HostMirrorModalBody({
         title: t.hosts.mirrorSynoConfirmTitle,
         content: t.hosts.mirrorSynoConfirmDesc.replace(
           '{names}',
-          affectedSynoNames.join('、'),
+          affectedSynoNames.join(locale === 'zh-CN' ? '、' : ', '),
         ),
         okText: t.hosts.mirrorSynoConfirmOk,
         cancelText: t.ignoreModal.cancel,

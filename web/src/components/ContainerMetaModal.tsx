@@ -192,7 +192,7 @@ function ContainerMetaModalBody({
 }) {
   const { token } = theme.useToken()
   const screens = Grid.useBreakpoint()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const qc = useQueryClient()
 
   const [scopeId, setScopeId] = useState<string>(context.defaultScopeId)
@@ -421,7 +421,8 @@ function ContainerMetaModalBody({
         <Flex vertical gap={8}>
           <Flex align="center" justify="space-between" gap={8}>
             <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-              {t.metaModal.policyLabel}：
+              {t.metaModal.policyLabel}
+              {locale === 'zh-CN' ? '：' : ':'}
             </Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
               {t.home.servicesCount.replace('{count}', String(context.scopes.length - 1))}
@@ -493,7 +494,8 @@ function ContainerMetaModalBody({
       return (
         <Flex vertical gap={8}>
           <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-            {t.metaModal.policyLabel}：
+            {t.metaModal.policyLabel}
+            {locale === 'zh-CN' ? '：' : ':'}
           </Typography.Text>
           <div
             style={{
@@ -514,7 +516,8 @@ function ContainerMetaModalBody({
       <Flex vertical gap={8}>
         <Flex align="center" justify="space-between" gap={8} wrap="wrap">
           <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-            {t.metaModal.policyLabel}：
+            {t.metaModal.policyLabel}
+            {locale === 'zh-CN' ? '：' : ':'}
           </Typography.Text>
           {activeScope.currentVersion && (
             <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>

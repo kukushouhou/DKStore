@@ -942,7 +942,7 @@ export default function HomePage() {
       <RegistryCredentialModal
         open={regCredModalOpen}
         trigger="check"
-        pendingImage={regCredTarget.includes('/') ? regCredTarget : undefined}
+        pendingImage={regCredTarget || undefined}
         existingCreds={regCredsQuery.data?.items ?? []}
         onClose={() => setRegCredModalOpen(false)}
         onSaved={() => {

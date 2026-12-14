@@ -22,3 +22,39 @@ func TestGenerateEd25519KeyPair(t *testing.T) {
 		t.Fatalf("ParsePrivateKey failed: %v", err)
 	}
 }
+
+func TestValidateFullWriteFilePath_BlocksSensitiveAndSystemPaths(t *testing.T) {
+	blocked := []string{
+		"/root/.ssh/authorized_keys",
+		"/root/.ssh/config",
+		"/home/alice/.ssh/id_ed25519",
+		"/volume1/homes/admin/.ssh/id_rsa",
+		"/var/apps/dkstore/var/secret.key",
+		"/vol1/@appcenter/dkstore/config",
+		"/var/lib/dkstore/dkstore.db",
+		"/data/secret.key",
+		"/data/dkstore.db",
+		"/etc/passwd",
+		"C:/Windows/System32/drivers/etc/hosts",
+		"C:/Users/admin/.ssh/id_rsa",
+		"F:/docker/app/secret.key",
+	}
+	for _, p := range blocked {
+		if got, err := ValidateFullWriteFilePath(p); err == nil {
+			t.Fatalf("expected %q to be blocked, got clean=%q", p, got)
+		}
+	}
+
+	allowed := []string{
+		"/volume1/docker/lvyou-production/.env",
+		"/root/stacks/immich/.env",
+		"/home/alice/compose/app/config.yaml",
+		"/vol1/1000/docker/jellyfin/.env",
+		"F:/docker/myapp/.env",
+	}
+	for _, p := range allowed {
+		if _, err := ValidateFullWriteFilePath(p); err != nil {
+			t.Fatalf("expected %q to be allowed, got err=%v", p, err)
+		}
+	}
+}

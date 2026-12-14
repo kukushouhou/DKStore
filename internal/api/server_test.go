@@ -290,3 +290,54 @@ func TestSaveSettings_WakesSelfUpdateNotifyAfterChannelConfigured(t *testing.T) 
 		t.Fatalf("expected PUT /api/v1/settings to immediately trigger pending store update push once, got %d", got)
 	}
 }
+
+type fakeHostVerifier struct {
+	mode string
+	res  hostauth.Result
+}
+
+func (f fakeHostVerifier) InstallMode() string { return f.mode }
+func (f fakeHostVerifier) Supported() bool     { return true }
+func (f fakeHostVerifier) Verify(_ context.Context, r *http.Request) hostauth.Result {
+	if hostauth.IsTrustedGateway(r.Context()) {
+		return hostauth.Result{OK: true, User: "admin"}
+	}
+	return f.res
+}
+
+func TestHandleSetup_RejectsUnauthenticatedHostPackageTakeover(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Simulate fnOS zero-setup mode where no password is set and direct :8090 TCP caller has no host gateway auth
+	authSvc := auth.New(st, fakeHostVerifier{
+		mode: hostauth.ModeFnOS,
+		res:  hostauth.Result{Reason: hostauth.ReasonNoFnOSGateway},
+	})
+	srv := New(Deps{
+		Log:   slog.Default(),
+		Store: st,
+		Auth:  authSvc,
+	}).Handler()
+
+	// 1. Direct untrusted TCP caller attempting POST /api/v1/auth/setup MUST get 401
+	unauthRec := httptest.NewRecorder()
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", strings.NewReader(`{"password":"attacker_pw"}`))
+	srv.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated setup in ModeHostLoginRequired, got %d %s", unauthRec.Code, unauthRec.Body.String())
+	}
+
+	// 2. Trusted host admin over gateway CAN set password cleanly
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", strings.NewReader(`{"password":"owner_pw_123"}`))
+	okReq = okReq.WithContext(hostauth.WithTrustedGateway(okReq.Context()))
+	srv.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for authenticated host admin setup, got %d %s", okRec.Code, okRec.Body.String())
+	}
+}

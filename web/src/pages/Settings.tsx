@@ -232,24 +232,41 @@ export default function SettingsPage() {
     }
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    let consecutivePollErrors = 0
+    let sawRestartDisconnect = false
+    const beforeVersion = selfUpdateQuery.data?.currentVersion || healthQuery.data?.version || ''
+    const beforeCommit = healthQuery.data?.commit || ''
 
     const pollRunning = async () => {
       try {
         const st = await api.selfUpdateStatus(false)
         if (cancelled) return
+        consecutivePollErrors = 0
         if (st.job) {
           setLocalJob(st.job)
           if (st.job.state === 'running') {
             timer = setTimeout(pollRunning, 550)
           }
         }
-      } catch {
-        if (!cancelled) {
-          setLocalJob((prev) => {
-            const base = prev ?? activeJob
-            return base ? { ...base, state: 'restarting', phase: 'restarting', percent: 100 } : null
-          })
+      } catch (err) {
+        if (cancelled) return
+        // 登录失效不误判为进程重启
+        if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 401) {
+          return
         }
+        consecutivePollErrors += 1
+        const curPhase = activeJob.phase || ''
+        const likelyInstalling =
+          curPhase === 'installing' || curPhase === 'restarting' || (activeJob.percent ?? 0) >= 85
+        if (!likelyInstalling && consecutivePollErrors < 3) {
+          timer = setTimeout(pollRunning, 650)
+          return
+        }
+        sawRestartDisconnect = true
+        setLocalJob((prev) => {
+          const base = prev ?? activeJob
+          return base ? { ...base, state: 'restarting', phase: 'restarting', percent: 100 } : null
+        })
       }
     }
 
@@ -258,13 +275,18 @@ export default function SettingsPage() {
         const h = await api.health()
         if (cancelled) return
         if (h.status === 'ok') {
-          setLocalSucceeded(true)
-          message.success(t.selfUpdate.upgradedReloading)
-          setTimeout(() => window.location.reload(), 650)
-          return
+          const verChanged = Boolean(beforeVersion && h.version && h.version !== beforeVersion)
+          const commitChanged = Boolean(beforeCommit && h.commit && h.commit !== beforeCommit)
+          if (verChanged || commitChanged || sawRestartDisconnect || attempt >= 3) {
+            setLocalSucceeded(true)
+            message.success(t.selfUpdate.upgradedReloading)
+            setTimeout(() => window.location.reload(), 650)
+            return
+          }
         }
       } catch {
-        // 切换瞬间连接重置属正常现象，继续轮询
+        // 切换瞬间连接重置属正常现象，标记已发生真实断连并继续轮询
+        sawRestartDisconnect = true
       }
       if (!cancelled && attempt < 40) {
         timer = setTimeout(() => void pollRestarting(attempt + 1), 650)
@@ -281,7 +303,14 @@ export default function SettingsPage() {
       cancelled = true
       if (timer) clearTimeout(timer)
     }
-  }, [activeJob, localSucceeded, t.selfUpdate.upgradedReloading])
+  }, [
+    activeJob,
+    healthQuery.data?.commit,
+    healthQuery.data?.version,
+    localSucceeded,
+    selfUpdateQuery.data?.currentVersion,
+    t.selfUpdate.upgradedReloading,
+  ])
 
   const [credModalOpen, setCredModalOpen] = useState(false)
   const [editingCred, setEditingCred] = useState<RegistryCred | null>(null)
@@ -317,7 +346,13 @@ export default function SettingsPage() {
   const switchLang = async (next: Locale) => {
     setLocale(next)
     if (settingsQuery.data) {
-      await api.saveSettings({ ...settingsQuery.data, locale: next })
+      const updated = { ...settingsQuery.data, locale: next }
+      qc.setQueryData(['settings'], updated)
+      try {
+        await api.saveSettings(updated)
+      } catch (e) {
+        showApiError(e)
+      }
     }
   }
 
@@ -1004,9 +1039,13 @@ export default function SettingsPage() {
                     size="small"
                     icon={<DeleteOutlined />}
                     onClick={async () => {
-                      await api.deleteRegCred(item.registry)
-                      void qc.invalidateQueries({ queryKey: ['regCreds'] })
-                      message.success(t.settings.deletedMsg)
+                      try {
+                        await api.deleteRegCred(item.registry)
+                        void qc.invalidateQueries({ queryKey: ['regCreds'] })
+                        message.success(t.settings.deletedMsg)
+                      } catch (e) {
+                        showApiError(e)
+                      }
                     }}
                   >
                     {t.settings.deleteBtn}

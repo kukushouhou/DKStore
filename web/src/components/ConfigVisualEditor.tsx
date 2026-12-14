@@ -220,7 +220,7 @@ export default function ConfigVisualEditor({
   onResetAll,
 }: ConfigVisualEditorProps) {
   const { token } = theme.useToken()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
 
   const isUpdateScene = scene === 'update'
   const [selectedSvcName, setSelectedSvcName] = useState<string>('')
@@ -580,7 +580,7 @@ export default function ConfigVisualEditor({
       if (missingDirs > 0) {
         parts.push(t.configEditor.blockerPartDirs.replace('{n}', String(missingDirs)))
       }
-      summary = `${t.configEditor.blockerSummaryCombinedPrefix}${parts.join('、')}`
+      summary = `${t.configEditor.blockerSummaryCombinedPrefix}${parts.join(locale === 'zh-CN' ? '、' : ', ')}`
     }
 
     return {
@@ -593,6 +593,7 @@ export default function ConfigVisualEditor({
     }
   }, [
     composeBaseDir,
+    locale,
     dirExistsMap,
     effectiveConfigs,
     envMap,

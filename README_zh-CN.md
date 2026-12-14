@@ -1,4 +1,4 @@
-# DKStore — 直观省心的 Docker 应用更新工具
+# DKStore — 直观省心的轻量 Docker 容器管理与更新工具
 
 <p>
   <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="./CHANGELOG.md">更新日志</a> · <a href="https://github.com/kukushouhou/DKStore/releases">下载安装包</a>
@@ -12,37 +12,40 @@
   <img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64%20%7C%20armv7-2496ed?style=flat-square" alt="Docker Multi-Arch" />
 </p>
 
-**DKStore** 是一款可与群晖、飞牛等系统自带 Docker 管理器**无缝共存**的应用更新工具，提供群晖、飞牛、iStoreOS / OpenWrt 等各平台原生安装包。无需迁移原有容器即可看清 `latest` 真实版本、一键升级与回退，换新版配置时还能**一键恢复自己原有的目录、端口和密码**。
+**DKStore** 是一款面向家庭 NAS 与个人用户的轻量 Docker 容器管理与更新工具，可与群晖、飞牛等系统自带 Docker 管理器**无缝共存**，提供群晖、飞牛、iStoreOS / OpenWrt 等各平台原生安装包。无需迁移原有容器即可看清 `latest` 真实版本、可视化新增与修改容器配置、一键升级回退及清理残留重装。
 
 ---
 
 ## 功能亮点
 
 - **各平台原生安装，与 NAS 自带 Docker 管理器无缝共存**  
-  提供群晖 `.spk`、飞牛 `.fpk`、iStoreOS `.run`、OpenWrt `.ipk`/`.apk` 原生安装包（及 Docker / Linux / Windows 版），装好后直接从系统桌面免二次密码打开。**无需迁移或重建现有项目**：群晖 Container Manager、飞牛 Docker 等自带管理器创建的容器可直接原地升级，升完在原管理器中依然正常受管（单更某容器时不连带重启同项目数据库，系统套件容器自动只读保护），同时支持**群晖免开 SSH 直连**与多设备 SSH 集中管理。
+  提供群晖 `.spk`、飞牛 `.fpk`、iStoreOS `.run`、OpenWrt `.ipk`/`.apk` 原生安装包（及 Docker / Linux / Windows 版），装好后直接从系统桌面免二次密码打开。**无需迁移或重建现有项目**：群晖 Container Manager、飞牛 Docker 等自带管理器创建的容器可直接原地管理与升级，升完在原管理器中依然正常受管（单更某容器时不连带重启同项目数据库，系统套件容器自动只读保护），同时支持**群晖免开 SSH 直连**与多设备 SSH 集中管理。
   <p><a href="./assets/screenshots/hosts-zh.png"><img src="./assets/screenshots/hosts-zh.png" width="560" alt="原生安装与多设备管理" /></a></p>
 
-- **粘贴新版配置，一键「恢复个性化配置」**  
-  整段粘贴官方新版 `compose.yaml` 或 `docker run` 示例时无需逐行手抄旧配置：上方文本与下方表单实时双向同步，点一下 **「恢复个性化配置」** 即可还原被示例值覆盖的个人目录、端口和密码，同时保留新镜像版本与官方新增项；原配置文件缺失时还能从运行容器自动生成并选择保存目录。
+- **新增容器向导、`.env` 文件上传与分作用域私有仓库凭据**  
+  支持通过在线仓库搜索、输入镜像名、粘贴 `docker run` 命令或导入 `compose.yaml` 新增独立容器与多服务项目；实时检测目标机器端口占用（支持一键随机分配空闲端口）与可视化浏览创建远程目录；提供按需展开的 `.env` 环境文件面板、模板必填变量（`${VAR:?提示}`）自动提示与随机密钥生成、本机配置文件一步上传，以及按整站/命名空间/单镜像隔离保存的私有仓库凭据引导。
+
+- **随时修改配置、对比旧配置与一键「恢复个性化配置」**  
+  在容器列表随时打开可视化配置界面修改端口、挂载目录、命名数据卷与环境变量（支持 **「对比旧配置」** 查看差异）；整段粘贴官方新版 `compose.yaml` 或 `docker run` 示例时，上方文本与下方表单实时双向同步，点一下 **「恢复个性化配置」** 即可还原个人目录、端口和密码，同时保留新镜像版本与官方新增项。
   <p><a href="./assets/screenshots/config-update-zh.png"><img src="./assets/screenshots/config-update-zh.png" width="560" alt="按配置更新与恢复个性化配置" /></a></p>
 
-- **看清真实版本号，自由选版与锁定前缀**  
-  自动查出 `latest` 背后的实际版本（如 `latest (v1.4.1)`），将常规更新与数据库等 **「需谨慎更新」** 分开展示并直达官方更新说明；选版弹窗支持切换 **「预发布」**、按版本号或更新时间排序，以及 **锁定前面的版本号**（如锁住 `2.x` 不跨大版本提醒）。
+- **看清真实版本号，自由选版、跳过单版与锁定前缀**  
+  自动查出 `latest` 背后的实际版本（如 `latest (v1.4.1)`）及同版本重推哈希变动，将常规更新与数据库等 **「需谨慎更新」** 分开展示并直达官方更新说明；支持一键 **「忽略此版」**、屏蔽已下架 `404` 仓库提醒、选版弹窗切换 **「预发布」**、按版本号或更新时间排序，以及 **锁定前面的版本号**（如锁住 `2.x` 不跨大版本提醒）。
   <p>
     <a href="./assets/screenshots/updates-zh.png"><img src="./assets/screenshots/updates-zh.png" width="405" alt="应用更新首页" /></a>
     <a href="./assets/screenshots/version-picker-zh.png"><img src="./assets/screenshots/version-picker-zh.png" width="405" alt="版本选择与前缀锁定" /></a>
   </p>
 
-- **网页一键直达、容器启停与备注标签**  
-  点击应用图标即可直接打开容器网页后台；支持自定义中文备注名、访问网址与分类标签，在首页或容器列表可直接启动、停止、重启容器（更新未运行容器时可自由选择「仅更新不启动」或「更新并启动」）。
+- **网页一键直达、健康检查状态提示与彻底卸载清理**  
+  点击应用图标即可直接打开容器网页后台；支持自定义中文备注名、访问网址与分类标签，悬停「不健康」标签直接查看探活失败原因；卸载项目时支持一并清理项目专属目录、`compose.yaml`、`.env` 与命名数据卷（自动保护系统共享根目录与共用资源），并在选择目录或重装同名项目时支持一键清理历史空闲残留目录与旧数据卷。
   <p><a href="./assets/screenshots/containers-zh.png"><img src="./assets/screenshots/containers-zh.png" width="560" alt="容器列表与启停管理" /></a></p>
 
 - **清晰报错提示、断流续传与一键回退**  
-  镜像下载遇网络波动自动断点续传；升级出错直接转为清晰原因（如网络超时、空间不足、端口占用）并提供一键 **「重试」**，新配置启动失败自动还原；每次升级留存版本与日志，新版不好用随时一键 **「回退版本」**。
+  镜像下载遇网络波动自动断点续传；升级出错直接转为清晰原因（如网络超时、空间不足、端口占用、缺少仓库凭据）并提供一键配置镜像/凭据与 **「重试」**，新配置启动失败自动还原；每次升级留存版本与日志，新版不好用随时一键 **「回退版本」**。
   <p><a href="./assets/screenshots/history-zh.png"><img src="./assets/screenshots/history-zh.png" width="560" alt="历史记录与版本回退" /></a></p>
 
-- **新版本消息推送与 DKStore 自更新**  
-  支持定时检查并通过 **企业微信、Bark、Telegram、ntfy、Webhook** 推送更新提醒；DKStore 自身支持自动更新、仅推送提醒或手动在线 / 上传离线包一键升级，全平台保留原有设备配置与历史记录。
+- **10 渠道消息推送与 DKStore 自更新**  
+  支持多实例配置 **Telegram、Bark、企业微信、钉钉机器人、飞书机器人、Server酱、PushPlus、Gotify、ntfy 与自定义 Webhook** 推送更新提醒；DKStore 自身支持自动更新、仅推送提醒或手动在线 / 上传离线包一键升级，全平台保留原有设备配置与历史记录。
   <p><a href="./assets/screenshots/settings-zh.png"><img src="./assets/screenshots/settings-zh.png" width="560" alt="DKStore 自更新与通知设置" /></a></p>
 
 ---
@@ -119,7 +122,7 @@ services:
 
 ## 本地开发与构建
 
-环境要求：Go `1.24+`、Node.js `20+`（内嵌前端架构，编译后端二进制前需先构建 `web/dist/app`）。
+环境要求：Go `1.27+`、Node.js `24+`（内嵌前端架构，编译后端二进制前需先构建 `web/dist/app`）。
 
 ```bash
 # 1. 构建前端静态资源
@@ -132,6 +135,6 @@ go run ./cmd/dkstore --listen :8090 --data ./data
 go vet ./... && go test ./...
 
 # 4. 一键打包全平台发行产物至 dist/
-go run ./tools/build_release.go -version v0.7.0
+go run ./tools/build_release.go -version "v1.0.0"
 ```
 

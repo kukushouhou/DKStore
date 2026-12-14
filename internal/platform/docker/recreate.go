@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -422,9 +423,23 @@ func (a *Adapter) recreateContainerViaEngineWithFullOverrides(
 	} else if netSettings, ok := rawInspect["NetworkSettings"].(map[string]any); ok {
 		if nets, ok := netSettings["Networks"].(map[string]any); ok && len(nets) > 0 &&
 			newNetMode != "host" && newNetMode != "none" && !strings.HasPrefix(newNetMode, "container:") {
+			preferredNet := newNetMode
+			if preferredNet == "" || preferredNet == "default" {
+				preferredNet = "bridge"
+			}
+			netNames := make([]string, 0, len(nets))
+			for netName := range nets {
+				netNames = append(netNames, netName)
+			}
+			sort.Slice(netNames, func(i, j int) bool {
+				if (netNames[i] == preferredNet) != (netNames[j] == preferredNet) {
+					return netNames[i] == preferredNet
+				}
+				return netNames[i] < netNames[j]
+			})
 			firstPlaced := false
-			for netName, netVal := range nets {
-				epCfg, _ := netVal.(map[string]any)
+			for _, netName := range netNames {
+				epCfg, _ := nets[netName].(map[string]any)
 				if epCfg == nil {
 					continue
 				}
@@ -585,10 +600,12 @@ func (a *Adapter) recreateContainerViaEngineWithFullOverrides(
 		_ = stResp.Body.Close()
 	}
 
-	// 6. 新容器已就绪，移除旧备份容器（v=0：不删除任何卷，匿名卷已挂载到新容器）
-	if delResp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(oldID)+"?v=0", nil, nil); err == nil {
+	// 6. 新容器已就绪，使用独立上下文移除旧备份容器（force=1&v=0：不删除任何卷，且不受任务 ctx 超时影响避免残留 -dkstore-bak-）
+	dctx, dcancel := cleanupCtx()
+	if delResp, err := execTr.RequestDocker(dctx, http.MethodDelete, "/containers/"+url.PathEscape(oldID)+"?force=1&v=0", nil, nil); err == nil {
 		_ = delResp.Body.Close()
 	}
+	dcancel()
 	return newID, nil
 }
 

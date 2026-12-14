@@ -132,11 +132,55 @@ func newDSMClient(cfg DSMConfig) *dsmClient {
 		// 家庭内网 DSM 多为自签证书，按配置跳过证书校验。
 		httpClient: &http.Client{
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.SkipTLSVerify}, //nolint:gosec
+				TLSClientConfig:     &tls.Config{InsecureSkipVerify: cfg.SkipTLSVerify}, //nolint:gosec
+				IdleConnTimeout:     60 * time.Second,
+				MaxIdleConns:        16,
+				MaxIdleConnsPerHost: 8,
 			},
 		},
 		deviceToken: cfg.DeviceToken,
 		otpCode:     strings.TrimSpace(cfg.OTPCode),
+	}
+}
+
+// DSMSession 封装可在同一主机多个短生命周期 Adapter 与常驻轮询 Adapter 之间安全共享的群晖 DSM WebAPI 会话。
+// 避免短请求 Close() 调用 Logout 误注销 DSM 7 同账号共享的 ContainerManager SID。
+type DSMSession struct {
+	cli *dsmClient
+}
+
+// NewSharedDSMSession 创建可跨多个 Adapter 复用的共享 DSM 会话客户端。
+func NewSharedDSMSession(cfg DSMConfig) *DSMSession {
+	if strings.TrimSpace(cfg.URL) == "" {
+		return nil
+	}
+	return &DSMSession{cli: newDSMClient(cfg)}
+}
+
+// Close 主动登出并释放底层 HTTP 空闲连接池（仅在删除设备、凭据变更或进程退出时调用）。
+func (s *DSMSession) Close() {
+	if s == nil || s.cli == nil {
+		return
+	}
+	s.cli.closeClient()
+}
+
+func (c *dsmClient) sessionName() string {
+	if s := strings.TrimSpace(c.cfg.Session); s != "" {
+		return s
+	}
+	return dsmSession
+}
+
+func (c *dsmClient) closeClient() {
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = c.Logout(ctx)
+	cancel()
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
 	}
 }
 
@@ -197,7 +241,7 @@ func (c *dsmClient) doLogin(ctx context.Context, otp, did string) (string, strin
 		"method":  {"login"},
 		"account": {c.cfg.Username},
 		"passwd":  {c.cfg.Secret},
-		"session": {dsmSession},
+		"session": {c.sessionName()},
 		"format":  {"sid"},
 	}
 	if otp != "" {
@@ -253,7 +297,7 @@ func (c *dsmClient) Logout(ctx context.Context) error {
 		"api":     {"SYNO.API.Auth"},
 		"version": {"6"},
 		"method":  {"logout"},
-		"session": {dsmSession},
+		"session": {c.sessionName()},
 		"_sid":    {sid},
 	}, 10*time.Second)
 	return err
@@ -900,10 +944,18 @@ func (c *dsmClient) PullImage(
 	repository, tag, authUser, authPass string,
 	onProgress func(platform.PullProgress),
 ) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, dsmLongCallTimeout)
+		defer cancel()
+	}
 	if tag == "" {
 		tag = "latest"
 	}
 	registryURL, strippedRepo := splitDSMRegistryAndRepo(repository)
+	if registryURL != "" {
+		c.ensureRegistryRegistered(ctx, registryURL)
+	}
 	params := map[string]string{
 		"registry":   jsonParam(registryURL),
 		"repository": jsonParam(strippedRepo),
@@ -1190,6 +1242,15 @@ func (c *dsmClient) doBuildProjectStream(ctx context.Context, sid, projectID str
 
 // UpgradeByRepository 通过 SYNO.Docker.Image (upgrade_start + upgrade_status) 重建使用该镜像的独立容器。
 func (c *dsmClient) UpgradeByRepository(ctx context.Context, repository string) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, dsmLongCallTimeout)
+		defer cancel()
+	}
+	_, strippedRepo := splitDSMRegistryAndRepo(repository)
+	if strippedRepo != "" {
+		repository = strippedRepo
+	}
 	var startRes struct {
 		TaskID string `json:"task_id"`
 	}

@@ -9,11 +9,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,10 +43,18 @@ const (
 )
 
 type trustedGatewayKey struct{}
+type trustedGatewayRootKey struct{}
 
 // WithTrustedGateway 标记请求来自受信任的本机统一网关 Unix Socket（严禁用于 TCP 端口监听连接）。
 func WithTrustedGateway(ctx context.Context) context.Context {
-	return context.WithValue(ctx, trustedGatewayKey{}, true)
+	ctx = context.WithValue(ctx, trustedGatewayKey{}, true)
+	return context.WithValue(ctx, trustedGatewayRootKey{}, true)
+}
+
+// WithTrustedGatewayPeer 按 SO_PEERCRED 校验结果标记本机网关连接及是否为 root 对端（如 OpenWrt rpcd）。
+func WithTrustedGatewayPeer(ctx context.Context, isRoot bool) context.Context {
+	ctx = context.WithValue(ctx, trustedGatewayKey{}, true)
+	return context.WithValue(ctx, trustedGatewayRootKey{}, isRoot)
 }
 
 // IsTrustedGateway 判断请求上下文是否来自本机统一网关 Unix Socket。
@@ -52,6 +63,15 @@ func IsTrustedGateway(ctx context.Context) bool {
 		return false
 	}
 	v, _ := ctx.Value(trustedGatewayKey{}).(bool)
+	return v
+}
+
+// IsTrustedRootGateway 判断请求是否来自 root 身份的本机网关连接（用于签发一次性设备交接票据）。
+func IsTrustedRootGateway(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(trustedGatewayRootKey{}).(bool)
 	return v
 }
 
@@ -177,10 +197,11 @@ type cacheEntry struct {
 
 // Verifier 核验宿主设备登录态并按 Cookie 值短时缓存结果。
 type Verifier struct {
-	mode string
-	run  Runner
-	fs   FS
-	now  func() time.Time
+	mode          string
+	run           Runner
+	fs            FS
+	now           func() time.Time
+	synoWebAPIURL string // 测试覆盖用；为空时默认请求本机 127.0.0.1 DSM WebAPI
 
 	mu    sync.Mutex
 	cache map[string]cacheEntry
@@ -316,11 +337,14 @@ func (v *Verifier) verifySynology(ctx context.Context, r *http.Request) Result {
 	if net.ParseIP(ip) == nil {
 		ip = ""
 	}
-	key := "syno|" + id + "|" + token + "|" + ip
-	return v.cached(key, func() Result { return v.checkSynology(ctx, id, token, ip) })
+	srvPort := strings.TrimSpace(r.Header.Get("X-Server-Port"))
+	isHTTPS := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Real-HTTPS")), "on") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	key := "syno|" + id + "|" + token + "|" + ip + "|" + srvPort
+	return v.cached(key, func() Result { return v.checkSynology(ctx, id, token, ip, srvPort, isHTTPS) })
 }
 
-func (v *Verifier) checkSynology(ctx context.Context, id, token, ip string) Result {
+func (v *Verifier) checkSynology(ctx context.Context, id, token, ip, srvPort string, isHTTPS bool) Result {
 	if !v.fs.Exists(synoAuthCGI) {
 		return Result{Reason: ReasonUnavailable}
 	}
@@ -339,11 +363,10 @@ func (v *Verifier) checkSynology(ctx context.Context, id, token, ip string) Resu
 	}
 	out, err := v.run(ctx, env, synoAuthCGI)
 	if err != nil {
-		// DSM 7 强制第三方套件以非 root 的 package 用户运行，而 authenticate.cgi 内部读取
-		// /usr/syno/etc/private/session（0700 root:root）会因权限不足退出（exit code 5）。
-		// 此时只要处于群晖套件环境且浏览器已携带合法的 DSM 登录 Cookie id（且 ui/config 已限制 allUsers:false 仅管理员可见），直接放行。
-		if v.mode == ModeSynology && ValidToken(id) && len(id) >= 16 {
-			return Result{OK: true, User: "admin"}
+		// DSM 7 强制第三方套件以非 root 的 package 用户运行，authenticate.cgi 无法读取 0700 root:root 的 session 目录。
+		// 此时必须向本机 DSM WebAPI 实测核验该 id Cookie 确属有效会话且登录用户位于 administrators 组，绝不盲信任意字符串。
+		if v.mode == ModeSynology {
+			return v.checkSynologyLocalWebAPI(ctx, id, token, ip, srvPort, isHTTPS)
 		}
 		return Result{Reason: ReasonSessionInvalid}
 	}
@@ -355,6 +378,120 @@ func (v *Verifier) checkSynology(ctx context.Context, id, token, ip string) Resu
 		return Result{User: user, Reason: ReasonNotAdmin}
 	}
 	return Result{OK: true, User: user}
+}
+
+func (v *Verifier) synoCandidateBaseURLs(srvPort string, isHTTPS bool) []string {
+	if v.synoWebAPIURL != "" {
+		return []string{strings.TrimRight(v.synoWebAPIURL, "/")}
+	}
+	// 单元测试使用 fakeFS 时禁止误连宿主本机 127.0.0.1:5000
+	if _, realOS := v.fs.(osFS); !realOS {
+		return nil
+	}
+	var urls []string
+	add := func(u string) {
+		for _, existing := range urls {
+			if existing == u {
+				return
+			}
+		}
+		urls = append(urls, u)
+	}
+	if p, err := strconv.Atoi(srvPort); err == nil && p > 0 && p <= 65535 && p != 8090 && p != 8780 {
+		scheme := "http"
+		if isHTTPS {
+			scheme = "https"
+		}
+		add(scheme + "://127.0.0.1:" + strconv.Itoa(p))
+	}
+	add("http://127.0.0.1:5000")
+	add("https://127.0.0.1:5001")
+	return urls
+}
+
+func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, srvPort string, isHTTPS bool) Result {
+	bases := v.synoCandidateBaseURLs(srvPort, isHTTPS)
+	if len(bases) == 0 {
+		return Result{Reason: ReasonSessionInvalid}
+	}
+	tr := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{
+		Timeout:   2500 * time.Millisecond,
+		Transport: tr,
+	}
+
+	for _, base := range bases {
+		synoTok := token
+		if synoTok == "" {
+			loginReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/webman/login.cgi", nil)
+			if err != nil {
+				continue
+			}
+			loginReq.Header.Set("Cookie", "id="+id)
+			if ip != "" {
+				loginReq.Header.Set("X-Real-IP", ip)
+			}
+			resp, err := hc.Do(loginReq)
+			if err != nil {
+				continue
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+			_ = resp.Body.Close()
+			var loginResp struct {
+				SynoToken string `json:"SynoToken"`
+				Result    string `json:"result"`
+				Success   bool   `json:"success"`
+			}
+			if json.Unmarshal(body, &loginResp) != nil || (!loginResp.Success && !strings.EqualFold(loginResp.Result, "success")) {
+				return Result{Reason: ReasonSessionInvalid}
+			}
+			if loginResp.SynoToken != "" && !ValidToken(loginResp.SynoToken) {
+				return Result{Reason: ReasonSessionInvalid}
+			}
+			synoTok = loginResp.SynoToken
+		}
+
+		uReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/webapi/entry.cgi?api=SYNO.Core.NormalUser&version=1&method=get", nil)
+		if err != nil {
+			continue
+		}
+		uReq.Header.Set("Cookie", "id="+id)
+		if synoTok != "" {
+			uReq.Header.Set("X-SYNO-TOKEN", synoTok)
+		}
+		if ip != "" {
+			uReq.Header.Set("X-Real-IP", ip)
+		}
+		resp, err := hc.Do(uReq)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		_ = resp.Body.Close()
+		var userResp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Username string `json:"username"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(body, &userResp) != nil || !userResp.Success {
+			return Result{Reason: ReasonSessionInvalid}
+		}
+		user := strings.TrimSpace(userResp.Data.Username)
+		if !validUser(user) {
+			return Result{Reason: ReasonSessionInvalid}
+		}
+		if !v.synoIsAdmin(ctx, user) {
+			return Result{User: user, Reason: ReasonNotAdmin}
+		}
+		return Result{OK: true, User: user}
+	}
+	return Result{Reason: ReasonSessionInvalid}
 }
 
 // lastLine 取输出中最后一个非空行（authenticate.cgi 正常只输出用户名）。

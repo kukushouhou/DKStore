@@ -186,7 +186,14 @@ func (l *LocalTransport) ReadFile(_ context.Context, path string) ([]byte, error
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxFileSize))
+	data, err := io.ReadAll(io.LimitReader(f, maxFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxFileSize {
+		return nil, i18n.NewEngineError(i18n.MsgTransportReadFileFailed, path, "file exceeds 2 MiB limit")
+	}
+	return data, nil
 }
 
 func (l *LocalTransport) WriteFileAtomic(ctx context.Context, path string, data []byte, expectedSHA256 string) error {
@@ -210,9 +217,27 @@ func (l *LocalTransport) WriteFileAtomic(ctx context.Context, path string, data 
 	}
 	tmp := path + ".dkstore.tmp"
 	if err := os.WriteFile(tmp, data, mode); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// ExecSynoWebAPIProjectDelete 在群晖本机模式下同步清理并删除 Container Manager 原生项目注册记录。
+func (l *LocalTransport) ExecSynoWebAPIProjectDelete(ctx context.Context, projectID string) error {
+	id := strings.TrimSpace(projectID)
+	if id == "" {
+		return nil
+	}
+	idJSON := fmt.Sprintf("%q", id)
+	cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(cCtx, "/usr/syno/bin/synowebapi", "--exec", "api=SYNO.Docker.Project", "version=1", "method=clean_stream", "id="+idJSON).Run()
+	return exec.CommandContext(cCtx, "/usr/syno/bin/synowebapi", "--exec", "api=SYNO.Docker.Project", "version=1", "method=delete", "id="+idJSON).Run()
 }
 
 func (l *LocalTransport) ExecComposeService(ctx context.Context, workDir string, configFiles, envFiles []string, projectName, serviceName string, startContainer bool) (string, error) {
@@ -762,10 +787,13 @@ func (t *SSHTransport) ReadFile(ctx context.Context, path string) ([]byte, error
 		return nil, err
 	}
 	baseCmd := "LC_ALL=C cat -- " + shellQuote(path)
-	// 通过 LimitReader 流式读取，最多读取 maxFileSize 字节（审计 L12）
-	out, err := t.runReadOnlyCmd(ctx, baseCmd, maxFileSize)
+	// 通过 LimitReader 流式读取，超过 maxFileSize 时显式报错避免静默截断（审计 L12）
+	out, err := t.runReadOnlyCmd(ctx, baseCmd, maxFileSize+1)
 	if err != nil {
 		return nil, i18n.NewEngineError(i18n.MsgTransportReadFileFailed, path, err.Error())
+	}
+	if int64(len(out)) > maxFileSize {
+		return nil, i18n.NewEngineError(i18n.MsgTransportReadFileFailed, path, "file exceeds 2 MiB limit")
 	}
 	return out, nil
 }

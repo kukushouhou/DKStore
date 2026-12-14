@@ -31,6 +31,7 @@ type DSMConfig struct {
 	Secret        string
 	OTPCode       string
 	DeviceToken   string
+	Session       string
 	SkipTLSVerify bool
 }
 
@@ -50,11 +51,12 @@ type synoWebAPIExecutor interface {
 
 // Adapter 实现群晖 DSM 平台适配器（兼容免 SSH 的纯 DSM WebAPI 模式与 SSH/Local 模式）。
 type Adapter struct {
-	hostID string
-	tr     transport.Transport
-	dock   *docker.Adapter
-	dsm    DSMConfig
-	dsmCli *dsmClient
+	hostID    string
+	tr        transport.Transport
+	dock      *docker.Adapter
+	dsm       DSMConfig
+	dsmCli    *dsmClient
+	sharedDSM bool
 
 	projMu        sync.Mutex
 	cachedProjs   []dsmProject
@@ -70,20 +72,30 @@ type Adapter struct {
 
 // New 创建群晖 DSM 平台适配器。当 tr == nil 时工作在纯 DSM WebAPI 免 SSH 模式。
 func New(hostID string, tr transport.Transport, dsm DSMConfig) *Adapter {
+	return NewWithSharedSession(hostID, tr, dsm, nil)
+}
+
+// NewWithSharedSession 创建复用共享 DSMSession 的群晖平台适配器（Close 时不会注销共享 DSM 会话）。
+func NewWithSharedSession(hostID string, tr transport.Transport, dsm DSMConfig, sess *DSMSession) *Adapter {
 	var dock *docker.Adapter
 	if tr != nil {
 		dock = docker.New(hostID, tr)
 	}
 	var dsmCli *dsmClient
-	if strings.TrimSpace(dsm.URL) != "" {
+	shared := false
+	if sess != nil && sess.cli != nil {
+		dsmCli = sess.cli
+		shared = true
+	} else if strings.TrimSpace(dsm.URL) != "" {
 		dsmCli = newDSMClient(dsm)
 	}
 	return &Adapter{
-		hostID: hostID,
-		tr:     tr,
-		dock:   dock,
-		dsm:    dsm,
-		dsmCli: dsmCli,
+		hostID:    hostID,
+		tr:        tr,
+		dock:      dock,
+		dsm:       dsm,
+		dsmCli:    dsmCli,
+		sharedDSM: shared,
 	}
 }
 
@@ -106,12 +118,10 @@ func (a *Adapter) Login(ctx context.Context) error {
 	return err
 }
 
-// Close 注销 DSM 会话并关闭底层传输。
+// Close 关闭底层传输；仅在非共享独立会话（如连接测试）时注销 DSM 会话并释放连接池。
 func (a *Adapter) Close() error {
-	if a.dsmCli != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = a.dsmCli.Logout(ctx)
-		cancel()
+	if a.dsmCli != nil && !a.sharedDSM {
+		a.dsmCli.closeClient()
 	}
 	if a.dock != nil {
 		return a.dock.Close()
@@ -276,6 +286,20 @@ func (a *Adapter) UpdateService(
 	if !sameRepoTag {
 		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
 	}
+	// 同标签升级：若主机上存在其他容器共用同一镜像仓库，改走单容器克隆重建避免 UpgradeByRepository 连带重启其他容器
+	if !isCLICompose {
+		sharedCount := 0
+		normTargetRepo := normalizeRepo(repo)
+		for _, item := range containers {
+			itemRepo, _ := splitDSMRepoTag(containerImageRef(item))
+			if normalizeRepo(itemRepo) == normTargetRepo {
+				sharedCount++
+			}
+		}
+		if sharedCount > 1 {
+			return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
+		}
+	}
 
 	if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
 		return nil, &platform.UpdateError{
@@ -392,7 +416,7 @@ func (a *Adapter) updateProjectService(
 		cancel()
 		var pbe *ProjectBuildError
 		restoreNote := ""
-		if yamlChanged && (!errors.As(buildErr, &pbe) || pbe.YAMLWritten) {
+		if (yamlChanged && (!errors.As(buildErr, &pbe) || pbe.YAMLWritten)) || (envBackup != nil && envBackup.wrote) {
 			restoreNote = a.restoreProjectYAML(ctx, projectID, beforeYAML)
 		}
 		return nil, &platform.UpdateError{
@@ -472,6 +496,9 @@ func (a *Adapter) updateProjectService(
 		}
 	}
 	if found == nil {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.rollbackDSMProjectEnv(rctx, envBackup)
+		cancel()
 		restoreNote := a.restoreProjectYAML(ctx, projectID, beforeYAML)
 		return nil, &platform.UpdateError{Code: "verify_failed", Message: lastReason + restoreNote}
 	}
@@ -658,6 +685,13 @@ func (a *Adapter) upgradeStandalone(ctx context.Context, req platform.UpdateRequ
 				fmt.Sprintf("容器镜像 ID 未改变或与新拉取的镜像不一致（当前 %s，原 %s，期望 %s）", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 				fmt.Sprintf("container image ID did not change or does not match the pulled image (current %s, old %s, expected %s)", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 			)
+		} else if strings.EqualFold(c.State.Health.Status, "unhealthy") {
+			found = nil
+			lastReason = bi("容器健康检查未通过（unhealthy）", "container health check failed (unhealthy)")
+			break
+		} else if strings.EqualFold(c.State.Health.Status, "starting") {
+			cc := *c
+			found = &cc
 		} else {
 			cc := *c
 			found = &cc
@@ -1963,8 +1997,6 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 			} else if p, ok := byName[strings.ToLower(app.Project.Name)]; ok {
 				matched = &p
 			}
-		} else if p, ok := byName[strings.ToLower(app.Name)]; ok {
-			matched = &p
 		}
 
 		if matched != nil {
@@ -2395,6 +2427,9 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 
 	for i := range trees {
 		t := &trees[i]
+		if t.Source != platform.SourceCompose {
+			continue
+		}
 		if p, ok := byName[strings.ToLower(t.Name)]; ok {
 			if p.IsPackage || strings.HasPrefix(p.Path, "/var/packages/") {
 				t.Source = platform.SourceVendorManaged

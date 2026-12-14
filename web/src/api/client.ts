@@ -1482,7 +1482,17 @@ export const api = {
     const body = await res.json().catch(() => null)
     if (!res.ok) {
       const err = body?.error
-      throw new ApiError(res.status, err?.code ?? 'http_error', err?.message ?? `HTTP ${res.status}`)
+      const apiErr = new ApiError(
+        res.status,
+        err?.code ?? 'http_error',
+        err?.message ?? `HTTP ${res.status}`,
+      )
+      if (isAuthExpiredError(apiErr)) {
+        for (const listener of unauthorizedListeners) {
+          listener(apiErr)
+        }
+      }
+      throw apiErr
     }
     return body as { ok: boolean; job: SelfUpdateJob }
   },

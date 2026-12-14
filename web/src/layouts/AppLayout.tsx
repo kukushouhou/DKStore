@@ -34,6 +34,7 @@ import AuthToolbar from '../components/AuthToolbar'
 import CreateContainerModal from '../components/CreateContainerModal'
 import DKStoreLogo from '../components/DKStoreLogo'
 import HostMirrorModal from '../components/HostMirrorModal'
+import RegistryCredentialModal from '../components/RegistryCredentialModal'
 import StatusNoticeBar from '../components/StatusNoticeBar'
 import UpdateLogModal from '../components/UpdateLogModal'
 import UpdateQueuePanel from '../components/UpdateQueuePanel'
@@ -73,6 +74,7 @@ export default function AppLayout() {
   const queuePillPulseSeq = useUIStore((s) => s.queuePillPulseSeq)
   const activeLogJobId = useUIStore((s) => s.activeLogJobId)
   const activeMirrorHostId = useUIStore((s) => s.activeMirrorHostId)
+  const activeRegCredTarget = useUIStore((s) => s.activeRegCredTarget)
   const requestCollapseQueue = useUIStore((s) => s.requestCollapseQueue)
   const expandQueue = useUIStore((s) => s.expandQueue)
   const setQueuePopoverOpen = useUIStore((s) => s.setQueuePopoverOpen)
@@ -170,6 +172,12 @@ export default function AppLayout() {
     tRef.current = t
   }, [t])
 
+  const globalRegCredsQuery = useQuery({
+    queryKey: ['regCreds'],
+    queryFn: api.listRegCreds,
+    enabled: canSubscribeEvents && Boolean(activeRegCredTarget),
+  })
+
   const isHomeRoute = pathname === '/'
   const useHeaderPopover = !isUltrawide && !isHomeRoute
   const showHeaderPopover =
@@ -177,7 +185,8 @@ export default function AppLayout() {
     queuePopoverOpen &&
     queueJobs.length > 0 &&
     !activeLogJobId &&
-    !activeMirrorHostId
+    !activeMirrorHostId &&
+    !activeRegCredTarget
 
   useEffect(() => {
     if (!useHeaderPopover && queuePopoverOpen) {
@@ -874,6 +883,17 @@ export default function AppLayout() {
       {/* 全局只读 xterm.js 实时原始日志终端弹窗 */}
       <UpdateLogModal />
       <HostMirrorModal />
+      <RegistryCredentialModal
+        open={Boolean(activeRegCredTarget)}
+        trigger="update"
+        pendingImage={activeRegCredTarget || undefined}
+        existingCreds={globalRegCredsQuery.data?.items ?? []}
+        onClose={() => useUIStore.getState().setActiveRegCredTarget(null)}
+        onSaved={() => {
+          useUIStore.getState().setActiveRegCredTarget(null)
+          void qc.invalidateQueries({ queryKey: ['regCreds'] })
+        }}
+      />
       <CreateContainerModal />
     </Layout>
   )

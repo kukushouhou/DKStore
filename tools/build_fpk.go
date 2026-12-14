@@ -19,9 +19,47 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// formatFnOSManifestVersion 将 SemVer（含预发布后缀）转换为飞牛 fnpack 规范的 x.y.z-r 纯数字整数修订版本号，
+// 确保 alpha (1xx) < beta (2xx) < rc (3xx) < 正式版 (1000) 单调递增且通过 fnOS 应用中心格式校验。
+func formatFnOSManifestVersion(ver string) string {
+	core, suffix, hasHyphen := strings.Cut(ver, "-")
+	if !hasHyphen || strings.TrimSpace(suffix) == "" {
+		return fmt.Sprintf("%s-1000", core)
+	}
+	low := strings.ToLower(suffix)
+	base := 50
+	switch {
+	case strings.HasPrefix(low, "rc"):
+		base = 300
+	case strings.HasPrefix(low, "beta"):
+		base = 200
+	case strings.HasPrefix(low, "alpha"), strings.HasPrefix(low, "preview"):
+		base = 100
+	}
+	var digits strings.Builder
+	for i := 0; i < len(low); i++ {
+		if low[i] >= '0' && low[i] <= '9' {
+			digits.WriteByte(low[i])
+		} else if digits.Len() > 0 {
+			break
+		}
+	}
+	seq := 1
+	if digits.Len() > 0 {
+		if n, err := strconv.Atoi(digits.String()); err == nil && n > 0 {
+			if n > 99 {
+				n = 99
+			}
+			seq = n
+		}
+	}
+	return fmt.Sprintf("%s-%d", core, base+seq)
+}
 
 func main() {
 	verFlag := flag.String("version", "", "版本号（如 0.2.0 或 v0.2.0）")
@@ -163,7 +201,7 @@ func buildFPK(rootDir, outPath, ver, commit, goarch, fnPlatform, binDir string) 
 
 	manifestLines := []string{
 		"appname               = dkstore",
-		fmt.Sprintf("version               = %s", ver),
+		fmt.Sprintf("version               = %s", formatFnOSManifestVersion(ver)),
 		"display_name          = DKStore 容器更新中心",
 		"desc                  = 跨平台 Docker 应用更新中心：支持本机与远程 Docker/Compose 发现、单服务安全更新、版本切换与历史回退。",
 		fmt.Sprintf("platform              = %s", fnPlatform),

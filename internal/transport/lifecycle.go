@@ -100,6 +100,9 @@ func (l *LocalTransport) ExecComposeAction(
 ) (string, error) {
 	baseFlags := buildComposeBaseFlags(workDir, configFiles, envFiles, projectName)
 	subArgs := []string{action}
+	if action == "up" {
+		subArgs = append(subArgs, "-d", "--no-build")
+	}
 	if len(services) > 0 {
 		subArgs = append(subArgs, "--")
 		subArgs = append(subArgs, services...)
@@ -175,6 +178,9 @@ func (t *SSHTransport) ExecComposeAction(
 ) (string, error) {
 	baseFlags := buildComposeBaseFlags(workDir, configFiles, envFiles, projectName)
 	subArgs := []string{action}
+	if action == "up" {
+		subArgs = append(subArgs, "-d", "--no-build")
+	}
 	if len(services) > 0 {
 		subArgs = append(subArgs, "--")
 		subArgs = append(subArgs, services...)

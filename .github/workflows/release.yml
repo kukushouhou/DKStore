@@ -44,10 +44,10 @@ jobs:
             [[ "${VERSION}" != v* ]] && VERSION="v${VERSION}"
             NEED_TAG="true"
           elif [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
-            # Match commit messages like "release: v0.2.0", "chore(release): v0.2.0", or "[release v0.2.0]"
-            FIRST_LINE="$(printf '%s\n' "${COMMIT_MSG}" | head -n 1)"
-            if [[ "${FIRST_LINE}" =~ release[^v0-9]*v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?) ]]; then
-              VERSION="v${BASH_REMATCH[1]}"
+            # Strictly match commit subject starting with "release: vX.Y.Z" or "chore(release): vX.Y.Z"
+            FIRST_LINE="$(printf '%s\n' "${COMMIT_MSG}" | head -n 1 | tr -d '\r')"
+            if [[ "${FIRST_LINE}" =~ ^(release|chore\(release\)):[[:space:]]*v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)[[:space:]]*$ ]]; then
+              VERSION="v${BASH_REMATCH[2]}"
               NEED_TAG="true"
             fi
           fi
@@ -161,7 +161,6 @@ jobs:
             dist/latest.json
 
       - name: Update rolling prerelease manifest pointer for beta self-updates
-        if: needs.detect.outputs.is_prerelease == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -169,7 +168,6 @@ jobs:
           git push -f origin prerelease
 
       - name: Publish rolling prerelease manifest asset
-        if: needs.detect.outputs.is_prerelease == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: prerelease

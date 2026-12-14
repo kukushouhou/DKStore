@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -140,6 +141,7 @@ func run() error {
 		Addr:              cfg.Listen,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(_ net.Listener) context.Context { return ctx },
 	}
 
 	var unixSrv *http.Server
@@ -160,8 +162,12 @@ func run() error {
 		unixSrv = &http.Server{
 			Handler:           handler,
 			ReadHeaderTimeout: 10 * time.Second,
-			ConnContext: func(c context.Context, _ net.Conn) context.Context {
-				return hostauth.WithTrustedGateway(c)
+			BaseContext:       func(_ net.Listener) context.Context { return ctx },
+			ConnContext: func(c context.Context, conn net.Conn) context.Context {
+				if trusted, isRoot := hostauth.VerifyUnixGatewayPeer(conn); trusted {
+					return hostauth.WithTrustedGatewayPeer(c, isRoot)
+				}
+				return c
 			},
 		}
 		go func() {
@@ -206,14 +212,26 @@ func run() error {
 	stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	var (
+		srvErr error
+		sdWg   sync.WaitGroup
+	)
 	if unixSrv != nil {
-		_ = unixSrv.Shutdown(shutdownCtx)
-		_ = os.Remove(cfg.UnixSocket)
+		sdWg.Add(1)
+		go func() {
+			defer sdWg.Done()
+			_ = unixSrv.Shutdown(shutdownCtx)
+			_ = os.Remove(cfg.UnixSocket)
+		}()
 	}
-	var srvErr error
 	if cfg.Listen != "" {
-		srvErr = srv.Shutdown(shutdownCtx)
+		sdWg.Add(1)
+		go func() {
+			defer sdWg.Done()
+			srvErr = srv.Shutdown(shutdownCtx)
+		}()
 	}
+	sdWg.Wait()
 	if reloadBin != "" {
 		hostReg.Close()
 		_ = st.Close()
