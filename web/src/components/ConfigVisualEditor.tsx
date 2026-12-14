@@ -1305,12 +1305,38 @@ export default function ConfigVisualEditor({
   const modifiedInputStyle = (changed: boolean): React.CSSProperties =>
     changed ? { borderColor: token.colorPrimaryBorder } : {}
 
+  const toolbarTitleStyle: React.CSSProperties = {
+    height: 24,
+    fontSize: 13,
+    lineHeight: '24px',
+    display: 'inline-flex',
+    alignItems: 'center',
+  }
+
+  const toolbarToggleLinkStyle: React.CSSProperties = {
+    height: 24,
+    fontSize: 13,
+    lineHeight: '24px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+  }
+
+  const cardRestoreLinkStyle: React.CSSProperties = {
+    height: 24,
+    fontSize: 12,
+    lineHeight: '24px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 3,
+  }
+
   return (
     <Flex vertical gap={12}>
       {/* 顶栏：新建态折叠代码开关 + 启动复选框；更新态 [当前配置 | 对比旧配置] + 恢复个性化配置 */}
-      <Flex wrap="wrap" align="center" justify="space-between" gap={8}>
-        <Flex align="center" gap={10} wrap="wrap">
-          <Typography.Text strong style={{ fontSize: 13 }}>
+      <Flex wrap="wrap" align="center" justify="space-between" gap={8} style={{ minHeight: 24 }}>
+        <Flex align="center" gap={12} wrap="wrap">
+          <Typography.Text strong style={toolbarTitleStyle}>
             {mode === 'yaml' ? t.configEditor.yamlBoxLabel : t.configEditor.cmdBoxLabel}
           </Typography.Text>
 
@@ -1327,30 +1353,42 @@ export default function ConfigVisualEditor({
           ) : (
             <Typography.Link
               onClick={() => setCreateTextExpanded((v) => !v)}
-              style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              style={toolbarToggleLinkStyle}
             >
-              {createTextExpanded ? <CaretDownOutlined /> : <CaretRightOutlined />}
-              {mode === 'yaml'
-                ? createTextExpanded
-                  ? t.configEditor.collapseYamlBtn
-                  : t.configEditor.expandYamlBtn
-                : createTextExpanded
-                  ? t.configEditor.collapseCmdBtn
-                  : t.configEditor.expandCmdBtn}
+              {createTextExpanded ? (
+                <CaretDownOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+              ) : (
+                <CaretRightOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+              )}
+              <span>
+                {mode === 'yaml'
+                  ? createTextExpanded
+                    ? t.configEditor.collapseYamlBtn
+                    : t.configEditor.expandYamlBtn
+                  : createTextExpanded
+                    ? t.configEditor.collapseCmdBtn
+                    : t.configEditor.expandCmdBtn}
+              </span>
             </Typography.Link>
           )}
 
           {hasDotEnvSupport && (
             <Typography.Link
               onClick={() => setDotEnvExpanded((v) => !v)}
-              style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              style={toolbarToggleLinkStyle}
             >
-              {dotEnvExpanded ? <CaretDownOutlined /> : <CaretRightOutlined />}
-              {dotEnvExpanded
-                ? t.configEditor.collapseDotEnvBtn
-                : allDotEnvRows.length > 0
-                  ? t.configEditor.expandDotEnvBtn.replace('{n}', String(allDotEnvRows.length))
-                  : t.configEditor.expandDotEnvEmptyBtn}
+              {dotEnvExpanded ? (
+                <CaretDownOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+              ) : (
+                <CaretRightOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+              )}
+              <span>
+                {dotEnvExpanded
+                  ? t.configEditor.collapseDotEnvBtn
+                  : allDotEnvRows.length > 0
+                    ? t.configEditor.expandDotEnvBtn.replace('{n}', String(allDotEnvRows.length))
+                    : t.configEditor.expandDotEnvEmptyBtn}
+              </span>
             </Typography.Link>
           )}
         </Flex>
@@ -1419,7 +1457,7 @@ export default function ConfigVisualEditor({
             <Checkbox
               checked={startAfterCreate}
               onChange={(e) => onChangeStartAfterCreate(e.target.checked)}
-              style={{ fontSize: 12.5 }}
+              style={{ height: 24, fontSize: 13, lineHeight: '24px', alignItems: 'center' }}
             >
               {t.configEditor.startAfterCreateCheckbox}
             </Checkbox>
@@ -1922,8 +1960,8 @@ export default function ConfigVisualEditor({
 
       {/* 多容器项目可视化切换器 */}
       {mode === 'yaml' && curConfigs.length > 1 && activeSvc && (
-        <Flex align="center" gap={8} wrap="wrap">
-          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+        <Flex align="center" gap={8} wrap="wrap" style={{ minHeight: 24 }}>
+          <Typography.Text type="secondary" style={toolbarTitleStyle}>
             {t.configEditor.servicePickerLabel}
           </Typography.Text>
           <Segmented
@@ -1951,10 +1989,10 @@ export default function ConfigVisualEditor({
               <Flex justify="flex-end" style={{ marginBottom: 8 }}>
                 <Typography.Link
                   onClick={() => handleSectionRestore('runtime')}
-                  style={{ fontSize: 12 }}
+                  style={cardRestoreLinkStyle}
                 >
-                  <RollbackOutlined style={{ fontSize: 11, marginRight: 3 }} />
-                  {t.configEditor.restoreRuntimeBtn}
+                  <RollbackOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+                  <span>{t.configEditor.restoreRuntimeBtn}</span>
                 </Typography.Link>
               </Flex>
             )}
@@ -2187,7 +2225,7 @@ export default function ConfigVisualEditor({
             <div className="dk-cve-card-ports" style={cardShellStyle}>
               <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
                 <Flex align="center" gap={6} style={{ minWidth: 0 }}>
-                  <Typography.Text strong style={{ fontSize: 13 }}>
+                  <Typography.Text strong style={toolbarTitleStyle}>
                     {t.configEditor.portTitle}
                   </Typography.Text>
                   {renderHelpIcon(
@@ -2214,10 +2252,10 @@ export default function ConfigVisualEditor({
                   {(svcDiff?.ports.changed.length ?? 0) > 0 && (
                     <Typography.Link
                       onClick={() => handleSectionRestore('ports')}
-                      style={{ fontSize: 12 }}
+                      style={cardRestoreLinkStyle}
                     >
-                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                      {t.configEditor.restorePortBtn}
+                      <RollbackOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+                      <span>{t.configEditor.restorePortBtn}</span>
                     </Typography.Link>
                   )}
                   <Button
@@ -2543,7 +2581,7 @@ export default function ConfigVisualEditor({
             <div className="dk-cve-card-vols dk-vol-card-inner" style={cardShellStyle}>
               <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
                 <Flex align="center" gap={6} style={{ minWidth: 0 }}>
-                  <Typography.Text strong style={{ fontSize: 13 }}>
+                  <Typography.Text strong style={toolbarTitleStyle}>
                     {t.configEditor.volTitle}
                   </Typography.Text>
                   {renderHelpIcon(
@@ -2583,10 +2621,10 @@ export default function ConfigVisualEditor({
                   {(svcDiff?.volumes.changed.length ?? 0) > 0 && (
                     <Typography.Link
                       onClick={() => handleSectionRestore('volumes')}
-                      style={{ fontSize: 12 }}
+                      style={cardRestoreLinkStyle}
                     >
-                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                      {t.configEditor.restoreVolBtn}
+                      <RollbackOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+                      <span>{t.configEditor.restoreVolBtn}</span>
                     </Typography.Link>
                   )}
                   <Button
@@ -2893,7 +2931,7 @@ export default function ConfigVisualEditor({
             <div className="dk-cve-card-envs" style={cardShellStyle}>
               <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
                 <Flex align="center" gap={6}>
-                  <Typography.Text strong style={{ fontSize: 13 }}>
+                  <Typography.Text strong style={toolbarTitleStyle}>
                     {t.configEditor.envTitle}
                   </Typography.Text>
                   {renderHelpIcon(
@@ -2906,10 +2944,10 @@ export default function ConfigVisualEditor({
                   {(svcDiff?.envs.changed.length ?? 0) > 0 && (
                     <Typography.Link
                       onClick={() => handleSectionRestore('envs')}
-                      style={{ fontSize: 12 }}
+                      style={cardRestoreLinkStyle}
                     >
-                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                      {t.configEditor.restoreEnvBtn}
+                      <RollbackOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+                      <span>{t.configEditor.restoreEnvBtn}</span>
                     </Typography.Link>
                   )}
                   <Button
@@ -2948,7 +2986,7 @@ export default function ConfigVisualEditor({
                           : []
                       })
                     }}
-                    style={{ fontSize: 12 }}
+                    style={{ height: 24, fontSize: 12, lineHeight: '24px', alignItems: 'center' }}
                   >
                     {t.configEditor.envFileCheckboxLabel}
                   </Checkbox>
@@ -3173,7 +3211,7 @@ export default function ConfigVisualEditor({
             <div className="dk-cve-card-devs" style={cardShellStyle}>
               <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
                 <Flex align="center" gap={6}>
-                  <Typography.Text strong style={{ fontSize: 13 }}>
+                  <Typography.Text strong style={toolbarTitleStyle}>
                     {t.configEditor.devTitle}
                   </Typography.Text>
                   {renderHelpIcon(
@@ -3186,10 +3224,10 @@ export default function ConfigVisualEditor({
                   {(svcDiff?.devices.changed.length ?? 0) > 0 && (
                     <Typography.Link
                       onClick={() => handleSectionRestore('devices')}
-                      style={{ fontSize: 12 }}
+                      style={cardRestoreLinkStyle}
                     >
-                      <RollbackOutlined style={{ fontSize: 11, marginRight: 2 }} />
-                      {t.configEditor.restoreDevBtn}
+                      <RollbackOutlined style={{ fontSize: 11, lineHeight: 1 }} />
+                      <span>{t.configEditor.restoreDevBtn}</span>
                     </Typography.Link>
                   )}
                   <Button
