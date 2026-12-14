@@ -488,6 +488,37 @@ export default function ContainersPage() {
     return formatUptime(runningList[0])
   }
 
+  const renderUnhealthyTooltip = (c: ContainerRuntimeStat) => {
+    const streak = c.healthFailingStreak ?? 0
+    const hasCode = typeof c.healthExitCode === 'number'
+    let titleText = t.containers.healthUnhealthyTitleDefault
+    if (streak > 0 && hasCode) {
+      titleText = t.containers.healthUnhealthyTitleStreakCode
+        .replace('{streak}', String(streak))
+        .replace('{code}', String(c.healthExitCode))
+    } else if (streak > 0) {
+      titleText = t.containers.healthUnhealthyTitleStreak.replace('{streak}', String(streak))
+    } else if (hasCode) {
+      titleText = t.containers.healthUnhealthyTitleCode.replace('{code}', String(c.healthExitCode))
+    }
+    const detailText = (c.healthLog || '').trim() || t.containers.healthUnhealthyNoLog
+    return (
+      <div style={{ lineHeight: 1.5 }}>
+        <div style={{ fontWeight: 500, marginBottom: 2 }}>{titleText}</div>
+        <div
+          style={{
+            fontFamily: token.fontFamilyCode,
+            fontSize: token.fontSizeSM,
+            opacity: 0.88,
+            overflowWrap: 'anywhere',
+          }}
+        >
+          {detailText}
+        </div>
+      </div>
+    )
+  }
+
   const renderStateCell = (c: ContainerRuntimeStat) => {
     if (c.state === 'running') {
       return (
@@ -499,9 +530,11 @@ export default function ContainersPage() {
             </Tag>
           )}
           {c.health === 'unhealthy' && (
-            <Tag color="error" style={{ margin: 0 }}>
-              {t.containers.healthUnhealthy}
-            </Tag>
+            <Tooltip title={renderUnhealthyTooltip(c)} styles={{ root: { maxWidth: 360 } }}>
+              <Tag color="error" style={{ margin: 0, cursor: 'help' }}>
+                {t.containers.healthUnhealthy}
+              </Tag>
+            </Tooltip>
           )}
           {c.health === 'starting' && (
             <Tag color="processing" style={{ margin: 0 }}>

@@ -550,3 +550,130 @@ func TestProbeDSMWebAPI_ExtractsRealDockerVersion(t *testing.T) {
 		t.Fatalf("unexpected PlatformVersion: %q", info.PlatformVersion)
 	}
 }
+
+func TestListRuntimeAppsWithOptions_ExtractsUnhealthyDetailsAcrossDSMBranches(t *testing.T) {
+	longTail := strings.Repeat("x", 300)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		apiName := r.FormValue("api")
+		method := r.FormValue("method")
+		write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+		switch apiName + "." + method {
+		case "SYNO.API.Auth.login":
+			write(map[string]any{"success": true, "data": map[string]any{"sid": "sid-rt"}})
+		case "SYNO.Docker.Project.list":
+			write(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"proj-1": map[string]any{
+						"id":     "proj-1",
+						"name":   "lvyou-production",
+						"path":   "/volume1/docker/lvyou-production",
+						"status": "RUNNING",
+					},
+				},
+			})
+		case "SYNO.Docker.Project.get":
+			write(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id":   "proj-1",
+					"name": "lvyou-production",
+					"path": "/volume1/docker/lvyou-production",
+					"containers": []map[string]any{
+						{
+							"Id":   "cid-proj-app-123456",
+							"Name": "/lvyou-production-app",
+							"Config": map[string]any{
+								"Image":  "ghcr.io/kukushouhou/lvyou-device-manager:0.1.1",
+								"Labels": map[string]string{"com.docker.compose.service": "app"},
+							},
+							// Project.get returns only Status without Log, testing fallback from Container.list
+							"State": map[string]any{
+								"Status":  "running",
+								"Running": true,
+								"Health":  map[string]any{"Status": "unhealthy"},
+							},
+						},
+					},
+				},
+			})
+		case "SYNO.Docker.Container.list":
+			write(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"containers": []map[string]any{
+						{
+							"id":        "cid-proj-app-123456",
+							"name":      "lvyou-production-app",
+							"image":     "ghcr.io/kukushouhou/lvyou-device-manager:0.1.1",
+							"status":    "running",
+							"up_status": "Up 4 minutes (unhealthy)",
+							"State": map[string]any{
+								"Status":  "running",
+								"Running": true,
+								"Health": map[string]any{
+									"Status":        "unhealthy",
+									"FailingStreak": 5,
+									"Log": []map[string]any{
+										{"ExitCode": 1, "Output": "connect ECONNREFUSED 127.0.0.1:13081\n" + longTail},
+									},
+								},
+							},
+						},
+						{
+							"id":        "cid-standalone-999999",
+							"name":      "mqtt-edge",
+							"image":     "eclipse-mosquitto:2",
+							"status":    "running",
+							"up_status": "Up 2 minutes (unhealthy)",
+							"State": map[string]any{
+								"Status":  "running",
+								"Running": true,
+								"Health": map[string]any{
+									"Status":        "unhealthy",
+									"FailingStreak": 3,
+									"Log": []map[string]any{
+										{"ExitCode": 7, "Output": "  "},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		default:
+			write(map[string]any{"success": true, "data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	ad := New("h-nas", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "pass"})
+	defer ad.Close()
+
+	trees, err := ad.ListRuntimeAppsWithOptions(t.Context(), false)
+	if err != nil || len(trees) != 2 {
+		t.Fatalf("ListRuntimeAppsWithOptions failed: len=%d err=%v", len(trees), err)
+	}
+
+	byKey := make(map[string]platform.ContainerRuntimeStat)
+	for _, tr := range trees {
+		byKey[tr.Name] = tr.Containers[0]
+	}
+
+	projCtr := byKey["lvyou-production"]
+	if projCtr.Health != "unhealthy" || projCtr.HealthFailingStreak != 5 || projCtr.HealthExitCode == nil || *projCtr.HealthExitCode != 1 {
+		t.Fatalf("unexpected project unhealthy fields: %+v", projCtr)
+	}
+	if !strings.HasPrefix(projCtr.HealthLog, "connect ECONNREFUSED 127.0.0.1:13081 ") || !strings.HasSuffix(projCtr.HealthLog, "…") {
+		t.Fatalf("expected sanitized & truncated HealthLog, got %q", projCtr.HealthLog)
+	}
+	if len([]rune(projCtr.HealthLog)) != 241 {
+		t.Fatalf("expected 240 runes + ellipsis (241), got %d", len([]rune(projCtr.HealthLog)))
+	}
+
+	stdCtr := byKey["mqtt-edge"]
+	if stdCtr.Health != "unhealthy" || stdCtr.HealthFailingStreak != 3 || stdCtr.HealthExitCode == nil || *stdCtr.HealthExitCode != 7 || stdCtr.HealthLog != "" {
+		t.Fatalf("unexpected standalone unhealthy fields: %+v", stdCtr)
+	}
+}

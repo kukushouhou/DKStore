@@ -179,6 +179,9 @@ export interface ContainerRuntimeStat {
   iconUrl?: string
   state: string
   health?: string
+  healthFailingStreak?: number
+  healthExitCode?: number
+  healthLog?: string
   uptime?: string
   startedAt?: number
   cpuPercent: number

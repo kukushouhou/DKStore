@@ -2650,20 +2650,25 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 		if state == "running" {
 			cpu, memU, memL = lookupStat(c.ID, cName)
 		}
+		health := strings.ToLower(strings.TrimSpace(c.State.Health.Status))
+		hStreak, hCode, hLog := platform.ExtractUnhealthySummary(health, c.State.Health.FailingStreak, c.State.Health.Log)
 		return platform.ContainerRuntimeStat{
-			ID:         shortID(c.ID),
-			Name:       cName,
-			Service:    strings.TrimSpace(c.Labels["com.docker.compose.service"]),
-			Image:      containerImageRef(c),
-			CustomIcon: pickDSMCustomIcon(c.Labels),
-			State:      state,
-			Health:     strings.ToLower(strings.TrimSpace(c.State.Health.Status)),
-			Uptime:     c.UpStatus,
-			StartedAt:  parseDSMStartedAt(c.State.StartedAt),
-			CPUPercent: cpu,
-			MemUsage:   memU,
-			MemLimit:   memL,
-			Ports:      a.lookupContainerPorts(c),
+			ID:                  shortID(c.ID),
+			Name:                cName,
+			Service:             strings.TrimSpace(c.Labels["com.docker.compose.service"]),
+			Image:               containerImageRef(c),
+			CustomIcon:          pickDSMCustomIcon(c.Labels),
+			State:               state,
+			Health:              health,
+			HealthFailingStreak: hStreak,
+			HealthExitCode:      hCode,
+			HealthLog:           hLog,
+			Uptime:              c.UpStatus,
+			StartedAt:           parseDSMStartedAt(c.State.StartedAt),
+			CPUPercent:          cpu,
+			MemUsage:            memU,
+			MemLimit:            memL,
+			Ports:               a.lookupContainerPorts(c),
 		}, state, cpu, memU
 	}
 
@@ -2749,10 +2754,20 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 				if hasList {
 					uptime = listItem.UpStatus
 				}
-				health := strings.ToLower(strings.TrimSpace(c.State.Health.Status))
-				if health == "" && hasList {
-					health = strings.ToLower(strings.TrimSpace(listItem.State.Health.Status))
+				healthSrc := c.State.Health
+				health := strings.ToLower(strings.TrimSpace(healthSrc.Status))
+				if hasList {
+					if health == "" {
+						health = strings.ToLower(strings.TrimSpace(listItem.State.Health.Status))
+					}
+					if healthSrc.FailingStreak == 0 && listItem.State.Health.FailingStreak > 0 {
+						healthSrc.FailingStreak = listItem.State.Health.FailingStreak
+					}
+					if len(healthSrc.Log) == 0 && len(listItem.State.Health.Log) > 0 {
+						healthSrc.Log = listItem.State.Health.Log
+					}
 				}
+				hStreak, hCode, hLog := platform.ExtractUnhealthySummary(health, healthSrc.FailingStreak, healthSrc.Log)
 
 				imgRef := c.Config.Image
 				if imgRef == "" && hasList {
@@ -2785,19 +2800,22 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 					svcLabel = strings.TrimSpace(listItem.Labels["com.docker.compose.service"])
 				}
 				cStat := platform.ContainerRuntimeStat{
-					ID:         shortID(c.ID),
-					Name:       cName,
-					Service:    svcLabel,
-					Image:      imgRef,
-					CustomIcon: customIcon,
-					State:      state,
-					Health:     health,
-					Uptime:     uptime,
-					StartedAt:  startedAt,
-					CPUPercent: cpu,
-					MemUsage:   memU,
-					MemLimit:   memL,
-					Ports:      cPorts,
+					ID:                  shortID(c.ID),
+					Name:                cName,
+					Service:             svcLabel,
+					Image:               imgRef,
+					CustomIcon:          customIcon,
+					State:               state,
+					Health:              health,
+					HealthFailingStreak: hStreak,
+					HealthExitCode:      hCode,
+					HealthLog:           hLog,
+					Uptime:              uptime,
+					StartedAt:           startedAt,
+					CPUPercent:          cpu,
+					MemUsage:            memU,
+					MemLimit:            memL,
+					Ports:               cPorts,
 				}
 				tree.TotalCount++
 				if state == "running" {

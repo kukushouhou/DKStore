@@ -613,6 +613,12 @@ type dsmProjectDetail struct {
 	Containers   []dsmContainerDetailed `json:"containers"`
 }
 
+type dsmHealthState struct {
+	Status        string                         `json:"Status"`
+	FailingStreak int                            `json:"FailingStreak"`
+	Log           []platform.HealthProbeLogEntry `json:"Log"`
+}
+
 type dsmContainerDetailed struct {
 	ID     string `json:"Id"`
 	Name   string `json:"Name"`
@@ -635,12 +641,10 @@ type dsmContainerDetailed struct {
 		Ports map[string]any `json:"Ports"`
 	} `json:"NetworkSettings"`
 	State struct {
-		Status    string `json:"Status"`
-		Running   bool   `json:"Running"`
-		StartedAt string `json:"StartedAt"`
-		Health    struct {
-			Status string `json:"Status"`
-		} `json:"Health"`
+		Status    string         `json:"Status"`
+		Running   bool           `json:"Running"`
+		StartedAt string         `json:"StartedAt"`
+		Health    dsmHealthState `json:"Health"`
 	} `json:"State"`
 }
 
@@ -658,12 +662,10 @@ type dsmContainerListItem struct {
 	PortBindings []map[string]any  `json:"port_bindings"`
 	DockerPorts  []map[string]any  `json:"Ports"`
 	State        struct {
-		Status    string `json:"Status"`
-		Running   bool   `json:"Running"`
-		StartedAt string `json:"StartedAt"`
-		Health    struct {
-			Status string `json:"Status"`
-		} `json:"Health"`
+		Status    string         `json:"Status"`
+		Running   bool           `json:"Running"`
+		StartedAt string         `json:"StartedAt"`
+		Health    dsmHealthState `json:"Health"`
 	} `json:"State"`
 }
 

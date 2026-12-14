@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // SourceKind 标识应用的部署来源。
@@ -65,9 +66,12 @@ type ContainerRuntimeStat struct {
 	PolicyPrefix   string        `json:"policyPrefix,omitempty"`
 	IconURL        string        `json:"iconUrl,omitempty"`
 	CustomIcon     string        `json:"-"`
-	State          string        `json:"state"`            // running | exited | stopped | restarting | paused
-	Health         string        `json:"health,omitempty"` // healthy | unhealthy | starting | ""
-	Uptime         string        `json:"uptime,omitempty"` // 如 "Up 3 days" 或基于 StartedAt 计算的时长秒数
+	State               string        `json:"state"`                         // running | exited | stopped | restarting | paused
+	Health              string        `json:"health,omitempty"`              // healthy | unhealthy | starting | ""
+	HealthFailingStreak int           `json:"healthFailingStreak,omitempty"` // unhealthy 时的连续探活失败次数
+	HealthExitCode      *int          `json:"healthExitCode,omitempty"`      // unhealthy 时最近一次失败探活退出码
+	HealthLog           string        `json:"healthLog,omitempty"`           // unhealthy 时最近一次探活输出单行摘要
+	Uptime              string        `json:"uptime,omitempty"`              // 如 "Up 3 days" 或基于 StartedAt 计算的时长秒数
 	StartedAt      int64         `json:"startedAt,omitempty"`
 	CPUPercent     float64       `json:"cpuPercent"` // 0-100+ 百分比（保留 1-2 位小数）
 	MemUsage       int64         `json:"memUsage"`   // 字节数
@@ -681,4 +685,82 @@ type HostFileUploadAdapter interface {
 	Adapter
 	ReadHostFile(ctx context.Context, filePath string) ([]byte, error)
 	WriteHostFile(ctx context.Context, filePath string, data []byte, mode uint32) error
+}
+
+// HealthProbeLogEntry 描述 Docker State.Health.Log 中的单条探活执行记录。
+type HealthProbeLogEntry struct {
+	ExitCode int    `json:"ExitCode"`
+	Output   string `json:"Output"`
+}
+
+const maxHealthLogSummaryRunes = 240
+
+// SanitizeHealthLog 清洗容器健康检查输出（剥离 ANSI 转义序列、合并换行与连续空白为单行，并按字符上限截断）。
+func SanitizeHealthLog(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var clean strings.Builder
+	clean.Grow(min(len(raw), 512))
+	n := len(raw)
+	for i := 0; i < n; {
+		if raw[i] == 0x1b && i+1 < n && raw[i+1] == '[' {
+			j := i + 2
+			for j < n && (raw[j] < 0x40 || raw[j] > 0x7e) {
+				j++
+			}
+			if j < n {
+				j++
+			}
+			i = j
+			continue
+		}
+		clean.WriteByte(raw[i])
+		i++
+	}
+
+	var out []rune
+	prevSpace := true
+	for _, r := range clean.String() {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			if !prevSpace {
+				out = append(out, ' ')
+				prevSpace = true
+			}
+			continue
+		}
+		out = append(out, r)
+		prevSpace = false
+	}
+	if len(out) > 0 && out[len(out)-1] == ' ' {
+		out = out[:len(out)-1]
+	}
+	if len(out) > maxHealthLogSummaryRunes {
+		return string(out[:maxHealthLogSummaryRunes]) + "…"
+	}
+	return string(out)
+}
+
+// ExtractUnhealthySummary 在容器处于 unhealthy 时提取连续失败次数、最近一次失败退出码与单行输出摘要。
+func ExtractUnhealthySummary(status string, failingStreak int, logs []HealthProbeLogEntry) (streak int, exitCode *int, summary string) {
+	if !strings.EqualFold(strings.TrimSpace(status), "unhealthy") {
+		return 0, nil, ""
+	}
+	if failingStreak > 0 {
+		streak = failingStreak
+	}
+	if len(logs) == 0 {
+		return streak, nil, ""
+	}
+	chosenIdx := len(logs) - 1
+	for i := len(logs) - 1; i >= 0; i-- {
+		if logs[i].ExitCode != 0 {
+			chosenIdx = i
+			break
+		}
+	}
+	code := logs[chosenIdx].ExitCode
+	exitCode = &code
+	summary = SanitizeHealthLog(logs[chosenIdx].Output)
+	return streak, exitCode, summary
 }

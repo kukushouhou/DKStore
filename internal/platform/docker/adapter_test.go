@@ -159,3 +159,77 @@ func TestParseOpenWrtRelease(t *testing.T) {
 		t.Fatalf("expected OpenWrt SNAPSHOT r29000, got %q", got)
 	}
 }
+
+func TestListRuntimeAppsWithOptions_InspectsOnlyUnhealthyContainers(t *testing.T) {
+	var inspectHits atomic.Int32
+	tr := &fakeExecTransport{
+		doHandler: func(path string) (*http.Response, error) {
+			jsonResp := func(v any) (*http.Response, error) {
+				b, _ := json.Marshal(v)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewReader(b)),
+				}, nil
+			}
+			if path == "/containers/json?all=1" {
+				return jsonResp([]map[string]any{
+					{
+						"Id":     "healthy1111111111",
+						"Names":  []string{"/ok-svc"},
+						"Image":  "redis:7-alpine",
+						"State":  "running",
+						"Status": "Up 10 minutes (healthy)",
+					},
+					{
+						"Id":     "unhealthy2222222",
+						"Names":  []string{"/slow-app"},
+						"Image":  "demo/app:0.1.1",
+						"State":  "running",
+						"Status": "Up 4 minutes (unhealthy)",
+					},
+				})
+			}
+			if path == "/containers/unhealthy2222222/json" {
+				inspectHits.Add(1)
+				return jsonResp(map[string]any{
+					"State": map[string]any{
+						"Health": map[string]any{
+							"Status":        "unhealthy",
+							"FailingStreak": 5,
+							"Log": []map[string]any{
+								{"ExitCode": 1, "Output": "\x1b[31mTypeError: fetch failed\x1b[0m\n  at connect ECONNREFUSED 127.0.0.1:13081\r\n"},
+							},
+						},
+					},
+				})
+			}
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		},
+	}
+
+	ad := New("h1", tr)
+	trees, err := ad.ListRuntimeAppsWithOptions(context.Background(), false)
+	if err != nil || len(trees) != 2 {
+		t.Fatalf("ListRuntimeAppsWithOptions failed: len=%d err=%v", len(trees), err)
+	}
+	if inspectHits.Load() != 1 {
+		t.Fatalf("expected inspect called only for the 1 unhealthy container, got %d", inspectHits.Load())
+	}
+
+	byName := make(map[string]int)
+	for i, tr := range trees {
+		byName[tr.Name] = i
+	}
+	okCtr := trees[byName["ok-svc"]].Containers[0]
+	if okCtr.Health != "healthy" || okCtr.HealthFailingStreak != 0 || okCtr.HealthExitCode != nil || okCtr.HealthLog != "" {
+		t.Fatalf("healthy container should carry no failure fields: %+v", okCtr)
+	}
+	badCtr := trees[byName["slow-app"]].Containers[0]
+	if badCtr.Health != "unhealthy" || badCtr.HealthFailingStreak != 5 || badCtr.HealthExitCode == nil || *badCtr.HealthExitCode != 1 {
+		t.Fatalf("unexpected unhealthy fields: %+v", badCtr)
+	}
+	wantLog := "TypeError: fetch failed at connect ECONNREFUSED 127.0.0.1:13081"
+	if badCtr.HealthLog != wantLog {
+		t.Fatalf("HealthLog = %q, want %q", badCtr.HealthLog, wantLog)
+	}
+}

@@ -673,6 +673,54 @@ func (a *Adapter) collectRuntimeStats(ctx context.Context, runningIDs []string) 
 	return statsMap
 }
 
+type unhealthyDetail struct {
+	streak   int
+	exitCode *int
+	log      string
+}
+
+func (a *Adapter) collectUnhealthyDetails(ctx context.Context, ids []string) map[string]unhealthyDetail {
+	out := make(map[string]unhealthyDetail, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	var mu sync.Mutex
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Add(1)
+		go func(cid string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			iCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			var detail struct {
+				State struct {
+					Health *struct {
+						Status        string                         `json:"Status"`
+						FailingStreak int                            `json:"FailingStreak"`
+						Log           []platform.HealthProbeLogEntry `json:"Log"`
+					} `json:"Health"`
+				} `json:"State"`
+			}
+			if err := a.getJSON(iCtx, "/containers/"+url.PathEscape(cid)+"/json", &detail); err != nil || detail.State.Health == nil {
+				return
+			}
+			streak, code, summary := platform.ExtractUnhealthySummary("unhealthy", detail.State.Health.FailingStreak, detail.State.Health.Log)
+			mu.Lock()
+			out[cid] = unhealthyDetail{streak: streak, exitCode: code, log: summary}
+			mu.Unlock()
+		}(id)
+	}
+	wg.Wait()
+	return out
+}
+
 // ListRuntimeApps 采集主机上全部容器的树状实时运行状态与资源占用。
 func (a *Adapter) ListRuntimeApps(ctx context.Context) ([]platform.AppRuntimeTree, error) {
 	return a.ListRuntimeAppsWithOptions(ctx, true)
@@ -687,6 +735,7 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 
 	var filtered []containerSummary
 	var runningIDs []string
+	var unhealthyIDs []string
 	for _, cs := range list {
 		if cs.Labels["dkstore.self"] == "true" {
 			continue
@@ -694,6 +743,9 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 		filtered = append(filtered, cs)
 		if strings.ToLower(cs.State) == "running" {
 			runningIDs = append(runningIDs, cs.ID)
+			if parseHealthFromStatus(cs.Status) == "unhealthy" {
+				unhealthyIDs = append(unhealthyIDs, cs.ID)
+			}
 		}
 	}
 
@@ -701,6 +753,7 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 	if withStats {
 		statsMap = a.collectRuntimeStats(ctx, runningIDs)
 	}
+	unhealthyMap := a.collectUnhealthyDetails(ctx, unhealthyIDs)
 
 	composeMap := make(map[string]*platform.AppRuntimeTree)
 	var standaloneApps []platform.AppRuntimeTree
@@ -719,21 +772,25 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 			state = "unknown"
 		}
 		sv := statsMap[cs.ID]
+		uh := unhealthyMap[cs.ID]
 		cPorts := extractSummaryWebPorts(cs.Ports)
 		cStat := platform.ContainerRuntimeStat{
-			ID:         cs.ID[:minLen(len(cs.ID), 12)],
-			Name:       cName,
-			Service:    strings.TrimSpace(cs.Labels["com.docker.compose.service"]),
-			Image:      cs.Image,
-			CustomIcon: pickCustomIconLabel(cs.Labels),
-			State:      state,
-			Health:     parseHealthFromStatus(cs.Status),
-			Uptime:     cs.Status,
-			StartedAt:  startedAtFromDockerStatus(cs.Status, cs.Created, nowUnix),
-			CPUPercent: sv.cpu,
-			MemUsage:   sv.memUsage,
-			MemLimit:   sv.memLimit,
-			Ports:      cPorts,
+			ID:                  cs.ID[:minLen(len(cs.ID), 12)],
+			Name:                cName,
+			Service:             strings.TrimSpace(cs.Labels["com.docker.compose.service"]),
+			Image:               cs.Image,
+			CustomIcon:          pickCustomIconLabel(cs.Labels),
+			State:               state,
+			Health:              parseHealthFromStatus(cs.Status),
+			HealthFailingStreak: uh.streak,
+			HealthExitCode:      uh.exitCode,
+			HealthLog:           uh.log,
+			Uptime:              cs.Status,
+			StartedAt:           startedAtFromDockerStatus(cs.Status, cs.Created, nowUnix),
+			CPUPercent:          sv.cpu,
+			MemUsage:            sv.memUsage,
+			MemLimit:            sv.memLimit,
+			Ports:               cPorts,
 		}
 
 		projName := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
