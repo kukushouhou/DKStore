@@ -6,6 +6,16 @@ All notable changes to **DKStore** are documented in this file.
 
 ## [开发中 / Unreleased]
 
+## [v1.0.0-beta.10] - 2026-12-16
+
+### 问题修复
+- **按配置更新时自身运行端口误报占用及群晖端口检测修复**：修复编辑正在运行的容器或项目配置时，未修改的自身运行端口被误报为「已被占用」的问题；同时修复群晖免 SSH 模式下新建容器或随机分配端口时漏检数据库、UDP 与本机回环端口占用，以及容器重建后因群晖列表缓存临时前缀名（如 `4db1da2f4cf4_...`）导致默认网页打开入口丢失的问题 ([`c1dc4cc`](https://github.com/kukushouhou/DKStore/commit/c1dc4cc))
+
+---
+
+### Fixes
+- **False Port Conflict on Running Containers & Synology Port Detection Fix**: Fixed unchanged ports of currently running containers or projects being falsely flagged as occupied when editing configurations; also fixed Synology SSH-free connections missing database, UDP, and loopback port occupancy during container creation or random free-port allocation, and restored missing default web open buttons when Synology Container Manager caches transient recreate hash prefixes (such as `4db1da2f4cf4_...`) ([`c1dc4cc`](https://github.com/kukushouhou/DKStore/commit/c1dc4cc))
+
 ## [v1.0.0-beta.9] - 2026-12-15
 
 ### 新功能
