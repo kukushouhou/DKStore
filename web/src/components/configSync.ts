@@ -2613,3 +2613,12 @@ export function formatCredentialScopeDisplay(scope: string): string {
   if (segments.length === 1) return `${domain}/${segments[0]}/*`
   return `${domain}/${segments.join('/')}`
 }
+
+export function classifyCredentialScopeKind(
+  scope: string,
+): 'registry' | 'namespace' | 'repository' {
+  const { segments } = parseRegistryInputRef(scope)
+  if (segments.length === 0) return 'registry'
+  if (segments.length === 1) return 'namespace'
+  return 'repository'
+}

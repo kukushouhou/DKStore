@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   buildComposeYamlFromConfig,
   buildDockerRunCommand,
+  classifyCredentialScopeKind,
   formatCredentialScopeDisplay,
   isBindMountPath,
   isNamedComposeVolume,
@@ -271,6 +272,15 @@ test('parseRegistryInputRef handles localhost:5000, IPv6 [::1]:5000, and bare of
     sampleImage: '',
   })
   assert.equal(formatCredentialScopeDisplay('localhost:5000'), 'localhost:5000/*')
+  assert.equal(classifyCredentialScopeKind('localhost:5000'), 'registry')
+  assert.equal(
+    classifyCredentialScopeKind('registry.cn-shenzhen.aliyuncs.com/kksh'),
+    'namespace',
+  )
+  assert.equal(
+    classifyCredentialScopeKind('registry.cn-shenzhen.aliyuncs.com/kksh/ppdapi-proxy'),
+    'repository',
+  )
 
   assert.deepEqual(parseRegistryInputRef('[::1]:5000'), {
     domain: '[::1]:5000',

@@ -9,6 +9,7 @@ import {
   Row,
   Segmented,
   Space,
+  Tag,
   Tooltip,
   Typography,
   Upload,
@@ -42,7 +43,9 @@ import {
 import MarkdownNotes from '../components/MarkdownNotes'
 import NotificationChannelsCard from '../components/NotificationChannelsCard'
 import RegistryCredentialModal, {
+  classifyCredentialScopeKind,
   formatCredentialScopeDisplay,
+  renderSlashBreakablePath,
 } from '../components/RegistryCredentialModal'
 import SelfUpdateSourceFields from '../components/SelfUpdateSourceFields'
 import { useI18n } from '../i18n'
@@ -1000,13 +1003,21 @@ export default function SettingsPage() {
                 color: token.colorTextSecondary,
               }}
             >
-              <span style={{ flex: 1.5, minWidth: 0 }}>{t.settings.colCredScope}</span>
+              <span style={{ flex: 2.5, minWidth: 0 }}>{t.settings.colCredScope}</span>
               <span style={{ flex: 1, minWidth: 0 }}>{t.settings.colCredUser}</span>
               <span style={{ width: 128, textAlign: 'right', flexShrink: 0 }}>
                 {t.settings.colActions}
               </span>
             </Flex>
-            {(credsQuery.data?.items ?? []).map((item, idx, arr) => (
+            {(credsQuery.data?.items ?? []).map((item, idx, arr) => {
+              const scopeKind = classifyCredentialScopeKind(item.registry)
+              const scopeTagText =
+                scopeKind === 'registry'
+                  ? t.settings.credScopeTagRegistry
+                  : scopeKind === 'namespace'
+                    ? t.settings.credScopeTagNamespace
+                    : t.settings.credScopeTagSingle
+              return (
               <Flex
                 key={item.registry}
                 align="center"
@@ -1017,18 +1028,31 @@ export default function SettingsPage() {
                     idx === arr.length - 1 ? 'none' : `1px solid ${token.colorSplit}`,
                 }}
               >
-                <Typography.Text
-                  strong
-                  ellipsis={{ tooltip: formatCredentialScopeDisplay(item.registry) }}
-                  style={{
-                    flex: 1.5,
-                    minWidth: 0,
-                    fontFamily: token.fontFamilyCode,
-                    fontSize: 13,
-                  }}
-                >
-                  {formatCredentialScopeDisplay(item.registry)}
-                </Typography.Text>
+                <Flex align="center" gap={8} wrap="wrap" style={{ flex: 2.5, minWidth: 0 }}>
+                  <span
+                    style={{
+                      fontFamily: token.fontFamilyCode,
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: token.colorText,
+                      wordBreak: 'break-all',
+                    }}
+                  >
+                    {renderSlashBreakablePath(formatCredentialScopeDisplay(item.registry))}
+                  </span>
+                  <Tag
+                    variant="filled"
+                    style={{
+                      margin: 0,
+                      fontSize: 11.5,
+                      lineHeight: '18px',
+                      paddingInline: 6,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {scopeTagText}
+                  </Tag>
+                </Flex>
                 <Typography.Text
                   type="secondary"
                   ellipsis={{ tooltip: item.username }}
@@ -1072,7 +1096,8 @@ export default function SettingsPage() {
                   </Button>
                 </Space>
               </Flex>
-            ))}
+            )
+            })}
           </div>
         )}
       </Card>

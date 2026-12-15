@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
@@ -9,6 +9,7 @@ import {
   Modal,
   Row,
   Space,
+  Tooltip,
   Typography,
   message,
   theme,
@@ -16,9 +17,28 @@ import {
 import { CheckCircleFilled, CloseOutlined, KeyOutlined } from '@ant-design/icons'
 import { api, showApiError, type RegistryCred } from '../api/client'
 import { useI18n } from '../i18n'
-import { formatCredentialScopeDisplay, parseRegistryInputRef } from './configSync'
+import {
+  classifyCredentialScopeKind,
+  formatCredentialScopeDisplay,
+  parseRegistryInputRef,
+} from './configSync'
 
-export { formatCredentialScopeDisplay, parseRegistryInputRef }
+export { classifyCredentialScopeKind, formatCredentialScopeDisplay, parseRegistryInputRef }
+
+export function renderSlashBreakablePath(pathText: string) {
+  const parts = pathText.split('/')
+  return parts.map((seg, i) => (
+    <Fragment key={i}>
+      {seg}
+      {i < parts.length - 1 ? (
+        <>
+          /
+          <wbr />
+        </>
+      ) : null}
+    </Fragment>
+  ))
+}
 
 export type CredentialModalTrigger = 'settings' | 'install' | 'update' | 'check'
 
@@ -56,9 +76,11 @@ export function isMultiTenantPublicDomain(host: string): boolean {
 interface ScopeCandidate {
   /** 提交给后端保存的规范化值（不含尾部 /*） */
   value: string
-  /** 左栏等宽字体纯路径展示（如 ghcr.io/kukushouhou/*） */
+  /** 完整路径展示（用于悬停提示，如 ghcr.io/kukushouhou/*） */
   display: string
-  /** 右侧弱化说明 */
+  /** 去除重复域名前缀的差异范围（如 *、kksh/*、kksh/ppdapi-proxy） */
+  relDisplay: string
+  /** 左侧范围说明 */
   desc: string
 }
 
@@ -152,6 +174,7 @@ export default function RegistryCredentialModal({
       opts.push({
         value: domain,
         display: `${domain}/*`,
+        relDisplay: '*',
         desc: t.settings.credScopeAllRegistry,
       })
     }
@@ -159,14 +182,17 @@ export default function RegistryCredentialModal({
       opts.push({
         value: `${domain}/${segments[0]}`,
         display: `${domain}/${segments[0]}/*`,
+        relDisplay: `${segments[0]}/*`,
         desc: t.settings.credScopeNamespace,
       })
     }
     if (segments.length >= 2) {
-      const fullPath = `${domain}/${segments.join('/')}`
+      const relPath = segments.join('/')
+      const fullPath = `${domain}/${relPath}`
       opts.push({
         value: fullPath,
         display: fullPath,
+        relDisplay: relPath,
         desc: t.settings.credScopeSingleImage,
       })
     }
@@ -453,9 +479,29 @@ export default function RegistryCredentialModal({
             )}
 
             <div>
-              <label style={labelStyle}>
-                {t.settings.credScopeLabel} <span style={{ color: token.colorError }}>*</span>
-              </label>
+              <Flex
+                align="center"
+                justify="space-between"
+                gap={8}
+                style={{ marginBottom: 6, minWidth: 0 }}
+              >
+                <label style={{ ...labelStyle, marginBottom: 0, flexShrink: 0 }}>
+                  {t.settings.credScopeLabel} <span style={{ color: token.colorError }}>*</span>
+                </label>
+                {parsedRef.domain && (
+                  <Typography.Text
+                    type="secondary"
+                    ellipsis={{ tooltip: parsedRef.domain }}
+                    style={{
+                      fontFamily: token.fontFamilyCode,
+                      fontSize: 12,
+                      minWidth: 0,
+                    }}
+                  >
+                    {parsedRef.domain}
+                  </Typography.Text>
+                )}
+              </Flex>
               {scopeOptions.length === 0 ? (
                 <div
                   style={{
@@ -492,10 +538,12 @@ export default function RegistryCredentialModal({
                         }}
                         style={{
                           display: 'flex',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
                           justifyContent: 'space-between',
-                          gap: 10,
-                          padding: '7px 11px',
+                          columnGap: 10,
+                          rowGap: 4,
+                          padding: '8px 12px',
                           borderRadius: token.borderRadius,
                           border: `1.5px solid ${
                             active ? token.colorPrimary : token.colorBorderSecondary
@@ -505,7 +553,7 @@ export default function RegistryCredentialModal({
                           transition: 'border-color 0.15s ease, background-color 0.15s ease',
                         }}
                       >
-                        <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
+                        <Flex align="center" gap={8} style={{ flexShrink: 0 }}>
                           <span
                             style={{
                               width: 14,
@@ -532,23 +580,38 @@ export default function RegistryCredentialModal({
                             )}
                           </span>
                           <Typography.Text
-                            ellipsis={{ tooltip: opt.display }}
                             style={{
-                              fontFamily: token.fontFamilyCode,
-                              fontSize: 12.5,
+                              fontSize: 13,
                               fontWeight: active ? 600 : 500,
-                              color: active ? token.colorPrimary : token.colorText,
+                              color: token.colorText,
                             }}
                           >
-                            {opt.display}
+                            {opt.desc}
                           </Typography.Text>
                         </Flex>
-                        <Typography.Text
-                          type="secondary"
-                          style={{ fontSize: 11.5, flexShrink: 0 }}
-                        >
-                          {opt.desc}
-                        </Typography.Text>
+                        <Tooltip title={opt.display}>
+                          <code
+                            style={{
+                              fontFamily: token.fontFamilyCode,
+                              fontSize: 12,
+                              lineHeight: '18px',
+                              padding: '1px 7px',
+                              borderRadius: 4,
+                              background: active
+                                ? token.colorBgContainer
+                                : token.colorFillQuaternary,
+                              border: `1px solid ${
+                                active ? token.colorPrimaryBorder : token.colorBorderSecondary
+                              }`,
+                              color: active ? token.colorPrimary : token.colorText,
+                              fontWeight: active ? 600 : 500,
+                              wordBreak: 'break-all',
+                              maxWidth: '100%',
+                            }}
+                          >
+                            {renderSlashBreakablePath(opt.relDisplay)}
+                          </code>
+                        </Tooltip>
                       </div>
                     )
                   })}
