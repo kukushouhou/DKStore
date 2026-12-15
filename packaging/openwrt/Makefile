@@ -37,6 +37,9 @@ define Package/luci-app-dkstore/install
 	$(INSTALL_CONF) ./files/dkstore.config $(1)/etc/config/dkstore
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/dkstore.init $(1)/etc/init.d/dkstore
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	printf '/etc/dkstore/\n' > $(1)/lib/upgrade/keep.d/luci-app-dkstore
+	chmod 0644 $(1)/lib/upgrade/keep.d/luci-app-dkstore
 	$(CP) ./luci-app-dkstore/root/* $(1)/
 	chmod 0755 $(1)/usr/libexec/rpcd/luci.dkstore
 	$(INSTALL_DIR) $(1)/www

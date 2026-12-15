@@ -1274,10 +1274,18 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 	if !s.ntf.HasEnabledChannels(ctx) {
 		return
 	}
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+
+	var ignoreRules map[string]ignore.Rule
+	if s.ign != nil {
+		ignoreRules, _ = s.ign.ListAll(ctx)
+	}
+
 	rows, err := s.st.DB.QueryContext(ctx, `
 		SELECT f.service_key, f.kind, COALESCE(f.category,'normal'),
 		       COALESCE(f.current_version,''), COALESCE(f.target_version,''), COALESCE(f.target_digest,''),
-		       COALESCE(f.reason,''), COALESCE(f.detail_json,''),
+		       COALESCE(f.reason,''), COALESCE(sv.image_ref,''), COALESCE(sv.labels_json,''),
 		       COALESCE(h.name,''), COALESCE(a.name,''), COALESCE(sv.name,'')
 		FROM finding f
 		JOIN service sv ON sv.key = f.service_key AND sv.gone_at IS NULL
@@ -1286,11 +1294,10 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 		WHERE f.notified_at IS NULL AND f.kind IN ('digest_update', 'version_update')
 		ORDER BY f.checked_at ASC`)
 	if err != nil {
+		if ctx.Err() == nil && s.log != nil {
+			s.log.Warn("查询待补发更新通知失败", "err", err)
+		}
 		return
-	}
-	var ignoreRules map[string]ignore.Rule
-	if s.ign != nil {
-		ignoreRules, _ = s.ign.ListAll(ctx)
 	}
 	var (
 		items []i18n.NotifyItem
@@ -1298,30 +1305,25 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 	)
 	for rows.Next() {
 		var (
-			sk, kind, cat, curVer, tgtVer, tgtDigest, reason, detailStr string
-			hostName, appName, svcName                                  string
+			sk, kind, cat, curVer, tgtVer, tgtDigest, rawReason string
+			imageRef, labelsJSON, hostName, appName, svcName    string
 		)
-		if rows.Scan(&sk, &kind, &cat, &curVer, &tgtVer, &tgtDigest, &reason, &detailStr, &hostName, &appName, &svcName) != nil {
+		if rows.Scan(&sk, &kind, &cat, &curVer, &tgtVer, &tgtDigest, &rawReason, &imageRef, &labelsJSON, &hostName, &appName, &svcName) != nil {
 			continue
 		}
 		if ignore.Matches(ignoreRules[sk], kind, tgtDigest, tgtVer) {
 			continue
 		}
-		var dbName string
-		if detailStr != "" {
-			var dm map[string]any
-			if json.Unmarshal([]byte(detailStr), &dm) == nil {
-				dbName, _ = dm["database"].(string)
-			}
-		}
+		reasonCode, dbName, _, _ := resolveServiceRoleAndLinks(svcName, imageRef, labelsJSON, rawReason, rules.RepoLink{})
+		normCat, normReason, _ := normalizeStoredFindingRisk(true, cat, reasonCode, dbName, "", curVer, tgtVer)
 		items = append(items, i18n.NotifyItem{
 			HostName:       hostName,
 			AppName:        appName,
 			ServiceName:    svcName,
-			Category:       cat,
+			Category:       normCat,
 			CurrentVersion: curVer,
 			TargetVersion:  tgtVer,
-			Reason:         reason,
+			Reason:         normReason,
 			DatabaseName:   dbName,
 		})
 		keys = append(keys, sk)

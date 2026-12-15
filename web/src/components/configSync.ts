@@ -53,10 +53,195 @@ export function isBindMountPath(raw?: string): boolean {
     s.startsWith('./') ||
     s.startsWith('../') ||
     s.startsWith('~/') ||
+    s === '~' ||
+    s.startsWith('$') ||
     s === '.' ||
     s === '..' ||
     /^[a-zA-Z]:[\\/]/.test(s)
   )
+}
+
+export function isNamedComposeVolume(raw?: string): boolean {
+  const s = (raw ?? '').trim()
+  if (!s || s.includes('$') || isBindMountPath(s)) return false
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(s)
+}
+
+export function resolveCheckBindPath(rawPath: string, composeBaseDir?: string): string {
+  const s = rawPath.trim().replace(/\\/g, '/')
+  if (!s) return ''
+  if (s.startsWith('/')) return s.replace(/\/+$/g, '') || '/'
+  if ((s.startsWith('./') || s.startsWith('../') || s === '.') && composeBaseDir) {
+    const base = composeBaseDir.trim().replace(/\\/g, '/').replace(/\/+$/g, '')
+    if (base.startsWith('/')) {
+      const segs = base.split('/').filter(Boolean)
+      for (const part of s.split('/')) {
+        if (!part || part === '.') continue
+        if (part === '..') segs.pop()
+        else segs.push(part)
+      }
+      return '/' + segs.join('/')
+    }
+  }
+  return ''
+}
+
+export interface PortRowValidation {
+  isEmpty: boolean
+  hasError: boolean
+  isUnresolved: boolean
+  isInvalidHostPort: boolean
+  isInvalidContainerPort: boolean
+  isDup: boolean
+  isOccupied: boolean
+  resolvedHp: string
+  resolvedCp: string
+}
+
+export function validatePortRow(
+  p: ServicePortItem,
+  opts: {
+    mode: 'yaml' | 'cmd'
+    envMap: Record<string, string>
+    portFreq: Map<string, number>
+    portOccupiedMap: Record<string, boolean>
+  },
+): PortRowValidation {
+  const rawHp = p.hostPort.trim()
+  const rawCp = p.containerPort.trim()
+  if (!rawHp && !rawCp) {
+    return {
+      isEmpty: true,
+      hasError: false,
+      isUnresolved: false,
+      isInvalidHostPort: false,
+      isInvalidContainerPort: false,
+      isDup: false,
+      isOccupied: false,
+      resolvedHp: '',
+      resolvedCp: '',
+    }
+  }
+  const resolvedHp = opts.mode === 'yaml' ? expandComposeValue(rawHp, opts.envMap).value.trim() : rawHp
+  const resolvedCp = opts.mode === 'yaml' ? expandComposeValue(rawCp, opts.envMap).value.trim() : rawCp
+  const isUnresolved =
+    opts.mode === 'yaml' && rawHp.includes('$') && !isValidResolvedPortSpec(resolvedHp)
+  const isInvalidHostPort = !isUnresolved && !isValidResolvedPortSpec(resolvedHp)
+  const isInvalidContainerPort = !rawCp || !isValidResolvedPortSpec(resolvedCp)
+  const proto = (p.protocol || 'tcp').toLowerCase()
+  const freqKey = `${resolvedHp}/${proto}`
+  const isDup =
+    !isUnresolved &&
+    !isInvalidHostPort &&
+    resolvedHp !== '' &&
+    (opts.portFreq.get(freqKey) ?? 0) > 1
+  const isOccupied =
+    !isUnresolved &&
+    !isInvalidHostPort &&
+    resolvedHp !== '' &&
+    Boolean(opts.portOccupiedMap[freqKey])
+
+  return {
+    isEmpty: false,
+    hasError: isUnresolved || isInvalidHostPort || isInvalidContainerPort || isDup || isOccupied,
+    isUnresolved,
+    isInvalidHostPort,
+    isInvalidContainerPort,
+    isDup,
+    isOccupied,
+    resolvedHp,
+    resolvedCp,
+  }
+}
+
+export interface VolumeRowValidation {
+  isEmpty: boolean
+  kind: 'bind' | 'volume'
+  hasError: boolean
+  isInvalidHostPath: boolean
+  isInvalidContainerPath: boolean
+  isMissingDir: boolean
+  resolvedHostExpr: string
+  resolvedBindPath: string
+}
+
+export function validateVolumeRow(
+  v: ServiceVolumeItem,
+  opts: {
+    mode: 'yaml' | 'cmd'
+    envMap: Record<string, string>
+    kindOverride?: 'bind' | 'volume'
+    composeBaseDir?: string
+    hostId?: string
+    dirExistsMap: Record<string, boolean>
+  },
+): VolumeRowValidation {
+  const hpRaw = v.hostPath.trim()
+  const cpRaw = v.containerPath.trim()
+  const resolvedHostExpr =
+    opts.mode === 'yaml' ? expandComposeValue(hpRaw, opts.envMap).value.trim() : hpRaw
+  const inferredKind: 'bind' | 'volume' =
+    resolvedHostExpr === '' || hpRaw.includes('$')
+      ? 'bind'
+      : isBindMountPath(resolvedHostExpr)
+        ? 'bind'
+        : 'volume'
+  const kind = opts.kindOverride ?? inferredKind
+
+  if (!hpRaw && !cpRaw) {
+    return {
+      isEmpty: true,
+      kind,
+      hasError: false,
+      isInvalidHostPath: false,
+      isInvalidContainerPath: false,
+      isMissingDir: false,
+      resolvedHostExpr: '',
+      resolvedBindPath: '',
+    }
+  }
+
+  const resolvedCp =
+    opts.mode === 'yaml' ? expandComposeValue(cpRaw, opts.envMap).value.trim() : cpRaw
+  const isValidCp =
+    Boolean(cpRaw) &&
+    (resolvedCp.startsWith('/') ||
+      /^[a-zA-Z]:[\\/]/.test(resolvedCp) ||
+      (opts.mode === 'yaml' && cpRaw.includes('$') && resolvedCp.includes('$')))
+  const isInvalidContainerPath = !isValidCp
+
+  let isInvalidHostPath = false
+  if (kind === 'volume') {
+    isInvalidHostPath = !hpRaw || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(resolvedHostExpr)
+  } else if (hpRaw !== '') {
+    if (opts.mode === 'cmd') {
+      isInvalidHostPath =
+        hpRaw.includes('$') || (!hpRaw.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(hpRaw))
+    } else if (!hpRaw.includes('$') && !isBindMountPath(resolvedHostExpr)) {
+      isInvalidHostPath = true
+    }
+  }
+
+  const resolvedBindPath =
+    kind === 'bind' && !isInvalidHostPath && !resolvedHostExpr.includes('$')
+      ? resolveCheckBindPath(resolvedHostExpr, opts.composeBaseDir)
+      : ''
+  const isMissingDir =
+    Boolean(opts.hostId) &&
+    kind === 'bind' &&
+    resolvedBindPath !== '' &&
+    opts.dirExistsMap[resolvedBindPath] === false
+
+  return {
+    isEmpty: false,
+    kind,
+    hasError: isInvalidHostPath || isInvalidContainerPath || isMissingDir,
+    isInvalidHostPath,
+    isInvalidContainerPath,
+    isMissingDir,
+    resolvedHostExpr,
+    resolvedBindPath,
+  }
 }
 
 export interface SectionDiff {
@@ -103,7 +288,7 @@ export function normalizeNetMode(raw?: string): string {
 
 export function normalizeRestart(raw?: string): string {
   const s = (raw ?? '').trim()
-  if (!s || s === 'no') return ''
+  if (!s) return ''
   return s
 }
 
@@ -178,7 +363,7 @@ export function buildDockerRunCommand(cfg: EditableServiceConfig): string {
     parts.push(`--network ${shellQuote(net)}`)
   }
   const rp = normalizeRestart(cfg.restartPolicy)
-  if (rp) {
+  if (rp && rp !== 'no') {
     parts.push(`--restart ${shellQuote(rp)}`)
   }
   if (cfg.user.trim()) {
@@ -202,14 +387,16 @@ export function buildDockerRunCommand(cfg: EditableServiceConfig): string {
   for (const ef of cfg.extraFlags) {
     if (ef.trim()) parts.push(ef.trim())
   }
-  for (const p of cfg.ports) {
-    const hp = p.hostPort.trim()
-    const cp = p.containerPort.trim()
-    if (!hp && !cp) continue
-    const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
-    const proto = (p.protocol || 'tcp').toLowerCase()
-    const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-    parts.push(`-p ${shellQuote(`${ipPart}${hp}:${cp}${protoPart}`)}`)
+  if (net !== 'host' && net !== 'none') {
+    for (const p of cfg.ports) {
+      const hp = p.hostPort.trim()
+      const cp = p.containerPort.trim()
+      if (!hp && !cp) continue
+      const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
+      const proto = (p.protocol || 'tcp').toLowerCase()
+      const protoPart = proto !== 'tcp' ? `/${proto}` : ''
+      parts.push(`-p ${shellQuote(`${ipPart}${hp}:${cp}${protoPart}`)}`)
+    }
   }
   for (const e of cfg.envs) {
     const k = e.key.trim()
@@ -474,12 +661,16 @@ export function parseDockerRunCommand(
       i += 1
       return t.slice(flag.length + 1)
     }
+    if (flag.length === 2 && flag[0] === '-' && flag[1] !== '-' && t.length > 2 && t.startsWith(flag)) {
+      i += 1
+      return t.slice(2)
+    }
     return null
   }
 
   while (i < toks.length) {
     const t = toks[i]
-    if (t === '-d' || t === '--detach' || t === '-it' || t === '-ti' || t === '-i' || t === '-t') {
+    if (t === '--detach' || /^-[dit]+$/.test(t)) {
       i++
       continue
     }
@@ -593,7 +784,48 @@ export function isValidResolvedPortSpec(raw: string): boolean {
   return false
 }
 
-function unquoteYamlScalar(raw: string): string {
+export function stripYamlInlineComment(rawLine: string): string {
+  let quote: '"' | "'" | null = null
+  let braceDepth = 0
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i]
+    if (quote === "'") {
+      if (ch === "'" && i + 1 < rawLine.length && rawLine[i + 1] === "'") {
+        i++
+        continue
+      }
+      if (ch === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < rawLine.length) {
+        i++
+        continue
+      }
+      if (ch === '"') quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '$' && i + 1 < rawLine.length && rawLine[i + 1] === '{') {
+      braceDepth++
+      i++
+      continue
+    }
+    if (ch === '}' && braceDepth > 0) {
+      braceDepth--
+      continue
+    }
+    if (braceDepth === 0 && ch === '#' && (i === 0 || /\s/.test(rawLine[i - 1]))) {
+      return rawLine.slice(0, i).trimEnd()
+    }
+  }
+  return rawLine
+}
+
+export function unquoteYamlScalar(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
   if (trimmed[0] === '"' || trimmed[0] === "'") {
@@ -617,30 +849,17 @@ function unquoteYamlScalar(raw: string): string {
         continue
       }
       if (ch === q) {
-        return inner
+        const rest = trimmed.slice(i + 1).trim()
+        if (rest === '' || rest.startsWith('#')) {
+          return inner
+        }
+        break
       }
       inner += ch
       i++
     }
   }
-  let s = trimmed
-  let braceDepth = 0
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === '$' && i + 1 < s.length && s[i + 1] === '{') {
-      braceDepth++
-      i++
-      continue
-    }
-    if (s[i] === '}' && braceDepth > 0) {
-      braceDepth--
-      continue
-    }
-    if (braceDepth === 0 && s[i] === '#' && i > 0 && /\s/.test(s[i - 1])) {
-      s = s.slice(0, i).trim()
-      break
-    }
-  }
-  return s
+  return stripYamlInlineComment(trimmed).trim()
 }
 
 function escapeComposeLiteralDollars(val: string, preserveTemplateExpr = false): string {
@@ -1119,9 +1338,10 @@ export function patchComposeServiceInYaml(
     }
   }
 
-  if (normalizeRestart(next.restartPolicy) !== normalizeRestart(currentParsed.restartPolicy)) {
-    const rp = normalizeRestart(next.restartPolicy)
-    applyKeyPatch(work, 'restart', rp ? [`${pad}restart: ${rp}`] : null)
+  const nextEffRp = normalizeRestart(next.restartPolicy) || 'no'
+  const curEffRp = normalizeRestart(currentParsed.restartPolicy) || 'no'
+  if (nextEffRp !== curEffRp) {
+    applyKeyPatch(work, 'restart', nextEffRp !== 'no' ? [`${pad}restart: ${nextEffRp}`] : null)
   }
 
   if (next.user.trim() !== currentParsed.user.trim()) {
@@ -1133,8 +1353,15 @@ export function patchComposeServiceInYaml(
     applyKeyPatch(work, 'privileged', next.privileged ? [`${pad}privileged: true`] : null)
   }
 
-  if (!sameJson(next.ports, currentParsed.ports)) {
-    const validPorts = next.ports.filter(
+  const nextNetMode = normalizeNetMode(next.networkMode)
+  const curNetMode = normalizeNetMode(currentParsed.networkMode)
+  const effNextPorts = nextNetMode === 'host' || nextNetMode === 'none' ? [] : next.ports
+  const effCurPorts = curNetMode === 'host' || curNetMode === 'none' ? [] : currentParsed.ports
+  if (
+    !sameJson(effNextPorts, effCurPorts) ||
+    ((nextNetMode === 'host' || nextNetMode === 'none') && currentParsed.ports.length > 0)
+  ) {
+    const validPorts = effNextPorts.filter(
       (p) => Boolean(p.hostPort.trim()) && Boolean(p.containerPort.trim()),
     )
     if (validPorts.length === 0) {
@@ -1206,7 +1433,7 @@ export function patchComposeServiceInYaml(
       const spec = hp ? `${hp}:${cp}${roPart}` : cp
       vLines.push(
         `${itemPad}- ${
-          /[:#{}[\]\s\\\r\n\t]/.test(hp) && hp.includes('${')
+          /[#{}[\]\s\\\r\n\t'"]/.test(spec) || (hp.includes('${') && hp.includes(':'))
             ? `"${escapeYamlDoubleQuoted(spec)}"`
             : spec
         }`,
@@ -1244,7 +1471,7 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
   for (const s of allSvcs) {
     for (const v of s.volumes) {
       const hp = v.hostPath.trim()
-      if (hp && !isBindMountPath(hp) && !seen.has(hp)) {
+      if (isNamedComposeVolume(hp) && !seen.has(hp)) {
         seen.add(hp)
         usedNamedVols.push(hp)
       }
@@ -1252,9 +1479,10 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
   }
   if (usedNamedVols.length === 0) return
 
-  // 查找顶层 volumes: 区块
+  // 查找顶层 volumes: 区块（含 volumes: {} / volumes: null / volumes: ~ 流式空映射）
   let topVolLine = -1
   let topVolEnd = work.length
+  let topVolInlineRest = ''
   for (let i = 0; i < work.length; i++) {
     const raw = work[i]
     const trimmed = raw.trim()
@@ -1265,8 +1493,13 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
         topVolEnd = i
         break
       }
-      if (/^volumes\s*:(?:\s*#.*)?$/.test(trimmed)) {
-        topVolLine = i
+      const m = /^volumes\s*:(.*)$/.exec(trimmed)
+      if (m) {
+        const restClean = stripYamlInlineComment(m[1]).trim()
+        if (restClean === '' || restClean === '{}' || restClean === 'null' || restClean === '~') {
+          topVolLine = i
+          topVolInlineRest = restClean
+        }
       }
     }
   }
@@ -1282,16 +1515,26 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
     return
   }
 
+  if (topVolInlineRest !== '') {
+    work[topVolLine] = 'volumes:'
+  }
+
   const declared = new Set<string>()
+  let volKeyIndent = -1
   for (let i = topVolLine + 1; i < topVolEnd; i++) {
     const raw = work[i]
     const trimmed = raw.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
     const ind = countIndent(raw)
-    if (ind >= 2 && ind <= 4) {
-      const col = trimmed.indexOf(':')
-      if (col > 0) {
-        declared.add(unquoteYamlScalar(trimmed.slice(0, col).trim()))
+    if (ind > 0) {
+      if (volKeyIndent < 0) {
+        volKeyIndent = ind
+      }
+      if (ind === volKeyIndent) {
+        const col = trimmed.indexOf(':')
+        if (col > 0) {
+          declared.add(unquoteYamlScalar(trimmed.slice(0, col).trim()))
+        }
       }
     }
   }
@@ -1299,11 +1542,12 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
   const missing = usedNamedVols.filter((nv) => !declared.has(nv))
   if (missing.length === 0) return
 
+  const childPad = ' '.repeat(volKeyIndent > 0 ? volKeyIndent : 2)
   let insertPos = topVolEnd
   while (insertPos > topVolLine + 1 && work[insertPos - 1].trim() === '') {
     insertPos--
   }
-  const toInsert = missing.map((nv) => `  ${nv}:`)
+  const toInsert = missing.map((nv) => `${childPad}${nv}:`)
   work.splice(insertPos, 0, ...toInsert)
 }
 
@@ -1324,7 +1568,7 @@ export function buildComposeYamlFromConfig(
   if (net && net !== 'bridge') {
     lines.push(`    network_mode: ${net}`)
   }
-  const rp = normalizeRestart(cfg.restartPolicy) || 'unless-stopped'
+  const rp = cfg.restartPolicy.trim() ? normalizeRestart(cfg.restartPolicy) : 'unless-stopped'
   if (rp && rp !== 'no') {
     lines.push(`    restart: ${rp}`)
   }
@@ -1397,7 +1641,14 @@ export function buildComposeYamlFromConfig(
       const hp = v.hostPath.trim()
       const cp = v.containerPath.trim()
       const roPart = v.mode?.toLowerCase() === 'ro' ? ':ro' : ''
-      lines.push(`      - ${hp ? `${hp}:${cp}${roPart}` : cp}`)
+      const spec = hp ? `${hp}:${cp}${roPart}` : cp
+      lines.push(
+        `      - ${
+          /[#{}[\]\s\\\r\n\t'"]/.test(spec) || (hp.includes('${') && hp.includes(':'))
+            ? `"${escapeYamlDoubleQuoted(spec)}"`
+            : spec
+        }`,
+      )
     }
   }
   const validDevs = cfg.devices.filter((d) => d.hostPath.trim() || d.containerPath.trim())
@@ -2094,8 +2345,8 @@ export function scanComposeTemplateVars(yamlContent: string): ComposeTemplateVar
     const raw = lines[lineIdx]
     const trimmed = raw.trim()
     if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('$')) continue
-    // 剥离行尾不在引号和 ${...} 内的注释
-    const cleanLine = unquoteYamlScalar(trimmed)
+    // 剥离行尾不在引号和 ${...} 内的注释，保留带引号键名与引号内 # 字符
+    const cleanLine = stripYamlInlineComment(trimmed)
     const blk = blocks.find((b) => lineIdx >= b.startLine && lineIdx < b.endLine)
     scanStr(cleanLine, blk?.name ?? '')
   }
@@ -2113,7 +2364,13 @@ export function resolveComposeServiceImages(
   for (const s of svcs) {
     if (!s.image.trim()) continue
     const resolved = expandComposeValue(s.image.trim(), envMap).value.trim()
-    if (resolved && !resolved.includes('${') && !seen.has(resolved)) {
+    if (
+      resolved &&
+      !resolved.includes('$') &&
+      !resolved.endsWith(':') &&
+      !resolved.startsWith(':') &&
+      !seen.has(resolved)
+    ) {
       seen.add(resolved)
       out.push(resolved)
     }
@@ -2258,4 +2515,95 @@ export function deriveComposeProjectName(
       .replace(/-+/g, '-')
   }
   return fromImg || sName || 'my-app'
+}
+
+export function parseRegistryInputRef(raw: string): {
+  domain: string
+  segments: string[]
+  sampleImage: string
+} {
+  let s = raw.trim()
+  s = s.replace(/^(?:sudo\s+)?docker\s+pull\s+/i, '').trim()
+  s = s.replace(/^["']|["']$/g, '').trim()
+  s = s.replace(/^https?:\/\//i, '').trim()
+  const hadTagOrDigest = s.includes('@') || /\/[^/]+:[^/]+$/.test(s)
+  const sampleCand = s.replace(/\/+\*?$/, '')
+
+  const atIdx = s.indexOf('@')
+  if (atIdx >= 0) s = s.slice(0, atIdx)
+  s = s.replace(/\/+\*$/, '').replace(/\/+$/, '').trim()
+  if (!s) return { domain: '', segments: [], sampleImage: '' }
+
+  const firstSlash = s.indexOf('/')
+  if (firstSlash < 0) {
+    if (s.startsWith('[')) {
+      return { domain: s.toLowerCase(), segments: [], sampleImage: '' }
+    }
+    const colonIdx = s.indexOf(':')
+    if (colonIdx > 0) {
+      const hostPart = s.slice(0, colonIdx).trim()
+      const restPart = s.slice(colonIdx + 1).trim()
+      const isHostWithPort =
+        (hostPart.includes('.') || hostPart.toLowerCase() === 'localhost') && /^\d+$/.test(restPart)
+      if (!isHostWithPort && !hostPart.includes('.') && hostPart.toLowerCase() !== 'localhost') {
+        const imgName = hostPart.toLowerCase()
+        return {
+          domain: 'docker.io',
+          segments: ['library', imgName],
+          sampleImage: `docker.io/library/${imgName}:${restPart || 'latest'}`,
+        }
+      }
+    }
+    let dom = s.toLowerCase()
+    if (!dom.includes('.') && !dom.includes(':') && dom !== 'localhost') {
+      return {
+        domain: 'docker.io',
+        segments: ['library', dom],
+        sampleImage: `docker.io/library/${dom}:latest`,
+      }
+    }
+    if (dom === 'index.docker.io' || dom === 'registry-1.docker.io') dom = 'docker.io'
+    return { domain: dom, segments: [], sampleImage: '' }
+  }
+
+  const first = s.slice(0, firstSlash).trim()
+  let rest = s.slice(firstSlash + 1).trim()
+  let domain = ''
+  if (!first.includes('.') && !first.includes(':') && first.toLowerCase() !== 'localhost') {
+    domain = 'docker.io'
+    rest = s
+  } else {
+    domain = first.toLowerCase()
+    if (domain === 'index.docker.io' || domain === 'registry-1.docker.io') {
+      domain = 'docker.io'
+    }
+  }
+
+  const lastSlash = rest.lastIndexOf('/')
+  const colonIdx = rest.lastIndexOf(':')
+  if (colonIdx > lastSlash) {
+    rest = rest.slice(0, colonIdx)
+  }
+
+  const segments = rest
+    .split('/')
+    .map((x) => x.trim().toLowerCase())
+    .filter((x) => x !== '' && x !== '*')
+
+  const sampleImage =
+    segments.length >= 2
+      ? hadTagOrDigest
+        ? sampleCand
+        : `${domain}/${segments.join('/')}:latest`
+      : ''
+
+  return { domain, segments, sampleImage }
+}
+
+export function formatCredentialScopeDisplay(scope: string): string {
+  const { domain, segments } = parseRegistryInputRef(scope)
+  if (!domain) return scope
+  if (segments.length === 0) return `${domain}/*`
+  if (segments.length === 1) return `${domain}/${segments[0]}/*`
+  return `${domain}/${segments.join('/')}`
 }

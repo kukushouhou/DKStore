@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,12 +105,13 @@ func (j Job) LocalizeFor(lang i18n.Lang) Job {
 
 // UpdateItemRequest 是单个服务的更新请求（支持自定义目标版本标签与更新后提醒策略，附录 D.3）。
 type UpdateItemRequest struct {
-	ServiceKey    string `json:"serviceKey"`
-	TargetTag     string `json:"targetTag,omitempty"`
-	PolicyMode    string `json:"policyMode,omitempty"` // "" | "all" | "skip_latest" | "prefix" | "forever"
-	PolicyPrefix  string `json:"policyPrefix,omitempty"`
-	SkipTargetTag string `json:"skipTargetTag,omitempty"`
-	StartAfter    *bool  `json:"startAfter,omitempty"`
+	ServiceKey     string `json:"serviceKey"`
+	TargetTag      string `json:"targetTag,omitempty"`
+	TargetImageRef string `json:"targetImageRef,omitempty"`
+	PolicyMode     string `json:"policyMode,omitempty"` // "" | "all" | "skip_latest" | "prefix" | "forever"
+	PolicyPrefix   string `json:"policyPrefix,omitempty"`
+	SkipTargetTag  string `json:"skipTargetTag,omitempty"`
+	StartAfter     *bool  `json:"startAfter,omitempty"`
 }
 
 // ComposeUpdateRequest 是整项目/单容器 YAML 按新版配置更新的异步任务请求（附录 E.4）。
@@ -494,11 +496,8 @@ func (s *Service) StartUpdatesWithItems(ctx context.Context, items []UpdateItemR
 
 	var jobs []Job
 	for _, item := range cleaned {
-		j, alreadyRunning, prevFindingVer, err := s.prepareUpgradeJob(ctx, item, lang)
+		j, alreadyRunning, _, err := s.prepareUpgradeJob(ctx, item, lang)
 		if err != nil {
-			return nil, err
-		}
-		if err := s.applyPostUpdatePolicy(ctx, item, prevFindingVer); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, j)
@@ -602,8 +601,103 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 
 	targetResolvedTag := fTargetResolvedTag
 
-	// 若用户显式指定了自定义目标标签，先校验仓库中该标签存在并获取最新摘要
-	if item.TargetTag != "" {
+	// 若用户显式更换了镜像或指定了自定义目标标签，基于生效目标仓库校验标签存在性并获取最新摘要
+	customImgRef := strings.TrimSpace(item.TargetImageRef)
+	if customImgRef != "" {
+		parsedCustom, err := version.ParseImageRef(customImgRef)
+		if err != nil {
+			cleanupPlaceholder()
+			return Job{}, false, "", err
+		}
+		if parsedCustom.IsPinnedDigest() {
+			parsedDigestRef := version.ParsedRef{
+				Raw:        parsedCustom.Raw,
+				Registry:   parsedCustom.Registry,
+				Repository: parsedCustom.Repository,
+				Digest:     parsedCustom.Digest,
+			}
+			if s.reg != nil {
+				mf, mfErr := s.reg.CheckManifest(ctx, parsedDigestRef, svcPlat, false)
+				if mfErr != nil {
+					cleanupPlaceholder()
+					var re *registry.RegistryError
+					if errors.As(mfErr, &re) && re.Kind == registry.ErrNotFound {
+						return Job{}, false, "", i18n.NewEngineError(i18n.MsgUpdateTagNotFound, parsedCustom.Digest)
+					}
+					return Job{}, false, "", errors.New(i18n.LocalizeError(lang, mfErr))
+				}
+				if mf != nil && mf.RepoDigest != "" {
+					targetDigest = mf.RepoDigest
+				} else {
+					targetDigest = parsedCustom.Digest
+				}
+			} else {
+				targetDigest = parsedCustom.Digest
+			}
+			targetRef = customImgRef
+			if parsedCustom.Tag != "" {
+				targetVer = version.FormatTagVersionDisplay(parsedCustom.Tag, "", parsedCustom.Digest)
+				if version.ParseTag(parsedCustom.Tag).Scheme != version.SchemeUnknown {
+					targetResolvedTag = parsedCustom.Tag
+				} else {
+					targetResolvedTag = ""
+				}
+				targetMatched = []string{parsedCustom.Tag}
+			} else {
+				targetVer = parsedCustom.Digest
+				if idx := strings.IndexByte(targetVer, ':'); idx >= 0 && len(targetVer)-(idx+1) > 12 {
+					targetVer = targetVer[:idx+1+12]
+				}
+				targetResolvedTag = ""
+				targetMatched = nil
+			}
+		} else {
+			_, explicitRefTag := splitRefAndTag(customImgRef)
+			effectiveTag := explicitRefTag
+			if effectiveTag == "" {
+				effectiveTag = item.TargetTag
+			}
+			if effectiveTag == "" {
+				effectiveTag = parsedCustom.Tag
+			}
+			if effectiveTag == "" {
+				effectiveTag = "latest"
+			}
+			parsedTargetRef, err := version.ParseImageRef(parsedCustom.WithTag(effectiveTag))
+			if err != nil {
+				cleanupPlaceholder()
+				return Job{}, false, "", err
+			}
+			if s.reg != nil {
+				mf, mfErr := s.reg.CheckManifest(ctx, parsedTargetRef, svcPlat, false)
+				if mfErr != nil {
+					cleanupPlaceholder()
+					var re *registry.RegistryError
+					if errors.As(mfErr, &re) && re.Kind == registry.ErrNotFound {
+						return Job{}, false, "", i18n.NewEngineError(i18n.MsgUpdateTagNotFound, effectiveTag)
+					}
+					return Job{}, false, "", errors.New(i18n.LocalizeError(lang, mfErr))
+				}
+				if mf != nil && mf.RepoDigest != "" {
+					targetDigest = mf.RepoDigest
+				} else {
+					targetDigest = ""
+				}
+			}
+			if hasCustomMirrorPrefix(customImgRef) {
+				targetRef = replaceRefTag(customImgRef, effectiveTag)
+			} else {
+				targetRef = parsedCustom.WithTag(effectiveTag)
+			}
+			targetVer = effectiveTag
+			if version.ParseTag(effectiveTag).Scheme != version.SchemeUnknown {
+				targetResolvedTag = effectiveTag
+			} else {
+				targetResolvedTag = ""
+			}
+			targetMatched = []string{effectiveTag}
+		}
+	} else if item.TargetTag != "" {
 		parsedCurRef, err := version.ParseImageRef(oldImageRef)
 		if err != nil {
 			cleanupPlaceholder()
@@ -679,6 +773,11 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 	rollbackEligible, rollbackRef, rollbackReason := computeTagRollbackEligibility(
 		source, oldImageRef, oldResolvedTag, targetRef, targetResolvedTag,
 	)
+
+	if err := s.applyPostUpdatePolicy(ctx, item, prevFindingVer); err != nil {
+		cleanupPlaceholder()
+		return Job{}, false, "", err
+	}
 
 	now := time.Now().Unix()
 	job := Job{
@@ -1231,7 +1330,17 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	job.Logs = initHeader
 	job.LogChunk = initHeader
 	job.LogOffset = len(initHeader)
-	if err := s.insertJob(ctx, job); err != nil {
+	reqCopy := req
+	reqCopy.DeleteRemovedFileIDs = append([]string(nil), req.DeleteRemovedFileIDs...)
+	if req.EnvContent != nil {
+		ec := *req.EnvContent
+		reqCopy.EnvContent = &ec
+	}
+	payloadBytes, _ := json.Marshal(storedCreatePayload{
+		Mode:          "compose_update",
+		ComposeUpdate: &reqCopy,
+	})
+	if err := s.insertCreateJob(ctx, job, string(payloadBytes)); err != nil {
 		cleanupPlaceholder()
 		return nil, err
 	}
@@ -1341,33 +1450,30 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 
 	targetTag := strings.TrimSpace(req.TargetTag)
 	customImgRef := strings.TrimSpace(req.TargetImageRef)
-	if targetTag == "" && customImgRef != "" {
-		_, extractedTag := splitRefAndTag(customImgRef)
-		if extractedTag != "" {
-			targetTag = extractedTag
-		}
+	if customImgRef != "" {
+		targetTag = ""
 	}
 
 	item := UpdateItemRequest{
-		ServiceKey:    svcKey,
-		TargetTag:     targetTag,
-		PolicyMode:    strings.TrimSpace(req.PolicyMode),
-		PolicyPrefix:  strings.TrimSpace(req.PolicyPrefix),
-		SkipTargetTag: strings.TrimSpace(req.SkipTargetTag),
-		StartAfter:    req.StartAfter,
+		ServiceKey:     svcKey,
+		TargetTag:      targetTag,
+		TargetImageRef: customImgRef,
+		PolicyMode:     strings.TrimSpace(req.PolicyMode),
+		PolicyPrefix:   strings.TrimSpace(req.PolicyPrefix),
+		SkipTargetTag:  strings.TrimSpace(req.SkipTargetTag),
+		StartAfter:     req.StartAfter,
 	}
-	j, alreadyRunning, prevFindingVer, err := s.prepareUpgradeJob(ctx, item, lang)
+	j, alreadyRunning, _, err := s.prepareUpgradeJob(ctx, item, lang)
 	if err != nil {
-		return nil, err
-	}
-	if customImgRef != "" && customImgRef != j.TargetImageRef {
-		j.TargetImageRef = customImgRef
-	}
-	if err := s.applyPostUpdatePolicy(ctx, item, prevFindingVer); err != nil {
 		return nil, err
 	}
 	if !alreadyRunning {
 		reqCopy := cloneStandaloneConfigReq(req)
+		payloadBytes, _ := json.Marshal(storedCreatePayload{
+			Mode:             "standalone_config",
+			StandaloneConfig: &reqCopy,
+		})
+		s.saveJobPayload(ctx, j.ID, string(payloadBytes))
 		j.redactSecrets = collectEnvVarSecrets(reqCopy.Env)
 		go s.executeStandaloneConfigJob(j, reqCopy)
 	}
@@ -2363,28 +2469,70 @@ func (s *Service) finishJobFailed(j Job, code, msg, logs string) {
 	s.broadcast(j)
 }
 
+func hasTokenWithBoundary(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	isBoundary := func(b byte) bool {
+		switch b {
+		case ':', '@', '/', ' ', '\t', '\r', '\n', '"', '\'', ',', ';', ')', ']', '}':
+			return true
+		default:
+			return false
+		}
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || isBoundary(haystack[pos-1])
+		rightOK := end == len(haystack) || isBoundary(haystack[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = pos + 1
+	}
+}
+
 func matchFailedComposeImageRef(errMsg string, candidateRefs []string) string {
 	low := strings.ToLower(strings.TrimSpace(errMsg))
 	if low == "" || len(candidateRefs) == 0 {
 		return ""
 	}
+	seen := make(map[string]bool, len(candidateRefs))
+	sorted := make([]string, 0, len(candidateRefs))
 	for _, ref := range candidateRefs {
 		clean := strings.TrimSpace(ref)
-		if clean != "" && strings.Contains(low, strings.ToLower(clean)) {
+		if clean != "" && !seen[clean] {
+			seen[clean] = true
+			sorted = append(sorted, clean)
+		}
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if len(sorted[i]) != len(sorted[j]) {
+			return len(sorted[i]) > len(sorted[j])
+		}
+		return sorted[i] < sorted[j]
+	})
+	for _, clean := range sorted {
+		if hasTokenWithBoundary(low, strings.ToLower(clean)) {
 			return clean
 		}
 	}
-	for _, ref := range candidateRefs {
-		clean := strings.TrimSpace(ref)
+	for _, clean := range sorted {
 		pr, err := version.ParseImageRef(clean)
 		if err != nil {
 			continue
 		}
 		fullRepo := strings.ToLower(pr.Registry + "/" + pr.Repository)
 		shortRepo := strings.ToLower(strings.TrimPrefix(pr.Repository, "library/"))
-		if (fullRepo != "" && strings.Contains(low, fullRepo)) ||
+		if hasTokenWithBoundary(low, fullRepo) ||
 			(shortRepo != "" && strings.Contains(low, "repository/"+shortRepo+"/")) ||
-			(shortRepo != "" && strings.Contains(low, "pull access denied for "+shortRepo)) ||
+			(shortRepo != "" && hasTokenWithBoundary(low, "pull access denied for "+shortRepo)) ||
 			(shortRepo != "" && strings.Contains(low, "for "+shortRepo+":")) {
 			return clean
 		}

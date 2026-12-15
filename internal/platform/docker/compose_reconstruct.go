@@ -889,7 +889,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 	}
 	picked := make(map[string]containerSummary)
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
 		if strings.TrimSpace(cs.Labels["com.docker.compose.project"]) != projName {
@@ -1017,7 +1017,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 			}
 		}
 
-		if spec.NetworkMode != "host" {
+		if spec.NetworkMode != "host" && spec.NetworkMode != "none" {
 			for _, p := range extractDockerPorts(hostCfg) {
 				if p.ContainerPort == "" {
 					continue
@@ -1025,7 +1025,11 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 				entry := p.ContainerPort
 				if p.HostPort != "" {
 					if p.HostIP != "" && p.HostIP != "0.0.0.0" && p.HostIP != "::" {
-						entry = p.HostIP + ":" + p.HostPort + ":" + p.ContainerPort
+						hostIP := p.HostIP
+						if strings.Contains(hostIP, ":") && !strings.HasPrefix(hostIP, "[") {
+							hostIP = "[" + hostIP + "]"
+						}
+						entry = hostIP + ":" + p.HostPort + ":" + p.ContainerPort
 					} else {
 						entry = p.HostPort + ":" + p.ContainerPort
 					}

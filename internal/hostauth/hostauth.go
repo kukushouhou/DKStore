@@ -535,43 +535,42 @@ func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, 
 		},
 	}
 
-	for _, base := range bases {
-		synoTok := token
-		if synoTok == "" {
-			loginReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/webman/login.cgi", nil)
-			if err != nil {
-				continue
-			}
-			loginReq.Header.Set("Cookie", "id="+id)
-			if ip != "" {
-				loginReq.Header.Set("X-Real-IP", ip)
-			}
-			resp, err := hc.Do(loginReq)
-			if err != nil {
-				continue
-			}
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				continue
-			}
-			var loginResp struct {
-				SynoToken string `json:"SynoToken"`
-				Result    string `json:"result"`
-				Success   bool   `json:"success"`
-			}
-			if json.Unmarshal(body, &loginResp) != nil || (!loginResp.Success && !strings.EqualFold(loginResp.Result, "success")) {
-				continue
-			}
-			if loginResp.SynoToken != "" && !ValidToken(loginResp.SynoToken) {
-				continue
-			}
-			synoTok = loginResp.SynoToken
+	fetchTokenViaLoginCGI := func(base string) (string, bool) {
+		loginReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/webman/login.cgi", nil)
+		if err != nil {
+			return "", false
 		}
+		loginReq.Header.Set("Cookie", "id="+id)
+		if ip != "" {
+			loginReq.Header.Set("X-Real-IP", ip)
+		}
+		resp, err := hc.Do(loginReq)
+		if err != nil {
+			return "", false
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", false
+		}
+		var loginResp struct {
+			SynoToken string `json:"SynoToken"`
+			Result    string `json:"result"`
+			Success   bool   `json:"success"`
+		}
+		if json.Unmarshal(body, &loginResp) != nil || (!loginResp.Success && !strings.EqualFold(loginResp.Result, "success")) {
+			return "", false
+		}
+		if loginResp.SynoToken != "" && !ValidToken(loginResp.SynoToken) {
+			return "", false
+		}
+		return loginResp.SynoToken, true
+	}
 
+	queryNormalUser := func(base, synoTok string) (string, bool) {
 		uReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/webapi/entry.cgi?api=SYNO.Core.NormalUser&version=1&method=get", nil)
 		if err != nil {
-			continue
+			return "", false
 		}
 		uReq.Header.Set("Cookie", "id="+id)
 		if synoTok != "" {
@@ -582,12 +581,12 @@ func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, 
 		}
 		resp, err := hc.Do(uReq)
 		if err != nil {
-			continue
+			return "", false
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			continue
+			return "", false
 		}
 		var userResp struct {
 			Success bool `json:"success"`
@@ -596,10 +595,29 @@ func (v *Verifier) checkSynologyLocalWebAPI(ctx context.Context, id, token, ip, 
 			} `json:"data"`
 		}
 		if json.Unmarshal(body, &userResp) != nil || !userResp.Success {
-			continue
+			return "", false
 		}
 		user := strings.TrimSpace(userResp.Data.Username)
 		if !validUser(user) {
+			return "", false
+		}
+		return user, true
+	}
+
+	for _, base := range bases {
+		var (
+			user string
+			ok   bool
+		)
+		if token != "" {
+			user, ok = queryNormalUser(base, token)
+		}
+		if !ok {
+			if freshTok, tokOK := fetchTokenViaLoginCGI(base); tokOK {
+				user, ok = queryNormalUser(base, freshTok)
+			}
+		}
+		if !ok {
 			continue
 		}
 		if !v.synoIsAdmin(ctx, user) {

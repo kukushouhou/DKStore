@@ -102,6 +102,8 @@ export function useEvents(enabled: boolean) {
             lastOverviewInvalidateRef.current = Date.now()
             qc.invalidateQueries({ queryKey: ['overview'] })
             qc.invalidateQueries({ queryKey: ['containers'] })
+            qc.invalidateQueries({ queryKey: ['containers-fast'] })
+            qc.invalidateQueries({ queryKey: ['containers-cached'] })
             qc.invalidateQueries({ queryKey: ['check-runs'] })
           } else if (p.running) {
             throttledInvalidateOverview()
@@ -122,6 +124,8 @@ export function useEvents(enabled: boolean) {
           if (job.status === 'succeeded' || job.status === 'failed') {
             qc.invalidateQueries({ queryKey: ['overview'] })
             qc.invalidateQueries({ queryKey: ['containers'] })
+            qc.invalidateQueries({ queryKey: ['containers-fast'] })
+            qc.invalidateQueries({ queryKey: ['containers-cached'] })
             qc.invalidateQueries({ queryKey: ['updates'] })
           }
         } catch {

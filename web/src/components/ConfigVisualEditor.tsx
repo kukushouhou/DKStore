@@ -46,8 +46,11 @@ import {
   normalizeRestart,
   parseDotEnvText,
   removeDotEnvKey,
+  resolveCheckBindPath,
   restoreServiceChangedValues,
   scanComposeTemplateVars,
+  validatePortRow,
+  validateVolumeRow,
   type DiffChangedItem,
   type EditableServiceConfig,
 } from './configSync'
@@ -98,25 +101,6 @@ function RandomPortSvgIcon() {
       <line x1="4" y1="4" x2="9" y2="9" />
     </svg>
   )
-}
-
-function resolveCheckBindPath(rawPath: string, composeBaseDir?: string): string {
-  const s = rawPath.trim().replace(/\\/g, '/')
-  if (!s) return ''
-  if (s.startsWith('/')) return s.replace(/\/+$/g, '') || '/'
-  if ((s.startsWith('./') || s.startsWith('../') || s === '.') && composeBaseDir) {
-    const base = composeBaseDir.trim().replace(/\\/g, '/').replace(/\/+$/g, '')
-    if (base.startsWith('/')) {
-      const segs = base.split('/').filter(Boolean)
-      for (const part of s.split('/')) {
-        if (!part || part === '.') continue
-        if (part === '..') segs.pop()
-        else segs.push(part)
-      }
-      return '/' + segs.join('/')
-    }
-  }
-  return ''
 }
 
 function computeLineDiff(oldText: string, newText: string) {
@@ -327,6 +311,7 @@ export default function ConfigVisualEditor({
       return
     }
     setVisualDrafts({})
+    setVolKindOverrides({})
   }, [textValue])
 
   const effectiveConfigs: EditableServiceConfig[] = useMemo(
@@ -513,40 +498,28 @@ export default function ConfigVisualEditor({
       const nm = normalizeNetMode(s.networkMode)
       if (nm !== 'host' && nm !== 'none') {
         for (const p of s.ports) {
-          const rawHp = p.hostPort.trim()
-          const rawCp = p.containerPort.trim()
-          if (!rawHp && !rawCp) continue
-          const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
-          const cp = mode === 'yaml' ? expandComposeValue(rawCp, envMap).value.trim() : rawCp
-          if (!rawHp || !rawCp || !isValidResolvedPortSpec(hp) || !isValidResolvedPortSpec(cp)) {
-            portConflicts++
-            continue
-          }
-          const proto = (p.protocol || 'tcp').toLowerCase()
-          const k = `${hp}/${proto}`
-          if ((portFreq.get(k) ?? 0) > 1 || portOccupiedMap[k]) {
+          const check = validatePortRow(p, {
+            mode,
+            envMap,
+            portFreq,
+            portOccupiedMap,
+          })
+          if (check.hasError) {
             portConflicts++
           }
         }
       }
       s.volumes.forEach((v, idx) => {
-        const hpRaw = v.hostPath.trim()
-        const cpRaw = v.containerPath.trim()
-        if (!hpRaw && !cpRaw) return
-        const resolvedCp = mode === 'yaml' ? expandComposeValue(cpRaw, envMap).value.trim() : cpRaw
-        if (!hpRaw || !cpRaw || (!resolvedCp.startsWith('/') && !resolvedCp.includes('$'))) {
-          missingDirs++
-          return
-        }
         const rowKey = `${s.name}:${idx}`
-        const resolvedHostExpr =
-          mode === 'yaml' ? expandComposeValue(v.hostPath, envMap).value.trim() : v.hostPath.trim()
-        const kind =
-          volKindOverrides[rowKey] ??
-          (resolvedHostExpr === '' ? 'bind' : isBindMountPath(resolvedHostExpr) ? 'bind' : 'volume')
-        if (kind !== 'bind') return
-        const resolved = resolveCheckBindPath(resolvedHostExpr, composeBaseDir)
-        if (resolved && dirExistsMap[resolved] === false) {
+        const check = validateVolumeRow(v, {
+          mode,
+          envMap,
+          kindOverride: volKindOverrides[rowKey],
+          composeBaseDir,
+          hostId,
+          dirExistsMap,
+        })
+        if (check.hasError) {
           missingDirs++
         }
       })
@@ -592,6 +565,7 @@ export default function ConfigVisualEditor({
     effectiveConfigs,
     envMap,
     hasDotEnvSupport,
+    hostId,
     missingRequiredVars.length,
     mode,
     portOccupiedMap,
@@ -626,6 +600,7 @@ export default function ConfigVisualEditor({
       return os ? restoreServiceChangedValues(os, cs) : cloneEditableConfig(cs)
     })
     setVisualDrafts({})
+    setVolKindOverrides({})
     onRestoreAllChangedValues(restoredList)
   }
 
@@ -635,11 +610,14 @@ export default function ConfigVisualEditor({
     if (!activeSvc || !origActiveSvc) return
     const nextSvc = restoreServiceChangedValues(origActiveSvc, activeSvc, section)
     if (section === 'volumes') {
+      const prefix = `${activeSvc.name}:`
       setVolKindOverrides((prev) => {
-        const copy = { ...prev }
-        nextSvc.volumes.forEach((v, idx) => {
-          copy[`${activeSvc.name}:${idx}`] = isBindMountPath(v.hostPath) ? 'bind' : 'volume'
-        })
+        const copy: Record<string, 'bind' | 'volume'> = {}
+        for (const [k, val] of Object.entries(prev)) {
+          if (!k.startsWith(prefix)) {
+            copy[k] = val
+          }
+        }
         return copy
       })
     }
@@ -696,10 +674,11 @@ export default function ConfigVisualEditor({
         if (ov) {
           draft.volumes = draft.volumes.map((cv, idx) => {
             if (cv.containerPath.trim() === it.itemKey) {
-              setVolKindOverrides((prev) => ({
-                ...prev,
-                [`${targetCur.name}:${idx}`]: isBindMountPath(ov.hostPath) ? 'bind' : 'volume',
-              }))
+              setVolKindOverrides((prev) => {
+                const copy = { ...prev }
+                delete copy[`${targetCur.name}:${idx}`]
+                return copy
+              })
               return { ...cv, hostPath: ov.hostPath, mode: ov.mode ?? cv.mode }
             }
             return cv
@@ -984,10 +963,13 @@ export default function ConfigVisualEditor({
     >
       <Typography.Text
         type="secondary"
-        ellipsis={{ tooltip: `${oldLabel}：${oldVal}` }}
+        ellipsis={{ tooltip: `${oldLabel}${locale === 'zh-CN' ? '：' : ': '}${oldVal}` }}
         style={{ fontSize: 11.5, minWidth: 0 }}
       >
-        <span>{oldLabel}：</span>
+        <span>
+          {oldLabel}
+          {locale === 'zh-CN' ? '：' : ': '}
+        </span>
         <span style={{ fontFamily: token.fontFamilyCode, color: token.colorText }}>{oldVal}</span>
       </Typography.Text>
       <Typography.Link
@@ -1066,18 +1048,14 @@ export default function ConfigVisualEditor({
     if (nm === 'host' || nm === 'none') return 0
     let cnt = 0
     for (const p of activeSvc.ports) {
-      const rawHp = p.hostPort.trim()
-      const rawCp = p.containerPort.trim()
-      if (!rawHp && !rawCp) continue
-      const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
-      const cp = mode === 'yaml' ? expandComposeValue(rawCp, envMap).value.trim() : rawCp
-      if (!rawHp || !rawCp || !isValidResolvedPortSpec(hp) || !isValidResolvedPortSpec(cp)) {
-        cnt++
-        continue
-      }
-      const proto = (p.protocol || 'tcp').toLowerCase()
-      const k = `${hp}/${proto}`
-      if ((validationState.portFreq.get(k) ?? 0) > 1 || portOccupiedMap[k]) {
+      if (
+        validatePortRow(p, {
+          mode,
+          envMap,
+          portFreq: validationState.portFreq,
+          portOccupiedMap,
+        }).hasError
+      ) {
         cnt++
       }
     }
@@ -1086,18 +1064,24 @@ export default function ConfigVisualEditor({
 
   const activeVolErrorsCount = useMemo(() => {
     if (!activeSvc) return 0
-    let incomplete = 0
-    for (const v of activeSvc.volumes) {
-      const hpRaw = v.hostPath.trim()
-      const cpRaw = v.containerPath.trim()
-      if (!hpRaw && !cpRaw) continue
-      const resolvedCp = mode === 'yaml' ? expandComposeValue(cpRaw, envMap).value.trim() : cpRaw
-      if (!hpRaw || !cpRaw || (!resolvedCp.startsWith('/') && !resolvedCp.includes('$'))) {
-        incomplete++
+    let cnt = 0
+    activeSvc.volumes.forEach((v, idx) => {
+      const rowKey = `${activeSvc.name}:${idx}`
+      if (
+        validateVolumeRow(v, {
+          mode,
+          envMap,
+          kindOverride: volKindOverrides[rowKey],
+          composeBaseDir,
+          hostId,
+          dirExistsMap,
+        }).hasError
+      ) {
+        cnt++
       }
-    }
-    return activeMissingBindDirs.length + incomplete
-  }, [activeMissingBindDirs.length, activeSvc, envMap, mode])
+    })
+    return cnt
+  }, [activeSvc, composeBaseDir, dirExistsMap, envMap, hostId, mode, volKindOverrides])
 
   const cardShellStyle: React.CSSProperties = {
     borderRadius: token.borderRadiusLG,
@@ -1455,6 +1439,7 @@ export default function ConfigVisualEditor({
               disabled={textValue === origTextValue && envText === origEnvText}
               onClick={() => {
                 setVisualDrafts({})
+                setVolKindOverrides({})
                 onResetAll()
               }}
             >
@@ -1616,6 +1601,7 @@ export default function ConfigVisualEditor({
               value={textValue}
               onChange={(e) => {
                 setVisualDrafts({})
+                setVolKindOverrides({})
                 onChangeText(e.target.value)
               }}
               style={{
@@ -2077,7 +2063,7 @@ export default function ConfigVisualEditor({
                     ]}
                     onChange={(val) =>
                       updateActiveSvc((d) => {
-                        d.restartPolicy = val === 'no' ? '' : val
+                        d.restartPolicy = val
                       })
                     }
                   />
@@ -2320,44 +2306,33 @@ export default function ConfigVisualEditor({
                           const boundPortVar = hasDotEnvSupport
                             ? extractSingleVarBinding(rawHp)
                             : null
-                          const resolvedHp =
-                            mode === 'yaml'
-                              ? expandComposeValue(rawHp, envMap).value.trim()
-                              : rawHp
+                          const boundCpVar = hasDotEnvSupport
+                            ? extractSingleVarBinding(rawCp)
+                            : null
+                          const portCheck = validatePortRow(p, {
+                            mode,
+                            envMap,
+                            portFreq: validationState.portFreq,
+                            portOccupiedMap,
+                          })
+                          const resolvedHp = portCheck.resolvedHp
                           const displayHp = boundPortVar ? resolvedHp : p.hostPort
                           const resolvedCp =
-                            mode === 'yaml'
-                              ? expandComposeValue(rawCp, envMap).value.trim()
-                              : p.containerPort
+                            mode === 'yaml' ? portCheck.resolvedCp : p.containerPort
+                          const displayCp = boundCpVar ? resolvedCp : p.containerPort
                           const proto = (p.protocol || 'tcp').toLowerCase()
                           const pk = `${rawCp}/${proto}`
-                          const isUnresolved =
-                            (rawHp !== '' || rawCp !== '') &&
-                            rawHp.includes('$') &&
-                            !isValidResolvedPortSpec(resolvedHp)
-                          const isInvalidFormat =
-                            !isUnresolved &&
-                            (rawHp !== '' || rawCp !== '') &&
-                            !isValidResolvedPortSpec(resolvedHp)
-                          const freqKey = `${resolvedHp}/${proto}`
-                          const isDup =
-                            !isUnresolved &&
-                            !isInvalidFormat &&
-                            resolvedHp !== '' &&
-                            (validationState.portFreq.get(freqKey) ?? 0) > 1
-                          const isOccupied =
-                            !isUnresolved &&
-                            !isInvalidFormat &&
-                            resolvedHp !== '' &&
-                            Boolean(portOccupiedMap[freqKey])
-                          const isCpInvalid =
-                            (rawHp !== '' || rawCp !== '') &&
-                            (!rawCp || (!resolvedCp.includes('$') && !isValidResolvedPortSpec(resolvedCp)))
-                          const hasPortError =
-                            isUnresolved || isInvalidFormat || isCpInvalid || isDup || isOccupied
+                          const isUnresolved = portCheck.isUnresolved
+                          const isInvalidFormat = portCheck.isInvalidHostPort
+                          const isDup = portCheck.isDup
+                          const isOccupied = portCheck.isOccupied
+                          const isCpInvalid = portCheck.isInvalidContainerPort
+                          const hasHostPortError =
+                            isUnresolved || isInvalidFormat || isDup || isOccupied
+                          const hasPortError = portCheck.hasError
                           const rowKey = `${activeSvc.name}:${idx}`
                           const showRandomIcon =
-                            hasPortError || resolvedHp === '' || Boolean(rolledPortRows[rowKey])
+                            hasHostPortError || resolvedHp === '' || Boolean(rolledPortRows[rowKey])
 
                           const origPort = origActiveSvc?.ports.find(
                             (x) =>
@@ -2370,7 +2345,7 @@ export default function ConfigVisualEditor({
                           return (
                             <div key={`port-${idx}`}>
                               <Flex align="center" gap={6}>
-                                {p.hostIp !== undefined && p.hostIp !== '' && (
+                                {p.hostIp !== undefined && (
                                   <>
                                     <Input
                                       value={p.hostIp}
@@ -2397,7 +2372,7 @@ export default function ConfigVisualEditor({
                                   </>
                                 )}
                                 <Input
-                                  status={hasPortError ? 'error' : undefined}
+                                  status={hasHostPortError ? 'error' : undefined}
                                   value={displayHp}
                                   placeholder={
                                     boundPortVar ? `\${${boundPortVar.name}}` : t.configEditor.portHostPh
@@ -2408,7 +2383,7 @@ export default function ConfigVisualEditor({
                                     fontFamily: token.fontFamilyCode,
                                     fontSize: 13,
                                     fontWeight: 500,
-                                    ...(!hasPortError ? modifiedInputStyle(isChanged) : {}),
+                                    ...(!hasHostPortError ? modifiedInputStyle(isChanged) : {}),
                                   }}
                                   suffix={
                                     <Space size={4}>
@@ -2487,19 +2462,51 @@ export default function ConfigVisualEditor({
                                 </Typography.Text>
                                 <Input
                                   status={isCpInvalid ? 'error' : undefined}
-                                  value={rawCp.includes('$') ? resolvedCp : p.containerPort}
-                                  placeholder={t.configEditor.portCtrPh}
+                                  value={displayCp}
+                                  placeholder={
+                                    boundCpVar ? `\${${boundCpVar.name}}` : t.configEditor.portCtrPh
+                                  }
                                   style={{
                                     flex: 1,
                                     minWidth: 0,
                                     fontFamily: token.fontFamilyCode,
                                     fontSize: 13,
                                   }}
-                                  onChange={(e) =>
-                                    updateActiveSvc((d) => {
-                                      d.ports[idx].containerPort = e.target.value
-                                    })
+                                  suffix={
+                                    boundCpVar ? (
+                                      <Tooltip
+                                        title={t.configEditor.varBoundTip.replace(
+                                          '{name}',
+                                          boundCpVar.name,
+                                        )}
+                                      >
+                                        <span
+                                          style={{
+                                            fontSize: 10.5,
+                                            fontFamily: token.fontFamilyCode,
+                                            color: token.colorTextSecondary,
+                                            background: token.colorFillSecondary,
+                                            borderRadius: 4,
+                                            padding: '0 4px',
+                                            lineHeight: '16px',
+                                            cursor: 'help',
+                                          }}
+                                        >
+                                          $
+                                        </span>
+                                      </Tooltip>
+                                    ) : undefined
                                   }
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value
+                                    if (boundCpVar) {
+                                      updateDotEnvVar(boundCpVar.name, nextVal)
+                                      return
+                                    }
+                                    updateActiveSvc((d) => {
+                                      d.ports[idx].containerPort = nextVal
+                                    })
+                                  }}
                                 />
                                 <Select
                                   value={proto}
@@ -2546,14 +2553,19 @@ export default function ConfigVisualEditor({
                                 >
                                   {isUnresolved
                                     ? t.configEditor.portUnresolvedMsg.replace('{expr}', rawHp || '?')
-                                    : isInvalidFormat || isCpInvalid
+                                    : isInvalidFormat
                                       ? t.configEditor.portInvalidNumMsg.replace(
                                           '{port}',
-                                          (isCpInvalid ? resolvedCp || rawCp : resolvedHp || rawHp) || '?',
+                                          resolvedHp || rawHp || '?',
                                         )
-                                      : isDup
-                                        ? t.configEditor.portDupInFormMsg.replace('{port}', resolvedHp)
-                                        : t.configEditor.portOccupiedMsg.replace('{port}', resolvedHp)}
+                                      : isCpInvalid
+                                        ? t.configEditor.portCtrInvalidNumMsg.replace(
+                                            '{port}',
+                                            resolvedCp || rawCp || '?',
+                                          )
+                                        : isDup
+                                          ? t.configEditor.portDupInFormMsg.replace('{port}', resolvedHp)
+                                          : t.configEditor.portOccupiedMsg.replace('{port}', resolvedHp)}
                                 </div>
                               )}
 
@@ -2675,27 +2687,19 @@ export default function ConfigVisualEditor({
                     {activeSvc.volumes.map((v, idx) => {
                       const rowKey = `${activeSvc.name}:${idx}`
                       const hpTrim = v.hostPath.trim()
-                      const resolvedHostExpr =
-                        mode === 'yaml'
-                          ? expandComposeValue(hpTrim, envMap).value.trim()
-                          : hpTrim
-                      const inferredKind: 'bind' | 'volume' =
-                        resolvedHostExpr === ''
-                          ? 'bind'
-                          : isBindMountPath(resolvedHostExpr)
-                            ? 'bind'
-                            : 'volume'
-                      const curKind = volKindOverrides[rowKey] ?? inferredKind
-
-                      const resolvedBindPath =
-                        curKind === 'bind' && !resolvedHostExpr.includes('$')
-                          ? resolveCheckBindPath(resolvedHostExpr, composeBaseDir)
-                          : ''
-                      const isMissingDir =
-                        Boolean(hostId) &&
-                        curKind === 'bind' &&
-                        resolvedBindPath !== '' &&
-                        dirExistsMap[resolvedBindPath] === false
+                      const volCheck = validateVolumeRow(v, {
+                        mode,
+                        envMap,
+                        kindOverride: volKindOverrides[rowKey],
+                        composeBaseDir,
+                        hostId,
+                        dirExistsMap,
+                      })
+                      const curKind = volCheck.kind
+                      const resolvedBindPath = volCheck.resolvedBindPath
+                      const isMissingDir = volCheck.isMissingDir
+                      const isInvalidHostPath = volCheck.isInvalidHostPath
+                      const isInvalidContainerPath = volCheck.isInvalidContainerPath
 
                       const origVol = origActiveSvc?.volumes.find(
                         (x) =>
@@ -2739,14 +2743,16 @@ export default function ConfigVisualEditor({
                             {curKind === 'bind' ? (
                               <Input
                                 className="dk-vol-cell-host"
-                                status={isMissingDir ? 'error' : undefined}
+                                status={isMissingDir || isInvalidHostPath ? 'error' : undefined}
                                 value={v.hostPath}
                                 title={v.hostPath || undefined}
                                 placeholder={t.configEditor.volHostPh}
                                 style={{
                                   fontFamily: token.fontFamilyCode,
                                   fontSize: 12.5,
-                                  ...(!isMissingDir ? modifiedInputStyle(isChanged) : {}),
+                                  ...(!isMissingDir && !isInvalidHostPath
+                                    ? modifiedInputStyle(isChanged)
+                                    : {}),
                                 }}
                                 suffix={
                                   hostId ? (
@@ -2780,11 +2786,6 @@ export default function ConfigVisualEditor({
                                 }
                                 onChange={(e) => {
                                   const val = e.target.value
-                                  setVolKindOverrides((prev) => ({
-                                    ...prev,
-                                    [rowKey]:
-                                      val.trim() && !isBindMountPath(val) ? 'volume' : 'bind',
-                                  }))
                                   updateActiveSvc((d) => {
                                     d.volumes[idx].hostPath = val
                                   })
@@ -2793,6 +2794,7 @@ export default function ConfigVisualEditor({
                             ) : (
                               <AutoComplete
                                 className="dk-vol-cell-host"
+                                status={isInvalidHostPath ? 'error' : undefined}
                                 value={v.hostPath}
                                 placeholder={t.configEditor.volNamePh}
                                 options={hostVolumes.map((vn) => ({ value: vn, label: vn }))}
@@ -2806,13 +2808,6 @@ export default function ConfigVisualEditor({
                                   fontSize: 12.5,
                                 }}
                                 onChange={(val) => {
-                                  setVolKindOverrides((prev) => ({
-                                    ...prev,
-                                    [rowKey]:
-                                      isBindMountPath(val) && val.startsWith('/')
-                                        ? 'bind'
-                                        : 'volume',
-                                  }))
                                   updateActiveSvc((d) => {
                                     d.volumes[idx].hostPath = val
                                   })
@@ -2829,6 +2824,7 @@ export default function ConfigVisualEditor({
 
                             <Input
                               className="dk-vol-cell-ctr"
+                              status={isInvalidContainerPath ? 'error' : undefined}
                               value={v.containerPath}
                               title={v.containerPath || undefined}
                               placeholder={t.configEditor.volCtrPh}
@@ -2859,15 +2855,49 @@ export default function ConfigVisualEditor({
 
                             {renderTrashBtn(
                               `vol-${idx}`,
-                              () =>
+                              () => {
+                                const svcPrefix = `${activeSvc.name}:`
+                                setVolKindOverrides((prev) => {
+                                  const next: Record<string, 'bind' | 'volume'> = {}
+                                  for (const [k, val] of Object.entries(prev)) {
+                                    if (!k.startsWith(svcPrefix)) {
+                                      next[k] = val
+                                      continue
+                                    }
+                                    const rowNum = Number(k.slice(svcPrefix.length))
+                                    if (!Number.isInteger(rowNum) || rowNum === idx) {
+                                      continue
+                                    }
+                                    next[`${svcPrefix}${rowNum > idx ? rowNum - 1 : rowNum}`] = val
+                                  }
+                                  return next
+                                })
                                 updateActiveSvc((d) => {
                                   d.volumes.splice(idx, 1)
-                                }),
+                                })
+                              },
                               'dk-vol-cell-del',
                             )}
                           </div>
 
-                          {isMissingDir && (
+                          {(isInvalidContainerPath || isInvalidHostPath) && (
+                            <div
+                              style={{
+                                marginTop: 4,
+                                fontSize: 12,
+                                color: token.colorError,
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {isInvalidContainerPath
+                                ? t.configEditor.volInvalidMsg
+                                : curKind === 'volume'
+                                  ? t.configEditor.volInvalidVolumeNameMsg
+                                  : t.configEditor.volInvalidBindHostMsg}
+                            </div>
+                          )}
+
+                          {isMissingDir && !isInvalidContainerPath && !isInvalidHostPath && (
                             <Flex
                               align="center"
                               justify="space-between"
@@ -2898,10 +2928,11 @@ export default function ConfigVisualEditor({
                                 : t.configEditor.oldVolumeLabel,
                               origVol.hostPath.trim(),
                               () => {
-                                setVolKindOverrides((prev) => ({
-                                  ...prev,
-                                  [rowKey]: origIsBind ? 'bind' : 'volume',
-                                }))
+                                setVolKindOverrides((prev) => {
+                                  const copy = { ...prev }
+                                  delete copy[rowKey]
+                                  return copy
+                                })
                                 updateActiveSvc((d) => {
                                   d.volumes[idx].hostPath = origVol.hostPath
                                   d.volumes[idx].mode = origVol.mode ?? d.volumes[idx].mode
@@ -2923,10 +2954,11 @@ export default function ConfigVisualEditor({
                             `${ov.hostPath}:${ov.containerPath}`,
                             () => {
                               const nextIdx = activeSvc.volumes.length
-                              setVolKindOverrides((prev) => ({
-                                ...prev,
-                                [`${activeSvc.name}:${nextIdx}`]: wasBind ? 'bind' : 'volume',
-                              }))
+                              setVolKindOverrides((prev) => {
+                                const copy = { ...prev }
+                                delete copy[`${activeSvc.name}:${nextIdx}`]
+                                return copy
+                              })
                               updateActiveSvc((d) => {
                                 d.volumes.push({ ...ov })
                               })

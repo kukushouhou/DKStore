@@ -24,6 +24,11 @@ func TestNormalizeCredentialScope(t *testing.T) {
 		{"harbor.local:8443/TeamA/Edge-GW:1.4.0@sha256:abcdef", "harbor.local:8443/teama/edge-gw"},
 		{"harbor.local:8443/*", "harbor.local:8443"},
 		{"kukushouhou/private-tool:2.0", "docker.io/kukushouhou/private-tool"},
+		{"nginx", "docker.io/library/nginx"},
+		{"nginx:1.27.4", "docker.io/library/nginx"},
+		{"redis@sha256:abcdef123456", "docker.io/library/redis"},
+		{"docker.io/*", "docker.io"},
+		{"localhost:5000", "localhost:5000"},
 		{"crpi-123.cn-hangzhou.personal.cr.aliyuncs.com/myns/myapp:latest", "crpi-123.cn-hangzhou.personal.cr.aliyuncs.com/myns/myapp"},
 	}
 	for _, tc := range cases {
@@ -215,5 +220,52 @@ func TestCheckImagesAuthAndTestCredential_PrivateGHCR(t *testing.T) {
 	itemsAfter := cli.CheckImagesAuth(ctx, []string{"ghcr.io/kukushouhou/lvyou-device-manager:0.1.1"}, nil)
 	if len(itemsAfter) != 1 || itemsAfter[0].AuthRequired {
 		t.Fatalf("expected auth satisfied after saving credential, got %+v", itemsAfter)
+	}
+
+	// 验证 SaveCredential / DeleteCredential 自动清除 registry_cache 表中的 up404: 缓存记录
+	cli.PutCache(ctx, "up404:ghcr.io/kukushouhou/lvyou-device-manager", []byte("1"), 3600*1e9)
+	if _, ok := cli.GetCache(ctx, "up404:ghcr.io/kukushouhou/lvyou-device-manager"); !ok {
+		t.Fatal("expected seeded up404 cache entry")
+	}
+	if err := cli.DeleteCredential(ctx, "ghcr.io/kukushouhou"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cli.GetCache(ctx, "up404:ghcr.io/kukushouhou/lvyou-device-manager"); ok {
+		t.Fatal("expected DeleteCredential to purge up404 cache entry from registry_cache")
+	}
+}
+
+func TestSelectPlatformIndex_PrefersARMv7WhenHostVariantUnspecified(t *testing.T) {
+	cands := []string{"linux/amd64", "linux/arm/v5", "linux/arm/v7", "linux/arm64/v8"}
+	if idx := selectPlatformIndex("linux/arm", cands); idx != 2 {
+		t.Fatalf("expected linux/arm without variant to prefer linux/arm/v7 (index 2), got index %d (%s)", idx, cands[idx])
+	}
+	if idx := selectPlatformIndex("linux/arm/v5", cands); idx != 1 {
+		t.Fatalf("expected explicit linux/arm/v5 to match index 1, got %d", idx)
+	}
+	candsNoVariant := []string{"linux/amd64", "linux/arm"}
+	if idx := selectPlatformIndex("linux/arm/v7", candsNoVariant); idx != 1 {
+		t.Fatalf("expected linux/arm/v7 to fall back to variant-less linux/arm (index 1), got %d", idx)
+	}
+}
+
+func TestNormalizeCredentialScope_LocalhostPortIPv6AndBareImages(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"localhost:5000", "localhost:5000"},
+		{"localhost:5000/myteam/app:1.0", "localhost:5000/myteam/app"},
+		{"[::1]:5000", "[::1]:5000"},
+		{"[::1]:5000/myteam/app:1.0", "[::1]:5000/myteam/app"},
+		{"nginx", "docker.io/library/nginx"},
+		{"nginx:1.27", "docker.io/library/nginx"},
+		{"redis:7", "docker.io/library/redis"},
+		{"nginx@sha256:1234567890abcdef", "docker.io/library/nginx"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeCredentialScope(tc.raw); got != tc.want {
+			t.Fatalf("NormalizeCredentialScope(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }

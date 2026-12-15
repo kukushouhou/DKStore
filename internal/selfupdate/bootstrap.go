@@ -100,7 +100,6 @@ func sameFilePath(a, b string) bool {
 // MaybeBootstrap 在进程启动初期检查 <DataDir>/bin/dkstore 是否存在有效的新版二进制；
 // 若存在且未触发连续启动失败熔断，则调用 execve 原地切换至新版运行（保持 PID 不变）。
 func MaybeBootstrap(dataDir string, log *slog.Logger) {
-	cleanupStaleOldBinary()
 	if runtime.GOOS == "windows" || dataDir == "" {
 		return
 	}
@@ -199,8 +198,9 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	}
 }
 
-// MarkBootHealthy 在 HTTP 服务成功监听后调用，清零启动失败计数并标记当前热更包健康。
+// MarkBootHealthy 在数据库打开且 HTTP 服务成功监听后调用，清零启动失败计数、标记当前热更包健康并清理 Windows 旧版备份文件。
 func MarkBootHealthy(dataDir string) {
+	cleanupStaleOldBinary()
 	if dataDir == "" {
 		return
 	}
@@ -266,6 +266,7 @@ func stageExecFallbackCopy(binBytes []byte, baseExe string) (string, string, err
 		dst := filepath.Join(d, ".dkstore-override")
 		tmp := fmt.Sprintf("%s.tmp-%d", dst, time.Now().UnixNano())
 		if err := os.WriteFile(tmp, binBytes, 0o755); err != nil {
+			_ = os.Remove(tmp)
 			lastErr = err
 			continue
 		}

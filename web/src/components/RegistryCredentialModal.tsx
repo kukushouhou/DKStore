@@ -16,6 +16,9 @@ import {
 import { CheckCircleFilled, CloseOutlined, KeyOutlined } from '@ant-design/icons'
 import { api, showApiError, type RegistryCred } from '../api/client'
 import { useI18n } from '../i18n'
+import { formatCredentialScopeDisplay, parseRegistryInputRef } from './configSync'
+
+export { formatCredentialScopeDisplay, parseRegistryInputRef }
 
 export type CredentialModalTrigger = 'settings' | 'install' | 'update' | 'check'
 
@@ -48,87 +51,6 @@ export function isMultiTenantPublicDomain(host: string): boolean {
     h.endsWith('.tencentyun.com') ||
     h.endsWith('.tencentcloudcr.com')
   )
-}
-
-export function parseRegistryInputRef(raw: string): {
-  domain: string
-  segments: string[]
-  sampleImage: string
-} {
-  let s = raw.trim()
-  s = s.replace(/^(?:sudo\s+)?docker\s+pull\s+/i, '').trim()
-  s = s.replace(/^["']|["']$/g, '').trim()
-  s = s.replace(/^https?:\/\//i, '').trim()
-  const hadTagOrDigest = s.includes('@') || /\/[^/]+:[^/]+$/.test(s)
-  const sampleCand = s.replace(/\/+\*?$/, '')
-
-  const atIdx = s.indexOf('@')
-  if (atIdx >= 0) s = s.slice(0, atIdx)
-  s = s.replace(/\/+\*$/, '').replace(/\/+$/, '').trim()
-  if (!s) return { domain: '', segments: [], sampleImage: '' }
-
-  const firstSlash = s.indexOf('/')
-  if (firstSlash < 0) {
-    const colonIdx = s.indexOf(':')
-    if (colonIdx > 0) {
-      const hostPart = s.slice(0, colonIdx).trim()
-      const restPart = s.slice(colonIdx + 1).trim()
-      const isHostWithPort =
-        (hostPart.includes('.') || hostPart.toLowerCase() === 'localhost') && /^\d+$/.test(restPart)
-      if (!isHostWithPort && !hostPart.includes('.') && hostPart.toLowerCase() !== 'localhost') {
-        const imgName = hostPart.toLowerCase()
-        return {
-          domain: 'docker.io',
-          segments: ['library', imgName],
-          sampleImage: `docker.io/library/${imgName}:${restPart || 'latest'}`,
-        }
-      }
-    }
-    let dom = s.toLowerCase()
-    if (dom === 'index.docker.io' || dom === 'registry-1.docker.io') dom = 'docker.io'
-    return { domain: dom, segments: [], sampleImage: '' }
-  }
-
-  const first = s.slice(0, firstSlash).trim()
-  let rest = s.slice(firstSlash + 1).trim()
-  let domain = ''
-  if (!first.includes('.') && !first.includes(':') && first.toLowerCase() !== 'localhost') {
-    domain = 'docker.io'
-    rest = s
-  } else {
-    domain = first.toLowerCase()
-    if (domain === 'index.docker.io' || domain === 'registry-1.docker.io') {
-      domain = 'docker.io'
-    }
-  }
-
-  const lastSlash = rest.lastIndexOf('/')
-  const colonIdx = rest.lastIndexOf(':')
-  if (colonIdx > lastSlash) {
-    rest = rest.slice(0, colonIdx)
-  }
-
-  const segments = rest
-    .split('/')
-    .map((x) => x.trim().toLowerCase())
-    .filter((x) => x !== '' && x !== '*')
-
-  const sampleImage =
-    segments.length >= 2
-      ? hadTagOrDigest
-        ? sampleCand
-        : `${domain}/${segments.join('/')}:latest`
-      : ''
-
-  return { domain, segments, sampleImage }
-}
-
-export function formatCredentialScopeDisplay(scope: string): string {
-  const { domain, segments } = parseRegistryInputRef(scope)
-  if (!domain) return scope
-  if (segments.length === 0) return `${domain}/*`
-  if (segments.length === 1) return `${domain}/${segments[0]}/*`
-  return `${domain}/${segments.join('/')}`
 }
 
 interface ScopeCandidate {

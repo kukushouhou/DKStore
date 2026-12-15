@@ -1251,8 +1251,15 @@ function VersionPickerModalBody({
       })
     }
 
-    const targetImg = cmdCfg.image.trim() || origCmdCfg?.image || service.imageRef
-    const targetTagVal = extractTagFromRef(targetImg) || selectedTag
+    const explicitCmdImg = cmdCfg.image.trim()
+    const targetImg = explicitCmdImg || origCmdCfg?.image || service.imageRef
+    const targetTagVal = explicitCmdImg
+      ? targetImg.includes('@')
+        ? ''
+        : extractTagFromRef(targetImg)
+      : targetImg.includes('@')
+        ? ''
+        : extractTagFromRef(targetImg) || selectedTag
     const policyPrefixVal = effectivePolicy === 'prefix' ? lockedPrefix : undefined
     const skipTargetVal = effectiveSkipTargetTag
 

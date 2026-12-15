@@ -200,9 +200,12 @@ func (c *dsmClient) doDownloadDSMFile(ctx context.Context, sid, shareFilePath st
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, transport.MaxUploadFileBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, transport.MaxUploadFileBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(data)) > transport.MaxUploadFileBytes {
+		return nil, fmt.Errorf("file size exceeds %d MiB limit", transport.MaxUploadFileBytes>>20)
 	}
 	// 当文件不存在或会话失效时，Download 接口不返回 Content-Disposition，而是返回 JSON 错误信封
 	if strings.TrimSpace(resp.Header.Get("Content-Disposition")) == "" && len(data) < 4096 {

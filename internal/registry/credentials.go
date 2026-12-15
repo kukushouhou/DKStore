@@ -64,6 +64,26 @@ func NormalizeCredentialScope(raw string) string {
 
 	firstSlash := strings.IndexByte(s, '/')
 	if firstSlash < 0 {
+		if strings.HasPrefix(s, "[") {
+			return version.NormalizeRegistry(s)
+		}
+		if colon := strings.IndexByte(s, ':'); colon > 0 {
+			hostPart := strings.TrimSpace(s[:colon])
+			restPart := strings.TrimSpace(s[colon+1:])
+			allDigits := len(restPart) > 0
+			for i := 0; i < len(restPart); i++ {
+				if restPart[i] < '0' || restPart[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			isHostWithPort := (strings.Contains(hostPart, ".") || strings.EqualFold(hostPart, "localhost")) && allDigits
+			if !isHostWithPort && !strings.Contains(hostPart, ".") && !strings.EqualFold(hostPart, "localhost") && hostPart != "" {
+				return "docker.io/library/" + strings.ToLower(hostPart)
+			}
+		} else if !strings.Contains(s, ".") && !strings.EqualFold(s, "localhost") {
+			return "docker.io/library/" + strings.ToLower(s)
+		}
 		return version.NormalizeRegistry(s)
 	}
 

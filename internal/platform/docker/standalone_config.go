@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,10 +62,10 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 		}
 	}
 
-	// 读取旧镜像默认 Env、User 与 Cmd，仅返回用户自定义的部分（避免镜像内置 PATH/默认用户/默认启动命令污染表单）
+	// 读取旧镜像默认 Env、User、Entrypoint 与 Cmd，仅返回用户自定义的部分（避免镜像内置 PATH/默认用户/默认启动命令污染表单）
 	imgEnvSet := make(map[string]bool)
 	imgDefaultUser := ""
-	var imgDefaultCmd any
+	var imgDefaultCmd, imgDefaultEntrypoint any
 	if oldImage, _ := rawInspect["Image"].(string); oldImage != "" {
 		var img struct {
 			Config map[string]any `json:"Config"`
@@ -75,11 +76,13 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 			}
 			imgDefaultUser, _ = img.Config["User"].(string)
 			imgDefaultCmd = img.Config["Cmd"]
+			imgDefaultEntrypoint = img.Config["Entrypoint"]
 		}
 	}
 
 	var customCmd []string
-	if rawCmd := toStringSlice(cfgMap["Cmd"]); len(rawCmd) > 0 && !sameJSONValue(cfgMap["Cmd"], imgDefaultCmd) {
+	if rawCmd := toStringSlice(cfgMap["Cmd"]); len(rawCmd) > 0 &&
+		(!sameJSONValue(cfgMap["Cmd"], imgDefaultCmd) || !sameJSONValue(cfgMap["Entrypoint"], imgDefaultEntrypoint)) {
 		customCmd = rawCmd
 	}
 
@@ -242,7 +245,7 @@ func (a *Adapter) UpdateStandaloneConfig(
 		extraHosts:    req.ExtraHosts,
 		cmd:           req.Cmd,
 	}
-	newCID, err := a.recreateContainerViaEngineWithFullOverrides(ctx, execTr, targetContainerID, rawInspect, req.TargetImageRef, wasRunning, wantRunning, ov)
+	newCID, commitCleanup, rollbackOld, err := a.recreateContainerViaEngineDeferred(ctx, execTr, targetContainerID, rawInspect, req.TargetImageRef, wasRunning, wantRunning, ov)
 	if err != nil {
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.DetailOf(err)}
 	}
@@ -256,7 +259,14 @@ func (a *Adapter) UpdateStandaloneConfig(
 	})
 	res, err := a.verifyUpdatedService(ctx, upReq, newImageID, newRepoDigest, wantRunning)
 	if err != nil {
+		if rollbackOld != nil {
+			rollbackOld()
+			addLog("verify failed, rolled back standalone container to %s", shortID(targetContainerID))
+		}
 		return nil, &platform.UpdateError{Code: "verify_failed", Message: i18n.DetailOf(err)}
+	}
+	if commitCleanup != nil {
+		commitCleanup()
 	}
 	res.Logs = logs
 	emit(platform.PullProgress{
@@ -305,8 +315,21 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 
 	if ov.ports != nil {
 		hc := ensureHC()
-		portBindings := make(map[string]any)
+		prevBindings := make(map[string]bool)
+		if oldPB, ok := hc["PortBindings"].(map[string]any); ok {
+			for k := range oldPB {
+				prevBindings[k] = true
+			}
+		}
 		exposed := make(map[string]any)
+		if prevExp, ok := payload["ExposedPorts"].(map[string]any); ok {
+			for k, v := range prevExp {
+				if !prevBindings[k] {
+					exposed[k] = v
+				}
+			}
+		}
+		portBindings := make(map[string]any)
 		for _, p := range *ov.ports {
 			cPort := strings.TrimSpace(p.ContainerPort)
 			if cPort == "" {
@@ -336,22 +359,46 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 	if ov.volumes != nil {
 		hc := ensureHC()
 		binds := make([]string, 0, len(*ov.volumes))
+		anonVols, _ := payload["Volumes"].(map[string]any)
 		for _, v := range *ov.volumes {
 			hp := strings.TrimSpace(v.HostPath)
 			cp := strings.TrimSpace(v.ContainerPath)
 			if cp == "" {
 				continue
 			}
-			spec := cp
-			if hp != "" {
-				spec = hp + ":" + cp
-				if strings.EqualFold(strings.TrimSpace(v.Mode), "ro") {
-					spec += ":ro"
+			if hp == "" {
+				if anonVols == nil {
+					anonVols = make(map[string]any)
 				}
+				anonVols[cp] = map[string]any{}
+				continue
+			}
+			spec := hp + ":" + cp
+			if strings.EqualFold(strings.TrimSpace(v.Mode), "ro") {
+				spec += ":ro"
 			}
 			binds = append(binds, spec)
 		}
-		delete(hc, "Mounts")
+		if len(anonVols) > 0 {
+			payload["Volumes"] = anonVols
+		}
+		if prevMounts, ok := hc["Mounts"].([]any); ok && len(prevMounts) > 0 {
+			var keptTmpfs []any
+			for _, m := range prevMounts {
+				if mm, ok := m.(map[string]any); ok {
+					if typ, _ := mm["Type"].(string); strings.EqualFold(strings.TrimSpace(typ), "tmpfs") {
+						keptTmpfs = append(keptTmpfs, m)
+					}
+				}
+			}
+			if len(keptTmpfs) > 0 {
+				hc["Mounts"] = keptTmpfs
+			} else {
+				delete(hc, "Mounts")
+			}
+		} else {
+			delete(hc, "Mounts")
+		}
 		hc["Binds"] = toAnySlice(binds)
 		attachExistingVolumes(hc, origMounts)
 	}
@@ -391,6 +438,9 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 			nm = "bridge"
 		}
 		hc["NetworkMode"] = nm
+		if nm == "host" || nm == "none" {
+			delete(hc, "PortBindings")
+		}
 	}
 
 	if ov.restartPolicy != nil {
@@ -399,7 +449,22 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 		if rp == "" {
 			rp = "no"
 		}
-		hc["RestartPolicy"] = map[string]any{"Name": rp}
+		rpMap := map[string]any{"Name": rp}
+		if baseName, retryStr, hasColon := strings.Cut(rp, ":"); hasColon && strings.EqualFold(strings.TrimSpace(baseName), "on-failure") {
+			rpMap["Name"] = "on-failure"
+			if n, err := strconv.Atoi(strings.TrimSpace(retryStr)); err == nil && n > 0 {
+				rpMap["MaximumRetryCount"] = n
+			}
+		} else if rp == "on-failure" {
+			if prevRP, ok := hc["RestartPolicy"].(map[string]any); ok {
+				if prevName, _ := prevRP["Name"].(string); prevName == "on-failure" {
+					if maxRetry, exists := prevRP["MaximumRetryCount"]; exists {
+						rpMap["MaximumRetryCount"] = maxRetry
+					}
+				}
+			}
+		}
+		hc["RestartPolicy"] = rpMap
 	}
 
 	if ov.user != nil {
@@ -586,15 +651,6 @@ func extractDockerPorts(hostCfg map[string]any) []platform.PortBinding {
 
 func extractDockerVolumes(mounts any, hostCfg map[string]any) []platform.VolumeBinding {
 	out := []platform.VolumeBinding{}
-	declaredTargets := make(map[string]bool)
-	if hostCfg != nil {
-		for _, b := range toStringSlice(hostCfg["Binds"]) {
-			parts := strings.Split(b, ":")
-			if len(parts) >= 2 {
-				declaredTargets[strings.TrimSpace(parts[1])] = true
-			}
-		}
-	}
 	if list, ok := mounts.([]any); ok && len(list) > 0 {
 		for _, m := range list {
 			mm, ok := m.(map[string]any)
@@ -605,24 +661,40 @@ func extractDockerVolumes(mounts any, hostCfg map[string]any) []platform.VolumeB
 			volName, _ := mm["Name"].(string)
 			src, _ := mm["Source"].(string)
 			dst, _ := mm["Destination"].(string)
+			volName = strings.TrimSpace(volName)
+			src = strings.TrimSpace(src)
 			dst = strings.TrimSpace(dst)
-			if strings.EqualFold(typ, "volume") {
-				if isAnonymousHexVolumeName(volName) && !declaredTargets[dst] {
-					// 镜像自身声明的匿名卷不在 docker run 中展示（重建时由 attachExistingVolumes 自动保留）
+			if dst == "" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(typ)) {
+			case "bind":
+				if src == "" {
 					continue
 				}
-				if volName != "" && !isAnonymousHexVolumeName(volName) {
-					src = volName
+			case "volume":
+				if volName == "" || isAnonymousHexVolumeName(volName) {
+					// 镜像自身或重建继承的 64 位匿名卷不在可视化/命令行中展开（重建时由 attachExistingVolumes 自动继承原卷）
+					continue
 				}
-			} else if src == "" {
 				src = volName
+			case "":
+				// 兼容旧版 Docker Engine API（Mounts 条目未返回 Type 字段：有 Name 为卷，否则有 Source 为目录挂载）
+				if volName != "" {
+					if isAnonymousHexVolumeName(volName) {
+						continue
+					}
+					src = volName
+				} else if src == "" {
+					continue
+				}
+			default:
+				// tmpfs / npipe 等非卷挂载类型由 HostConfig.Mounts 独立保留，不可混入 Volumes / Binds
+				continue
 			}
 			mode := "rw"
 			if rw, ok := mm["RW"].(bool); ok && !rw {
 				mode = "ro"
-			}
-			if src == "" && dst == "" {
-				continue
 			}
 			out = append(out, platform.VolumeBinding{
 				HostPath:      src,
@@ -636,6 +708,9 @@ func extractDockerVolumes(mounts any, hostCfg map[string]any) []platform.VolumeB
 		for _, b := range toStringSlice(hostCfg["Binds"]) {
 			parts := strings.Split(b, ":")
 			if len(parts) < 2 {
+				continue
+			}
+			if isAnonymousHexVolumeName(strings.TrimSpace(parts[0])) {
 				continue
 			}
 			mode := "rw"

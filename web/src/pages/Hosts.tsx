@@ -367,6 +367,8 @@ export default function HostsPage() {
       qc.invalidateQueries({ queryKey: ['host-metrics-cached'] })
       qc.invalidateQueries({ queryKey: ['overview'] })
       qc.invalidateQueries({ queryKey: ['containers'] })
+      qc.invalidateQueries({ queryKey: ['containers-fast'] })
+      qc.invalidateQueries({ queryKey: ['containers-cached'] })
     } catch (e) {
       if (e instanceof ApiError && e.testResult) {
         setTestResult(e.testResult)
@@ -537,6 +539,8 @@ export default function HostsPage() {
                     qc.invalidateQueries({ queryKey: ['host-metrics-cached'] })
                     qc.invalidateQueries({ queryKey: ['overview'] })
                     qc.invalidateQueries({ queryKey: ['containers'] })
+                    qc.invalidateQueries({ queryKey: ['containers-fast'] })
+                    qc.invalidateQueries({ queryKey: ['containers-cached'] })
                   } catch (e) {
                     showApiError(e)
                   }

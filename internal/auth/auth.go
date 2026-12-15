@@ -353,6 +353,8 @@ func (s *Service) SetPassword(ctx context.Context, w http.ResponseWriter, oldPas
 	}
 	s.mu.Lock()
 	s.sessions = make(map[string]time.Time)
+	s.deviceSessions = make(map[string]time.Time)
+	s.deviceTickets = make(map[string]time.Time)
 	s.mu.Unlock()
 	s.issueCookie(w)
 	return nil

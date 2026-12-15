@@ -183,9 +183,13 @@ func run() error {
 		go func() {
 			log.Info("HTTP 服务监听", "addr", cfg.Listen)
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				if unixSrv != nil {
+					log.Warn("辅助 TCP 端口监听不可用，继续通过 Unix Socket 网关提供服务", "addr", cfg.Listen, "err", err)
+					return
+				}
 				errCh <- err
+				close(errCh)
 			}
-			close(errCh)
 		}()
 	}
 

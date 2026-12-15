@@ -35,7 +35,9 @@ func newTestUpdater(t *testing.T, baseURLOverride map[string]string) (*Service, 
 	inv := inventory.New(st, hm)
 	reg := registry.New(st, box)
 	reg.BaseURLOverride = baseURLOverride
-	return New(slog.Default(), st, hm, inv, reg), st
+	up := New(slog.Default(), st, hm, inv, reg)
+	up.SetCipher(box)
+	return up, st
 }
 
 func TestVerifyRollback_LatestWithoutExactTag_Ineligible(t *testing.T) {
@@ -1009,5 +1011,196 @@ func TestComposeCreateRequiredVarsPayloadEncryptionAndLogRedaction(t *testing.T)
 	})
 	if strings.Contains(j.Logs, secretToken) || !strings.Contains(j.Logs, "******") {
 		t.Fatalf("expected job logs to redact secretToken, got %q", j.Logs)
+	}
+}
+
+func TestMatchFailedComposeImageRef_PrefixBoundary(t *testing.T) {
+	errMsg := "Error response from daemon: pull access denied for acme/portal-private, repository does not exist or may require 'docker login'"
+	candsA := []string{"acme/portal:1.0.0", "acme/portal-private:2.0.0"}
+	candsB := []string{"acme/portal-private:2.0.0", "acme/portal:1.0.0"}
+	if got := matchFailedComposeImageRef(errMsg, candsA); got != "acme/portal-private:2.0.0" {
+		t.Fatalf("expected acme/portal-private:2.0.0 for order A, got %q", got)
+	}
+	if got := matchFailedComposeImageRef(errMsg, candsB); got != "acme/portal-private:2.0.0" {
+		t.Fatalf("expected acme/portal-private:2.0.0 for order B, got %q", got)
+	}
+
+	errShort := "Error response from daemon: pull access denied for acme/portal, repository does not exist"
+	if got := matchFailedComposeImageRef(errShort, candsB); got != "acme/portal:1.0.0" {
+		t.Fatalf("expected acme/portal:1.0.0 when error names exact short prefix with comma boundary, got %q", got)
+	}
+}
+
+func TestStartStandaloneConfigUpdate_NewRepoCheckAndRetryPayloadPreserved(t *testing.T) {
+	var requestedPaths []string
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPaths = append(requestedPaths, r.URL.Path)
+		if strings.Contains(r.URL.Path, "/valkey/valkey/manifests/8.0.1") {
+			w.Header().Set("Docker-Content-Digest", "sha256:8018018018018018018018018018018018018018018018018018018018018018")
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfg801"}}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/valkey/valkey/manifests/latest") {
+			w.Header().Set("Docker-Content-Digest", "sha256:9999999999999999999999999999999999999999999999999999999999999999")
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfglatest"}}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/library/nginx/manifests/sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789") {
+			w.Header().Set("Docker-Content-Digest", "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfgnginx"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer regSrv.Close()
+
+	up, st := newTestUpdater(t, map[string]string{"docker.io": regSrv.URL})
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	// unreachable ssh host so background execute fails fast at connect_failed, allowing RetryJob inspection
+	_, err := st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, address, port, ssh_user, status, created_at) VALUES ('h-sa', 'NAS', 'docker', 'ssh', '127.0.0.1', 1, 'root', 'online', ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, updated_at) VALUES ('h-sa/container/cache', 'h-sa', 'cache', 'standalone', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO service(key, app_key, name, state, image_ref, image_id, platform, updated_at) VALUES ('h-sa/container/cache/main', 'h-sa/container/cache', 'cache', 'running', 'redis:7.2.4', 'sha256:oldredis', 'linux/amd64', ?)`, now)
+
+	// 1. Policy error (prefix mode with empty prefix if ign is attached) or unknown tag on NEW repo must NOT leave orphaned activeJobs
+	_, badErr := up.StartStandaloneConfigUpdate(ctx, StandaloneConfigUpdateRequest{
+		ServiceKey:     "h-sa/container/cache/main",
+		TargetImageRef: "valkey/valkey:9.9.9-missing",
+	}, i18n.ZhCN)
+	if badErr == nil {
+		t.Fatal("expected missing tag error on valkey/valkey:9.9.9-missing")
+	}
+	if up.HasActiveJobs() {
+		t.Fatal("failed precheck must not leave orphaned activeJobs")
+	}
+
+	// 2. Switching redis:7.2.4 -> valkey/valkey:8.0.1 checks valkey/valkey (NOT library/redis) and stores encrypted standalone_config retry payload
+	rp := "no"
+	job, err := up.StartStandaloneConfigUpdate(ctx, StandaloneConfigUpdateRequest{
+		ServiceKey:     "h-sa/container/cache/main",
+		TargetImageRef: "valkey/valkey:8.0.1",
+		RestartPolicy:  &rp,
+		Env:            []platform.EnvVar{{Key: "CACHE_SECRET", Value: "top_secret_val_999"}},
+		Ports:          []platform.PortBinding{{HostPort: "6380", ContainerPort: "6379", Protocol: "tcp"}},
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("StartStandaloneConfigUpdate failed: %v", err)
+	}
+	for _, p := range requestedPaths {
+		if strings.Contains(p, "library/redis") {
+			t.Fatalf("must not check new tag against old library/redis repo, saw request path %q", p)
+		}
+	}
+	if job.TargetImageRef != "docker.io/valkey/valkey:8.0.1" && job.TargetImageRef != "valkey/valkey:8.0.1" {
+		t.Fatalf("unexpected job.TargetImageRef: %q", job.TargetImageRef)
+	}
+
+	// Wait for background job to fail on unreachable port 1
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && up.HasActiveJobs() {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	var storedEnc string
+	if err := st.DB.QueryRowContext(ctx, `SELECT COALESCE(create_payload_json,'') FROM update_job WHERE id=?`, job.ID).Scan(&storedEnc); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(storedEnc, "enc:v1:") || strings.Contains(storedEnc, "top_secret_val_999") {
+		t.Fatalf("expected encrypted standalone_config payload, got %q", storedEnc)
+	}
+
+	// 3. RetryJob dispatches back to StartStandaloneConfigUpdate preserving valkey/valkey:8.0.1 and custom config
+	retried, err := up.RetryJob(ctx, job.ID, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("RetryJob standalone_config failed: %v", err)
+	}
+	if retried.TargetImageRef != job.TargetImageRef {
+		t.Fatalf("expected retried TargetImageRef=%q, got %q", job.TargetImageRef, retried.TargetImageRef)
+	}
+	for time.Now().Before(time.Now().Add(2*time.Second)) && up.HasActiveJobs() {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 4. Multi-service ComposeUpdate stores compose_update payload and RetryJob preserves edited YAML/.env instead of overwriting service 1 with service 2's image
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, project_json, updated_at) VALUES ('h-sa/compose/portal', 'h-sa', 'portal', 'compose', '{"name":"portal","workingDir":"/opt/portal","configFiles":["/opt/portal/compose.yaml"]}', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO service(key, app_key, name, state, image_ref, updated_at) VALUES ('h-sa/compose/portal/web', 'h-sa/compose/portal', 'web', 'running', 'nginx:1.27.0', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO service(key, app_key, name, state, image_ref, updated_at) VALUES ('h-sa/compose/portal/worker', 'h-sa/compose/portal', 'worker', 'running', 'ghcr.io/acme/worker:1.0.0', ?)`, now)
+
+	envVal := "WORKER_TAG=2.0.0\nAPI_TOKEN=super_secret_compose_tok\n"
+	composeYAML := "services:\n  web:\n    image: nginx:1.27.4\n  worker:\n    image: ghcr.io/acme/worker:${WORKER_TAG}\n"
+	cJob, err := up.StartComposeUpdate(ctx, ComposeUpdateRequest{
+		AppKey:     "h-sa/compose/portal",
+		Content:    composeYAML,
+		EnvPath:    "/opt/portal/.env",
+		EnvContent: &envVal,
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("StartComposeUpdate failed: %v", err)
+	}
+	for time.Now().Before(time.Now().Add(2*time.Second)) && up.HasActiveJobs() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Simulate multi-service pull failing on service 2 (worker), rewriting TargetImageRef on failed job
+	_, _ = st.DB.ExecContext(ctx, `UPDATE update_job SET target_image_ref='ghcr.io/acme/worker:2.0.0' WHERE id=?`, cJob.ID)
+
+	cRetried, err := up.RetryJob(ctx, cJob.ID, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("RetryJob compose_update failed: %v", err)
+	}
+	for time.Now().Before(time.Now().Add(2*time.Second)) && up.HasActiveJobs() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	var retriedEnc string
+	if err := st.DB.QueryRowContext(ctx, `SELECT COALESCE(create_payload_json,'') FROM update_job WHERE id=?`, cRetried.ID).Scan(&retriedEnc); err != nil {
+		t.Fatal(err)
+	}
+	decCompose, err := up.decryptCreatePayload(retriedEnc)
+	if err != nil || !strings.Contains(decCompose, `"mode":"compose_update"`) || !strings.Contains(decCompose, "nginx:1.27.4") || !strings.Contains(decCompose, "super_secret_compose_tok") {
+		t.Fatalf("expected retried compose_update job to preserve full YAML and .env payload, got err=%v dec=%q", err, decCompose)
+	}
+
+	// 5. Digest-pinned TargetImageRef (e.g. nginx@sha256:... or nginx:1.27@sha256:...) preserves exact @sha256:... instead of falling back to :latest
+	pinnedDigest := "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	pinnedRef := "nginx@" + pinnedDigest
+	dJob, err := up.StartStandaloneConfigUpdate(ctx, StandaloneConfigUpdateRequest{
+		ServiceKey:     "h-sa/container/cache/main",
+		TargetTag:      "7.2.4", // stale tag from old image must not overwrite explicit @sha256:...
+		TargetImageRef: pinnedRef,
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("StartStandaloneConfigUpdate with digest-pinned TargetImageRef failed: %v", err)
+	}
+	if dJob.TargetImageRef != pinnedRef || dJob.TargetRepoDigest != pinnedDigest {
+		t.Fatalf("expected digest-pinned TargetImageRef=%q and TargetRepoDigest=%q preserved, got ref=%q digest=%q",
+			pinnedRef, pinnedDigest, dJob.TargetImageRef, dJob.TargetRepoDigest)
+	}
+	for time.Now().Before(time.Now().Add(2*time.Second)) && up.HasActiveJobs() {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 6. Tagless TargetImageRef (e.g. "valkey/valkey") must resolve to :latest rather than being clobbered by a stale TargetTag ("7.2.4")
+	taglessJob, err := up.StartStandaloneConfigUpdate(ctx, StandaloneConfigUpdateRequest{
+		ServiceKey:     "h-sa/container/cache/main",
+		TargetTag:      "7.2.4",
+		TargetImageRef: "valkey/valkey",
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("StartStandaloneConfigUpdate with tagless TargetImageRef failed: %v", err)
+	}
+	if taglessJob.TargetImageRef != "valkey/valkey:latest" && taglessJob.TargetImageRef != "docker.io/valkey/valkey:latest" {
+		t.Fatalf("expected tagless valkey/valkey to resolve to valkey/valkey:latest, got %q", taglessJob.TargetImageRef)
+	}
+	for time.Now().Before(time.Now().Add(2*time.Second)) && up.HasActiveJobs() {
+		time.Sleep(20 * time.Millisecond)
 	}
 }

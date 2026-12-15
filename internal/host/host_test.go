@@ -367,3 +367,98 @@ func TestMarkOfflinePersistsBilingualReasonAndClearsOnRecovery(t *testing.T) {
 		t.Fatalf("expected online with empty LastError after recovery, got %+v", recHosts[0])
 	}
 }
+
+func TestOpenAdapter_ReusesPooledDSMSessionAndPreservesSessionAcrossDIDRotation(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu          sync.Mutex
+		loginCalls  int
+		logoutCalls int
+		rotateNext  bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		apiName := r.FormValue("api")
+		method := r.FormValue("method")
+		write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+
+		switch apiName + "." + method {
+		case "SYNO.API.Auth.login":
+			mu.Lock()
+			loginCalls++
+			rot := rotateNext
+			rotateNext = false
+			mu.Unlock()
+			if r.FormValue("otp_code") == "654321" {
+				write(map[string]any{"success": true, "data": map[string]any{"sid": "sid_init", "did": "DID_V1"}})
+				return
+			}
+			if rot {
+				write(map[string]any{"success": true, "data": map[string]any{"sid": "sid_rot", "did": "DID_V2"}})
+				return
+			}
+			if r.FormValue("device_id") == "DID_V1" || r.FormValue("device_id") == "DID_V2" {
+				write(map[string]any{"success": true, "data": map[string]any{"sid": "sid_pooled"}})
+				return
+			}
+			write(map[string]any{"success": false, "error": map[string]any{"code": 403}})
+		case "SYNO.API.Auth.logout":
+			mu.Lock()
+			logoutCalls++
+			mu.Unlock()
+			write(map[string]any{"success": true})
+		default:
+			write(map[string]any{"success": true, "data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	r := newTestRegistry(t)
+	defer r.Close()
+
+	h, err := r.Create(ctx, CreateOrUpdateInput{
+		Name: "syno-pooled", Kind: "synology", Transport: "dsm_api",
+		DSMURL: srv.URL, DSMUser: "admin", DSMSecret: "secret", DSMOTPCode: "654321",
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	// Reset counters after initial Create's standalone TestConnection (which logs in + logs out once)
+	mu.Lock()
+	loginCalls = 0
+	logoutCalls = 0
+	rotateNext = true // First pooled login rotates DID_V1 -> DID_V2!
+	mu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		ad, _, err := r.OpenAdapter(ctx, h.ID)
+		if err != nil {
+			t.Fatalf("OpenAdapter #%d failed: %v", i+1, err)
+		}
+		_ = ad.Close()
+	}
+
+	mu.Lock()
+	gotLogins := loginCalls
+	gotLogouts := logoutCalls
+	mu.Unlock()
+
+	if gotLogins != 1 {
+		t.Fatalf("expected pooled DSMSession to login ONLY ONCE across 3 OpenAdapter+Close calls (even when DID rotated), got %d logins", gotLogins)
+	}
+	if gotLogouts != 0 {
+		t.Fatalf("expected 0 logouts across short-lived OpenAdapter+Close calls and DID rotation, got %d logouts", gotLogouts)
+	}
+
+	// Deleting host must explicitly close & logout the pooled DSMSession
+	if err := r.Delete(ctx, h.ID); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	mu.Lock()
+	afterDeleteLogouts := logoutCalls
+	mu.Unlock()
+	if afterDeleteLogouts != 1 {
+		t.Fatalf("expected 1 logout on host Delete, got %d", afterDeleteLogouts)
+	}
+}

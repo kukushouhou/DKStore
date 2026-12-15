@@ -20,6 +20,39 @@ import (
 // restoreTimeout 是失败回滚（恢复旧容器、清理新容器）使用的独立超时，不受已取消的任务 ctx 影响（审计 L8）。
 const restoreTimeout = 60 * time.Second
 
+const dkstoreBackupNameMarker = "-dkstore-bak-"
+
+// isDKStoreBackupContainerName 判断容器名是否为引擎重建与健康核验窗口期内暂留的旧回滚容器（<orig>-dkstore-bak-<digits>）。
+func isDKStoreBackupContainerName(name string) bool {
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	idx := strings.LastIndex(clean, dkstoreBackupNameMarker)
+	if idx <= 0 {
+		return false
+	}
+	suffix := clean[idx+len(dkstoreBackupNameMarker):]
+	if len(suffix) == 0 {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isDKStoreBackupContainer(names []string, singleName string) bool {
+	if singleName != "" && isDKStoreBackupContainerName(singleName) {
+		return true
+	}
+	for _, n := range names {
+		if isDKStoreBackupContainerName(n) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Adapter) findTargetContainer(ctx context.Context, req platform.UpdateRequest) (containerID string, rawInspect map[string]any, wasRunning bool, err error) {
 	var list []containerSummary
 	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
@@ -27,6 +60,9 @@ func (a *Adapter) findTargetContainer(ctx context.Context, req platform.UpdateRe
 	}
 	var matchedID string
 	for _, cs := range list {
+		if isDKStoreBackupContainer(cs.Names, "") {
+			continue
+		}
 		if req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject {
 			projName := req.AppName
 			if req.Project != nil && req.Project.Name != "" {
@@ -365,13 +401,33 @@ func (a *Adapter) recreateContainerViaEngineWithFullOverrides(
 	wantRunning bool,
 	ov *standaloneOverrides,
 ) (newID string, err error) {
+	id, commitCleanup, _, err := a.recreateContainerViaEngineDeferred(ctx, execTr, oldID, rawInspect, targetImageRef, wasRunning, wantRunning, ov)
+	if err != nil {
+		return "", err
+	}
+	if commitCleanup != nil {
+		commitCleanup()
+	}
+	return id, nil
+}
+
+func (a *Adapter) recreateContainerViaEngineDeferred(
+	ctx context.Context,
+	execTr transport.ExecutableTransport,
+	oldID string,
+	rawInspect map[string]any,
+	targetImageRef string,
+	wasRunning bool,
+	wantRunning bool,
+	ov *standaloneOverrides,
+) (newID string, commitCleanup func(), rollbackToOld func(), err error) {
 	rawName, _ := rawInspect["Name"].(string)
 	origName := strings.TrimPrefix(rawName, "/")
 	if origName == "" {
-		return "", i18n.NewEngineError(i18n.MsgDockerNoContainerName)
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerNoContainerName)
 	}
 	if cfgMap, _ := rawInspect["Config"].(map[string]any); cfgMap == nil {
-		return "", i18n.NewEngineError(i18n.MsgDockerNoContainerConfig)
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerNoContainerConfig)
 	}
 
 	// 读取旧镜像默认 Config，用于差分出用户自定义部分
@@ -467,7 +523,7 @@ func (a *Adapter) recreateContainerViaEngineWithFullOverrides(
 
 	bodyBytes, err := json.Marshal(createPayload)
 	if err != nil {
-		return "", err
+		return "", nil, nil, err
 	}
 
 	// 失败回滚使用独立上下文，避免任务 ctx 已取消导致旧容器无法恢复（审计 L8）
@@ -491,30 +547,30 @@ func (a *Adapter) recreateContainerViaEngineWithFullOverrides(
 		resp, err := execTr.RequestDocker(ctx, http.MethodPost, "/containers/"+url.PathEscape(oldID)+"/stop?t=10", nil, nil)
 		if err != nil {
 			startOld()
-			return "", i18n.NewEngineError(i18n.MsgDockerStopFailed, err.Error())
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStopFailed, err.Error())
 		}
 		if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotModified {
 			msg := readBodyString(resp.Body)
 			_ = resp.Body.Close()
 			startOld()
-			return "", i18n.NewEngineError(i18n.MsgDockerStopFailed, dockerHTTPErr(resp.StatusCode, msg))
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStopFailed, dockerHTTPErr(resp.StatusCode, msg))
 		}
 		_ = resp.Body.Close()
 	}
 
-	// 2. 将旧容器临时改名，以便新容器沿用原名；若新容器创建或启动失败可立即恢复旧容器
+	// 2. 将旧容器临时改名，以便新容器沿用原名；若新容器创建、启动或健康核验失败可立即恢复旧容器
 	backupName := origName + "-dkstore-bak-" + strconv.FormatInt(time.Now().Unix()%10000, 10)
 	renResp, err := execTr.RequestDocker(ctx, http.MethodPost,
 		"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(backupName), nil, nil)
 	if err != nil {
 		startOld()
-		return "", i18n.NewEngineError(i18n.MsgDockerRenameFailed, err.Error())
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerRenameFailed, err.Error())
 	}
 	if renResp.StatusCode >= 300 {
 		msg := readBodyString(renResp.Body)
 		_ = renResp.Body.Close()
 		startOld()
-		return "", i18n.NewEngineError(i18n.MsgDockerRenameFailed, dockerHTTPErr(renResp.StatusCode, msg))
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerRenameFailed, dockerHTTPErr(renResp.StatusCode, msg))
 	}
 	_ = renResp.Body.Close()
 
@@ -552,13 +608,13 @@ func (a *Adapter) recreateContainerViaEngineWithFullOverrides(
 	)
 	if err != nil {
 		restoreOld()
-		return "", i18n.NewEngineError(i18n.MsgDockerCreateFailed, err.Error())
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, err.Error())
 	}
 	if crResp.StatusCode < 200 || crResp.StatusCode >= 300 {
 		msg := readBodyString(crResp.Body)
 		_ = crResp.Body.Close()
 		restoreOld()
-		return "", i18n.NewEngineError(i18n.MsgDockerCreateFailed, dockerHTTPErr(crResp.StatusCode, msg))
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, dockerHTTPErr(crResp.StatusCode, msg))
 	}
 	var crRes struct {
 		ID string `json:"Id"`
@@ -588,25 +644,32 @@ func (a *Adapter) recreateContainerViaEngineWithFullOverrides(
 		if err != nil {
 			removeNew(newID)
 			restoreOld()
-			return "", i18n.NewEngineError(i18n.MsgDockerStartFailed, err.Error())
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, err.Error())
 		}
 		if stResp.StatusCode >= 300 && stResp.StatusCode != http.StatusNotModified {
 			msg := readBodyString(stResp.Body)
 			_ = stResp.Body.Close()
 			removeNew(newID)
 			restoreOld()
-			return "", i18n.NewEngineError(i18n.MsgDockerStartFailed, dockerHTTPErr(stResp.StatusCode, msg))
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, dockerHTTPErr(stResp.StatusCode, msg))
 		}
 		_ = stResp.Body.Close()
 	}
 
-	// 6. 新容器已就绪，使用独立上下文移除旧备份容器（force=1&v=0：不删除任何卷，且不受任务 ctx 超时影响避免残留 -dkstore-bak-）
-	dctx, dcancel := cleanupCtx()
-	if delResp, err := execTr.RequestDocker(dctx, http.MethodDelete, "/containers/"+url.PathEscape(oldID)+"?force=1&v=0", nil, nil); err == nil {
-		_ = delResp.Body.Close()
+	createdID := newID
+	commitCleanup = func() {
+		// 新容器健康核验通过后，使用独立上下文移除旧备份容器（force=1&v=0：不删除任何卷，且不受任务 ctx 超时影响避免残留 -dkstore-bak-）
+		dctx, dcancel := cleanupCtx()
+		if delResp, dErr := execTr.RequestDocker(dctx, http.MethodDelete, "/containers/"+url.PathEscape(oldID)+"?force=1&v=0", nil, nil); dErr == nil {
+			_ = delResp.Body.Close()
+		}
+		dcancel()
 	}
-	dcancel()
-	return newID, nil
+	rollbackToOld = func() {
+		removeNew(createdID)
+		restoreOld()
+	}
+	return createdID, commitCleanup, rollbackToOld, nil
 }
 
 func (a *Adapter) verifyUpdatedService(

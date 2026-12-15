@@ -157,6 +157,18 @@ func NewSharedDSMSession(cfg DSMConfig) *DSMSession {
 	return &DSMSession{cli: newDSMClient(cfg)}
 }
 
+// SyncDeviceToken 在共享会话尚未记录设备令牌时补齐数据库中的令牌（不重置已有 SID 或运行期轮换后的新令牌）。
+func (s *DSMSession) SyncDeviceToken(tok string) {
+	if s == nil || s.cli == nil || strings.TrimSpace(tok) == "" {
+		return
+	}
+	s.cli.mu.Lock()
+	if s.cli.deviceToken == "" {
+		s.cli.deviceToken = tok
+	}
+	s.cli.mu.Unlock()
+}
+
 // Close 主动登出并释放底层 HTTP 空闲连接池（仅在删除设备、凭据变更或进程退出时调用）。
 func (s *DSMSession) Close() {
 	if s == nil || s.cli == nil {

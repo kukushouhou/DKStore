@@ -21,6 +21,11 @@ func execReplaceProcess(binPath string, args []string, env []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
+		oldPath := binPath + ".old"
+		if _, stErr := os.Stat(oldPath); stErr == nil {
+			_ = os.Remove(binPath)
+			_ = os.Rename(oldPath, binPath)
+		}
 		return err
 	}
 	os.Exit(0)

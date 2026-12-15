@@ -47,6 +47,7 @@ type Service struct {
 	ntf   *notify.Service
 
 	mu          sync.Mutex
+	notifyMu    sync.Mutex
 	progress    Progress
 	subscribers map[chan Progress]struct{}
 	pending     *pendingRun // 运行期间收到的 Trigger，当前任务结束后补跑一次（审计 L9）
@@ -576,6 +577,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 	}
 
 	if len(newNotifyItems) > 0 && s.ntf != nil {
+		s.notifyMu.Lock()
 		if err := s.ntf.SendUpdates(ctx, newNotifyItems); err != nil {
 			if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) && s.log != nil {
 				s.log.Warn("发送更新推送失败", "err", err)
@@ -588,6 +590,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 			}
 			cancel()
 		}
+		s.notifyMu.Unlock()
 	}
 
 	finished := time.Now().Unix()

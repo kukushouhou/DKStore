@@ -17,6 +17,7 @@ func TestParseImageRef(t *testing.T) {
 		{"lscr.io/linuxserver/jellyfin:10.9.11", "lscr.io", "linuxserver/jellyfin", "10.9.11", ""},
 		{"ghcr.io/home-assistant/home-assistant:2024.10.1", "ghcr.io", "home-assistant/home-assistant", "2024.10.1", ""},
 		{"10.0.0.2:5000/my/app:v1.2.0", "10.0.0.2:5000", "my/app", "v1.2.0", ""},
+		{"docker.fnnas.com/postgres:16.4", "docker.io", "library/postgres", "16.4", ""},
 		{"nginx@sha256:abcdef", "docker.io", "library/nginx", "", "sha256:abcdef"},
 		{"nginx:1.27@sha256:abcdef", "docker.io", "library/nginx", "1.27", "sha256:abcdef"},
 	}
@@ -66,6 +67,7 @@ func TestNormalizeRegistry(t *testing.T) {
 		"  INDEX.DOCKER.IO ":                   "docker.io",
 		"registry.cn-hangzhou.aliyuncs.com":    "registry.cn-hangzhou.aliyuncs.com",
 		"https://registry-1.docker.io/v2/repo": "docker.io",
+		"https://docker.fnnas.com/":            "docker.io",
 	}
 	for in, want := range cases {
 		if got := NormalizeRegistry(in); got != want {

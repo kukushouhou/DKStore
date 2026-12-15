@@ -481,7 +481,7 @@ func (s *Service) RetryJob(ctx context.Context, jobID string, lang i18n.Lang) (*
 	if err != nil {
 		return nil, err
 	}
-	if orig.Kind == "create" {
+	if orig.Kind == "create" || strings.TrimSpace(createPayloadJSON) != "" {
 		return s.retryCreateJob(ctx, orig, createPayloadJSON, lang)
 	}
 	orig.RollbackEligible = eligibleInt == 1

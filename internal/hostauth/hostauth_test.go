@@ -466,3 +466,46 @@ func TestSynologyDSM7WebAPI_LoopbackProxyHeadersAndHTTPSRedirectFallback(t *test
 		t.Fatalf("expected LAN peer to verify with real RemoteAddr IP 192.168.31.99, got %+v", res2)
 	}
 }
+
+func TestVerifySynology_FallsBackToLoginCGIWhenStaleSynoTokenCookiePresent(t *testing.T) {
+	dsmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/webman/login.cgi":
+			if r.Header.Get("Cookie") == "id=valid_admin_sid_998877" {
+				_, _ = w.Write([]byte(`{"SynoToken":"fresh_tok_abc","result":"success","success":true}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"result":"error","success":false}`))
+		case "/webapi/entry.cgi":
+			if r.Header.Get("Cookie") == "id=valid_admin_sid_998877" && r.Header.Get("X-SYNO-TOKEN") == "fresh_tok_abc" {
+				_, _ = w.Write([]byte(`{"data":{"username":"kukushouhou"},"success":true}`))
+				return
+			}
+			// Stale SynoToken cookie triggers code 119
+			_, _ = w.Write([]byte(`{"error":{"code":119},"success":false}`))
+		}
+	}))
+	defer dsmSrv.Close()
+
+	fr := &fakeRunner{fn: func(name string, args []string, _ []string) ([]byte, error) {
+		if name == synoAuthCGI {
+			return nil, errors.New("exit status 5")
+		}
+		if name == synoIDBin && len(args) >= 2 && args[1] == "kukushouhou" {
+			return []byte("users administrators\n"), nil
+		}
+		return nil, errors.New("unexpected")
+	}}
+	v := New(ModeSynology, fr.run, synoFS())
+	v.synoWebAPIURL = dsmSrv.URL
+
+	// Browser carries valid id cookie PLUS an outdated SynoToken cookie from an earlier DSM tab
+	req := reqWithCookies(map[string]string{
+		"id":        "valid_admin_sid_998877",
+		"SynoToken": "stale_old_token_111",
+	})
+	res := v.Verify(context.Background(), req)
+	if !res.OK || res.User != "kukushouhou" {
+		t.Fatalf("expected fallback to /webman/login.cgi when stale SynoToken cookie fails, got %+v", res)
+	}
+}

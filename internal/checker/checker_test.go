@@ -776,3 +776,87 @@ func TestOverviewAndGetApp_NormalizesLegacyZeroMinorReasonAndContradictoryHint(t
 		t.Fatalf("expected GetApp normalized zero_minor_bump + empty hint, got %+v", detail.Services[0])
 	}
 }
+
+func TestFlushPendingNotifications_RealSQLiteDecodesReasonAndMarksNotified(t *testing.T) {
+	chk, st := newTestChecker(t, nil)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	var (
+		whMu   sync.Mutex
+		whReqs []string
+	)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf [4096]byte
+		n, _ := r.Body.Read(buf[:])
+		whMu.Lock()
+		whReqs = append(whReqs, string(buf[:n]))
+		whMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	if err := chk.ntf.SaveConfig(ctx, notify.Config{
+		Locale:             "zh-CN",
+		CheckIntervalHours: 6,
+		Channel:            "webhook",
+		WebhookURL:         whSrv.URL,
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	_, err := st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h-db', '书房群晖', 'synology', 'ssh', 'online', ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, updated_at) VALUES ('h-db/compose/pg', 'h-db', 'pg-stack', 'compose', ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, updated_at)
+		VALUES ('h-db/compose/pg/db', 'h-db/compose/pg', 'db', 'running', 'docker.fnnas.com/postgres:16.4', 'sha256:11', 'sha256:11', 'linux/amd64', ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, reason, current_version, target_version, target_ref, target_digest, checked_at, notified_at)
+		VALUES ('h-db/compose/pg/db', 'version_update', 'caution', 'database_cross_series|PostgreSQL|database', '16.4', '17.0', 'docker.fnnas.com/postgres:17.0', 'sha256:22', ?, NULL)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chk.FlushPendingNotifications(ctx)
+
+	whMu.Lock()
+	count1 := len(whReqs)
+	var payload1 string
+	if count1 > 0 {
+		payload1 = whReqs[0]
+	}
+	whMu.Unlock()
+
+	if count1 != 1 {
+		t.Fatalf("expected 1 deferred notification webhook delivery, got %d", count1)
+	}
+	if !strings.Contains(payload1, "PostgreSQL") || strings.Contains(payload1, "major_bump|PostgreSQL") {
+		t.Fatalf("expected decoded database name without raw pipe reason, got payload: %s", payload1)
+	}
+
+	var notifiedAt *int64
+	if err := st.DB.QueryRowContext(ctx, `SELECT notified_at FROM finding WHERE service_key='h-db/compose/pg/db'`).Scan(&notifiedAt); err != nil {
+		t.Fatal(err)
+	}
+	if notifiedAt == nil || *notifiedAt <= 0 {
+		t.Fatalf("expected notified_at to be populated after FlushPendingNotifications, got %v", notifiedAt)
+	}
+
+	// Second call must be a no-op (no duplicate push)
+	chk.FlushPendingNotifications(ctx)
+	whMu.Lock()
+	count2 := len(whReqs)
+	whMu.Unlock()
+	if count2 != 1 {
+		t.Fatalf("expected second FlushPendingNotifications to send 0 duplicates, got total=%d", count2)
+	}
+}

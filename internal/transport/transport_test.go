@@ -1,6 +1,9 @@
 package transport
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -38,6 +41,13 @@ func TestValidateFullWriteFilePath_BlocksSensitiveAndSystemPaths(t *testing.T) {
 		"/etc/ssh/sshd_config",
 		"/etc/systemd/system/evil.service",
 		"/etc/cron.d/backdoor",
+		"/etc/crontabs/root",
+		"/etc/config/network",
+		"/etc/dkstore/dkstore.db",
+		"/etc/dkstore/custom.env",
+		"/data/bin/dkstore",
+		"/data/bin/dkstore.exe",
+		"/data/bin/state.json",
 		"/usr/bin/dkstore",
 		"/usr/syno/etc/www/DSM.json",
 		"/boot/grub/grub.cfg",
@@ -66,5 +76,61 @@ func TestValidateFullWriteFilePath_BlocksSensitiveAndSystemPaths(t *testing.T) {
 		if _, err := ValidateFullWriteFilePath(p); err != nil {
 			t.Fatalf("expected %q to be allowed, got err=%v", p, err)
 		}
+	}
+}
+
+func TestLocalTransport_ReadFileSizeLimitAndWriteFileWithPerm(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	tr := NewLocal("")
+
+	target := filepath.ToSlash(filepath.Join(dir, "stack", ".env"))
+	if err := tr.WriteFileWithPerm(ctx, target, []byte("DB_PASS=secret\n"), 0o600); err != nil {
+		t.Fatalf("WriteFileWithPerm failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.FromSlash(target + ".dkstore.tmp")); !os.IsNotExist(err) {
+		t.Fatal("expected temporary .dkstore.tmp file to be cleaned up")
+	}
+	got, err := tr.ReadFile(ctx, target)
+	if err != nil || string(got) != "DB_PASS=secret\n" {
+		t.Fatalf("ReadFile mismatch: err=%v got=%q", err, string(got))
+	}
+
+	// File exceeding 2 MiB maxFileSize must return an explicit error instead of silent truncation
+	hugePath := filepath.Join(dir, "huge.yaml")
+	if err := os.WriteFile(hugePath, make([]byte, maxFileSize+10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.ReadFile(ctx, hugePath); err == nil {
+		t.Fatal("expected LocalTransport.ReadFile to reject file > 2 MiB instead of silently truncating")
+	}
+}
+
+func TestIsSudoEscalationFailure_DistinguishesSudoRejectionFromRealDockerErrors(t *testing.T) {
+	if !isSudoEscalationFailure(nil, []byte("sudo: a password is required")) {
+		t.Fatal("expected sudo password prompt to be detected as escalation failure")
+	}
+	if !isSudoEscalationFailure(nil, []byte("alice is not in the sudoers file. This incident will be reported.")) {
+		t.Fatal("expected sudoers rejection to be detected as escalation failure")
+	}
+	if !isSudoEscalationFailure(nil, []byte("sh: sudo: not found")) {
+		t.Fatal("expected missing sudo binary to be detected as escalation failure")
+	}
+	if isSudoEscalationFailure(nil, []byte("Error response from daemon: pull access denied for ghcr.io/acme/private, repository does not exist or may require 'docker login'")) {
+		t.Fatal("real docker compose pull error after successful sudo escalation MUST NOT be misclassified as sudo escalation failure")
+	}
+	if isSudoEscalationFailure(nil, []byte("Error response from daemon: driver failed programming external connectivity: Bind for 0.0.0.0:8080 failed: port is already allocated")) {
+		t.Fatal("real docker port conflict after successful sudo escalation MUST NOT be misclassified as sudo escalation failure")
+	}
+
+	// Registry "pull access denied" must NOT trigger shell/socket permission-denied sudo retry
+	if isShellPermissionDenied(nil, []byte("Error response from daemon: pull access denied for ghcr.io/acme/private, repository does not exist or may require 'docker login'")) {
+		t.Fatal("docker registry pull access denied must NOT be misclassified as host shell permission denied")
+	}
+	if !isShellPermissionDenied(nil, []byte("open /opt/portal/.env: permission denied")) {
+		t.Fatal("host filesystem .env permission denied MUST trigger sudo escalation")
+	}
+	if !isShellPermissionDenied(nil, []byte("permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.45/containers/json\": dial unix /var/run/docker.sock: connect: permission denied")) {
+		t.Fatal("docker.sock connect permission denied MUST trigger sudo escalation")
 	}
 }

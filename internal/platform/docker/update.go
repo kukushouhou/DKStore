@@ -258,8 +258,11 @@ func (a *Adapter) UpdateService(
 		}
 	}
 
+	var commitEngineCleanup, rollbackEngineOld func()
 	if !usedComposeCLI {
-		newCID, err := a.recreateContainerViaEngineWithState(ctx, execTr, targetContainerID, rawInspect, req.TargetImageRef, wasRunning, wantRunning, nil, nil)
+		var newCID string
+		var err error
+		newCID, commitEngineCleanup, rollbackEngineOld, err = a.recreateContainerViaEngineDeferred(ctx, execTr, targetContainerID, rawInspect, req.TargetImageRef, wasRunning, wantRunning, nil)
 		if err != nil {
 			return nil, &platform.UpdateError{Code: "recreate_failed", Message: restoreCompose(i18n.DetailOf(err))}
 		}
@@ -281,7 +284,14 @@ func (a *Adapter) UpdateService(
 	})
 	res, err := a.verifyUpdatedService(ctx, req, newImageID, newRepoDigest, wantRunning)
 	if err != nil {
+		if rollbackEngineOld != nil {
+			rollbackEngineOld()
+			addLog("verify failed, rolled back to previous backup container %s", shortID(targetContainerID))
+		}
 		return nil, &platform.UpdateError{Code: "verify_failed", Message: restoreCompose(i18n.DetailOf(err))}
+	}
+	if commitEngineCleanup != nil {
+		commitEngineCleanup()
 	}
 	res.ComposePath = composePath
 	res.ComposeSHA256 = origComposeSHA
@@ -1239,7 +1249,7 @@ func (a *Adapter) listLiveComposeServiceNames(ctx context.Context, projName stri
 	}
 	var names []string
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
 		if cs.Labels["com.docker.compose.project"] == projName {

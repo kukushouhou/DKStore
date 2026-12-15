@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1014,10 +1015,16 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 			s.failJob(mkErr.Error())
 			return
 		}
-		partPath := filepath.Join(dlDir, ".download-"+rel.AssetName+".part")
+		safeAssetName := path.Base(strings.ReplaceAll(strings.TrimSpace(rel.AssetName), "\\", "/"))
+		if safeAssetName == "" || safeAssetName == "." || safeAssetName == ".." {
+			markAutoFail(rel.TagName)
+			s.failJob(localizeApplyError(lang, errors.New("invalid release asset name")))
+			return
+		}
+		partPath := filepath.Join(dlDir, ".download-"+safeAssetName+".part")
 		defer os.Remove(partPath)
 
-		dlURL := baseURL + "/releases/download/" + rel.TagName + "/" + rel.AssetName
+		dlURL := baseURL + "/releases/download/" + rel.TagName + "/" + safeAssetName
 		if err := s.downloadWithResume(bgCtx, dlURL, partPath, rel.AssetSHA256, rel.AssetSize); err != nil {
 			markAutoFail(rel.TagName)
 			s.failJob(localizeApplyError(lang, err))
@@ -1029,7 +1036,7 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 			j.Percent = 85
 		})
 
-		binBytes, err := ExtractBinaryFromFile(partPath, rel.AssetName)
+		binBytes, err := ExtractBinaryFromFile(partPath, safeAssetName)
 		if err != nil {
 			markAutoFail(rel.TagName)
 			s.failJob(localizeApplyError(lang, err))
@@ -1256,6 +1263,7 @@ func (s *Service) verifyAndInstallBinary(binBytes []byte, knownVersion string, l
 		probeTmp += ".exe"
 	}
 	if err := os.WriteFile(probeTmp, binBytes, 0o755); err != nil {
+		_ = os.Remove(probeTmp)
 		return err
 	}
 	detectedVer, execErr := probeBinaryVersion(probeTmp)
@@ -1347,6 +1355,7 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 		_ = os.Remove(oldPath)
 		tmpNew := exePath + ".new"
 		if err := os.WriteFile(tmpNew, binBytes, 0o755); err != nil {
+			_ = os.Remove(tmpNew)
 			return "", err
 		}
 		if err := os.Rename(exePath, oldPath); err != nil {
@@ -1377,8 +1386,8 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 					_ = os.Remove(overrideStatePath(s.stagingBaseDir()))
 					return realExe, nil
 				}
-				_ = os.Remove(tmpInPlace)
 			}
+			_ = os.Remove(tmpInPlace)
 		}
 	}
 
@@ -1390,6 +1399,7 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 	}
 	tmpOverride := overrideBin + ".new"
 	if err := os.WriteFile(tmpOverride, binBytes, 0o755); err != nil {
+		_ = os.Remove(tmpOverride)
 		return "", err
 	}
 	if err := os.Rename(tmpOverride, overrideBin); err != nil {

@@ -328,8 +328,10 @@ export default function AppLayout() {
     setLocale(next)
     try {
       const cfg = await api.getSettings()
+      const updated = { ...cfg, locale: next }
+      qc.setQueryData(['settings'], updated)
       if (cfg.locale !== next) {
-        await api.saveSettings({ ...cfg, locale: next })
+        await api.saveSettings(updated)
       }
     } catch {
       // 忽略未登录状态下的保存失败

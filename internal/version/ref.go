@@ -92,7 +92,7 @@ func NormalizeRegistry(r string) string {
 	switch s {
 	case "index.docker.io", "registry-1.docker.io", "registry.hub.docker.com", "docker.io",
 		"docker.1ms.run", "docker.3ms.run", "docker.m.daocloud.io", "dockerproxy.com",
-		"docker.nju.edu.cn", "hub-mirror.c.163.com", "mirror.baidubce.com":
+		"docker.nju.edu.cn", "hub-mirror.c.163.com", "mirror.baidubce.com", "docker.fnnas.com":
 		return "docker.io"
 	case "ghcr.io", "ghcr.nju.edu.cn", "ghcr.m.daocloud.io", "ghcr-proxy.com":
 		return "ghcr.io"

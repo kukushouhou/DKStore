@@ -308,7 +308,7 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 	var standaloneApps []platform.App
 
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
 		var detail containerInspect
@@ -319,7 +319,7 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 		if labels == nil {
 			labels = cs.Labels
 		}
-		if labels["dkstore.self"] == "true" {
+		if labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, detail.Name) {
 			continue
 		}
 
@@ -737,7 +737,7 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 	var runningIDs []string
 	var unhealthyIDs []string
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
 		filtered = append(filtered, cs)
@@ -794,6 +794,7 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 		}
 
 		projName := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
+		projWorkDir := strings.TrimSpace(cs.Labels["com.docker.compose.project.working_dir"])
 		vendorManaged := isVendorManagedContainer(cs.Labels, nil, nil)
 		if projName != "" {
 			appKey := fmt.Sprintf("%s/compose/%s", a.hostID, projName)
@@ -807,12 +808,18 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 					Key:        appKey,
 					HostID:     a.hostID,
 					Name:       projName,
+					WorkingDir: projWorkDir,
 					Source:     src,
 					StatsReady: withStats,
 				}
 				composeMap[appKey] = tree
-			} else if vendorManaged {
-				tree.Source = platform.SourceVendorManaged
+			} else {
+				if vendorManaged {
+					tree.Source = platform.SourceVendorManaged
+				}
+				if tree.WorkingDir == "" && projWorkDir != "" {
+					tree.WorkingDir = projWorkDir
+				}
 			}
 			tree.TotalCount++
 			if state == "running" {

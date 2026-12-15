@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -1897,6 +1898,77 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func isTrustedLocalReverseProxy(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if hostauth.IsTrustedGateway(r.Context()) {
+		return true
+	}
+	addr := strings.TrimSpace(r.RemoteAddr)
+	hostPart, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		hostPart = addr
+	}
+	ip := net.ParseIP(hostPart)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isSameOriginMutation(r *http.Request) bool {
+	if !isMutatingMethod(r.Method) || !strings.HasPrefix(r.URL.Path, "/api/") {
+		return true
+	}
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return false
+	}
+	rHost := strings.TrimSpace(r.Host)
+	if strings.EqualFold(u.Host, rHost) {
+		return true
+	}
+	// 标准反向代理（如 Docker 网桥中的 Nginx / NPM / 1Panel，默认 proxy_set_header Host $host 不带非标端口）：
+	// 浏览器对同主机不同端口请求强制发送 Sec-Fetch-Site: same-site（已在上方拦截），仅真实同源才发 same-origin。
+	if sfs == "same-origin" && rHost != "" {
+		if _, _, splitErr := net.SplitHostPort(rHost); splitErr != nil {
+			if strings.EqualFold(u.Hostname(), strings.Trim(rHost, "[]")) {
+				return true
+			}
+		}
+	}
+	if isTrustedLocalReverseProxy(r) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			first, _, _ := strings.Cut(xfh, ",")
+			if strings.EqualFold(u.Host, strings.TrimSpace(first)) {
+				return true
+			}
+		}
+		if hostauth.IsTrustedGateway(r.Context()) && strings.EqualFold(rHost, "localhost") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && (r.URL.Path == "/app/dkstore" || r.URL.Path == "/dkstore") {
@@ -1915,6 +1987,10 @@ func (s *Server) logMiddleware(next http.Handler) http.Handler {
 			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/dkstore")
 		} else if r.URL.Path == "/dkstore" {
 			r.URL.Path = "/"
+		}
+		if !isSameOriginMutation(r) {
+			writeError(w, s.langOf(r), http.StatusForbidden, "forbidden", "cross-origin mutating request rejected")
+			return
 		}
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}

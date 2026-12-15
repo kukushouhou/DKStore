@@ -807,8 +807,10 @@ func writeFileScript(path string) string {
 	if dir != "" && dir != "." && dir != "/" {
 		mkdirPart = "LC_ALL=C mkdir -p -- " + shellQuote(dir) + " && "
 	}
-	return fmt.Sprintf("%s{ LC_ALL=C cp -p -- %s %s 2>/dev/null || :; } && LC_ALL=C cat > %s && LC_ALL=C mv -f -- %s %s",
-		mkdirPart, shellQuote(path), shellQuote(tmpPath), shellQuote(tmpPath), shellQuote(tmpPath), shellQuote(path))
+	qPath := shellQuote(path)
+	qTmp := shellQuote(tmpPath)
+	return fmt.Sprintf("%s{ { LC_ALL=C cp -p -- %s %s 2>/dev/null || :; } && LC_ALL=C cat > %s && LC_ALL=C mv -f -- %s %s; } || { LC_ALL=C rm -f -- %s; exit 1; }",
+		mkdirPart, qPath, qTmp, qTmp, qTmp, qPath, qTmp)
 }
 
 func posixParentDir(p string) string {
@@ -1152,6 +1154,14 @@ func isShellPermissionDenied(err error, out []byte) bool {
 	if err != nil {
 		s += " " + strings.ToLower(err.Error())
 	}
+	if strings.Contains(s, "pull access denied") ||
+		strings.Contains(s, "requested access to the resource is denied") ||
+		strings.Contains(s, "repository does not exist or may require") ||
+		(strings.Contains(s, "error response from daemon:") &&
+			!strings.Contains(s, "docker.sock") &&
+			!strings.Contains(s, "connect: permission denied")) {
+		return false
+	}
 	return strings.Contains(s, "permission denied") ||
 		strings.Contains(s, "operation not permitted") ||
 		strings.Contains(s, "access denied") ||
@@ -1174,12 +1184,14 @@ func (t *SSHTransport) runReadOnlyCmd(ctx context.Context, baseCmd string, limit
 	case t.mode == ModeSudoPassStdio && t.cfg.Secret != "":
 		return t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
 	case isShellPermissionDenied(err, out):
-		if sOut, sErr := t.runSession(ctx, "sudo -n "+baseCmd, nil, limit, false); sErr == nil {
-			return sOut, nil
+		sOut, sErr := t.runSession(ctx, "sudo -n "+baseCmd, nil, limit, false)
+		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
+			return sOut, sErr
 		}
-		if t.cfg.AuthType != "key" && t.cfg.Secret != "" {
-			if sOut, sErr := t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false); sErr == nil {
-				return sOut, nil
+		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+			pOut, pErr := t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
+			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
+				return pOut, pErr
 			}
 		}
 		return nil, err
@@ -1190,6 +1202,34 @@ func (t *SSHTransport) runReadOnlyCmd(ctx context.Context, baseCmd string, limit
 
 func (t *SSHTransport) runPrivilegedCmd(ctx context.Context, baseCmd string, payload []byte) ([]byte, error) {
 	return t.runPrivilegedCmdStream(ctx, baseCmd, payload, nil)
+}
+
+func isSudoPasswordRequired(err error, out []byte) bool {
+	s := strings.ToLower(string(out))
+	if err != nil {
+		s += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(s, "password is required") ||
+		strings.Contains(s, "a password is required") ||
+		strings.Contains(s, "sudo:") ||
+		strings.Contains(s, "需要密码")
+}
+
+func isSudoEscalationFailure(err error, out []byte) bool {
+	s := strings.ToLower(string(out))
+	if err != nil {
+		s += " " + strings.ToLower(err.Error())
+	}
+	return isSudoPasswordRequired(err, out) ||
+		strings.Contains(s, "sorry, try again") ||
+		strings.Contains(s, "incorrect password") ||
+		strings.Contains(s, "authentication failure") ||
+		strings.Contains(s, "not in the sudoers") ||
+		strings.Contains(s, "is not allowed to execute") ||
+		strings.Contains(s, "may not run sudo") ||
+		strings.Contains(s, "sudo: not found") ||
+		strings.Contains(s, "sudo: command not found") ||
+		strings.Contains(s, "no new privileges")
 }
 
 func (t *SSHTransport) runPrivilegedCmdStream(ctx context.Context, baseCmd string, payload []byte, onChunk func(string)) ([]byte, error) {
@@ -1203,16 +1243,24 @@ func (t *SSHTransport) runPrivilegedCmdStream(ctx context.Context, baseCmd strin
 		return t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, onChunk)
 	}
 	if t.mode == ModeSudoPassStdio && t.cfg.Secret != "" {
+		if len(payload) > 0 {
+			sOut, sErr := t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, onChunk)
+			if sErr == nil || !isSudoPasswordRequired(sErr, sOut) {
+				return sOut, sErr
+			}
+		}
 		return t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, onChunk)
 	}
 	out, err := t.runSessionStream(ctx, baseCmd, newPlain(), 0, true, onChunk)
-	if err != nil && onChunk == nil && ctx.Err() == nil && !errors.Is(err, ErrTransportClosed) && isShellPermissionDenied(err, out) {
-		if sOut, sErr := t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, nil); sErr == nil {
-			return sOut, nil
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrTransportClosed) && isShellPermissionDenied(err, out) {
+		sOut, sErr := t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, onChunk)
+		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
+			return sOut, sErr
 		}
-		if t.cfg.AuthType != "key" && t.cfg.Secret != "" {
-			if sOut, sErr := t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, nil); sErr == nil {
-				return sOut, nil
+		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+			pOut, pErr := t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, onChunk)
+			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
+				return pOut, pErr
 			}
 		}
 	}

@@ -283,7 +283,16 @@ export default function SettingsPage() {
         if (h.status === 'ok') {
           const verChanged = Boolean(beforeVersion && h.version && h.version !== beforeVersion)
           const commitChanged = Boolean(beforeCommit && h.commit && h.commit !== beforeCommit)
-          if (verChanged || commitChanged || sawRestartDisconnectRef.current) {
+          let jobIdleAfterRestart = false
+          if (!verChanged && !commitChanged && !sawRestartDisconnectRef.current && attempt >= 2) {
+            try {
+              const su = await api.selfUpdateStatus(false)
+              jobIdleAfterRestart = !su.job || su.job.state !== 'restarting'
+            } catch {
+              sawRestartDisconnectRef.current = true
+            }
+          }
+          if (verChanged || commitChanged || sawRestartDisconnectRef.current || jobIdleAfterRestart) {
             setLocalSucceeded(true)
             message.success(t.selfUpdate.upgradedReloading)
             setTimeout(() => window.location.reload(), 650)

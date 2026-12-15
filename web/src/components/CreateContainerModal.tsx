@@ -52,6 +52,8 @@ import {
   buildDockerRunCommand,
   cloneEditableConfig,
   deriveComposeProjectName,
+  normalizeNetMode,
+  normalizeRestart,
   parseComposeServices,
   parseDockerRunCommand,
   parseDotEnvText,
@@ -620,19 +622,25 @@ function CreateContainerModalBody({
         if (!envPathDirty || !envPath.trim() || (prevDir && envPath.trim() === `${prevDir}/.env`)) {
           setEnvPath(`${cleanDir}/.env`)
         }
-        if (sourceKind !== 'compose' && prevName && prevName !== cleanName && yamlText) {
+        const nameChanged = Boolean(prevName && prevName !== cleanName)
+        const dirChanged = Boolean(prevDir && cleanDir && prevDir !== cleanDir)
+        if (sourceKind !== 'compose' && yamlText && (nameChanged || dirChanged)) {
           const escPrev = prevName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-          const renameYaml = (src: string) =>
-            src
-              .replace(new RegExp(`^(\\s{2})${escPrev}:`, 'm'), `$1${cleanName}:`)
-              .replace(
-                new RegExp(`^(\\s+container_name:\\s*)${escPrev}(\\s*)$`, 'm'),
-                `$1${cleanName}$2`,
-              )
-              .replaceAll(
-                prevDir && cleanDir && prevDir !== cleanDir ? `${prevDir}/` : '__NO_DIR_SWAP__',
-                `${cleanDir}/`,
-              )
+          const renameYaml = (src: string) => {
+            let next = src
+            if (nameChanged) {
+              next = next
+                .replace(new RegExp(`^(\\s{2})${escPrev}:`, 'm'), () => `  ${cleanName}:`)
+                .replace(
+                  new RegExp(`^(\\s+container_name:\\s*)${escPrev}(\\s*)$`, 'm'),
+                  (_, p1: string, p2: string) => `${p1}${cleanName}${p2}`,
+                )
+            }
+            if (dirChanged) {
+              next = next.split(`${prevDir}/`).join(`${cleanDir}/`)
+            }
+            return next
+          }
           setYamlText((cur) => renameYaml(cur))
           setOrigYamlText((cur) => renameYaml(cur))
         }
@@ -817,14 +825,18 @@ function CreateContainerModalBody({
         }
       } else {
         if (!cmdCfg) return
-        const cleanedPorts = cmdCfg.ports
-          .filter((p) => p.hostPort.trim() || p.containerPort.trim())
-          .map((p) => ({
-            ...(p.hostIp ? { hostIp: p.hostIp } : {}),
-            hostPort: p.hostPort.trim(),
-            containerPort: p.containerPort.trim(),
-            protocol: (p.protocol || 'tcp').toLowerCase(),
-          }))
+        const cmdNetMode = normalizeNetMode(cmdCfg.networkMode)
+        const cleanedPorts =
+          cmdNetMode === 'host' || cmdNetMode === 'none'
+            ? []
+            : cmdCfg.ports
+                .filter((p) => p.hostPort.trim() || p.containerPort.trim())
+                .map((p) => ({
+                  ...(p.hostIp ? { hostIp: p.hostIp } : {}),
+                  hostPort: p.hostPort.trim(),
+                  containerPort: p.containerPort.trim(),
+                  protocol: (p.protocol || 'tcp').toLowerCase(),
+                }))
         const cleanedVols = cmdCfg.volumes
           .filter((v) => v.hostPath.trim() || v.containerPath.trim())
           .map((v) => ({
@@ -852,7 +864,7 @@ function CreateContainerModalBody({
           volumes: cleanedVols,
           devices: cleanedDevs,
           networkMode: cmdCfg.networkMode || 'bridge',
-          restartPolicy: cmdCfg.restartPolicy || 'unless-stopped',
+          restartPolicy: normalizeRestart(cmdCfg.restartPolicy) || 'no',
           user: cmdCfg.user.trim(),
           privileged: cmdCfg.privileged,
           capAdd: cmdCfg.capAdd,
@@ -930,19 +942,32 @@ function CreateContainerModalBody({
         {stepsList.map((item) => {
           const active = step === item.num
           const completed = item.num < step || (item.num <= maxReachedStep && item.num !== step)
-          const clickable = item.num <= maxReachedStep && item.num !== step && !loadingStep4
+          const clickable =
+            !loadingStep4 &&
+            item.num !== step &&
+            (item.num < step || (item.num === step + 1 && item.num <= maxReachedStep))
+          const handleStepClick = () => {
+            if (!clickable) return
+            if (item.num < step) {
+              setStep(item.num)
+            } else if (step === 1 && item.num === 2) {
+              advanceFromStep1()
+            } else if (step === 2 && item.num === 3) {
+              advanceFromStep2()
+            } else if (step === 3 && item.num === 4) {
+              void advanceFromStep3()
+            }
+          }
           return (
             <div
               key={item.num}
               role={clickable ? 'button' : undefined}
               tabIndex={clickable ? 0 : undefined}
-              onClick={() => {
-                if (clickable) setStep(item.num)
-              }}
+              onClick={handleStepClick}
               onKeyDown={(e) => {
                 if (clickable && (e.key === 'Enter' || e.key === ' ')) {
                   e.preventDefault()
-                  setStep(item.num)
+                  handleStepClick()
                 }
               }}
               style={{
@@ -1328,7 +1353,10 @@ function CreateContainerModalBody({
                         mode="small"
                         selected={selectedHostId === h.id}
                         onSelect={() => {
-                          if (!offline) setSelectedHostId(h.id)
+                          if (!offline && selectedHostId !== h.id) {
+                            setSelectedHostId(h.id)
+                            setMaxReachedStep((m) => Math.min(m, 1))
+                          }
                         }}
                       />
                     </div>
@@ -1393,6 +1421,7 @@ function CreateContainerModalBody({
                 onChange={(e) => {
                   pickedFromListRef.current = false
                   setRawSource(e.target.value)
+                  setMaxReachedStep((m) => Math.min(m, 2))
                 }}
                 autoSize={{
                   minRows: sourceKind === 'image' && !rawSource.includes('\n') ? 1 : 3,
@@ -1480,6 +1509,7 @@ function CreateContainerModalBody({
                       } else {
                         setSelectedTag(val)
                       }
+                      setMaxReachedStep((m) => Math.min(m, 2))
                       triggerRemoteTagSearch(val)
                     }}
                   />
@@ -1503,6 +1533,7 @@ function CreateContainerModalBody({
                               } else {
                                 setSelectedTag(tg)
                               }
+                              setMaxReachedStep((m) => Math.min(m, 2))
                               setTagDropdownOpen(false)
                             }}
                             style={{ fontFamily: token.fontFamilyCode, fontSize: 12 }}
@@ -1573,6 +1604,7 @@ function CreateContainerModalBody({
                             lastResolvedRepoRef.current = ''
                             pickedFromListRef.current = true
                             setRawSource(item.repo)
+                            setMaxReachedStep((m) => Math.min(m, 2))
                             if (!entityNameDirty) {
                               setEntityName(deriveEntityNameFromImage(item.repo))
                             }
@@ -1583,6 +1615,7 @@ function CreateContainerModalBody({
                               lastResolvedRepoRef.current = ''
                               pickedFromListRef.current = true
                               setRawSource(item.repo)
+                              setMaxReachedStep((m) => Math.min(m, 2))
                               if (!entityNameDirty) {
                                 setEntityName(deriveEntityNameFromImage(item.repo))
                               }
@@ -1753,11 +1786,19 @@ function CreateContainerModalBody({
                         role="radio"
                         aria-checked={active}
                         tabIndex={0}
-                        onClick={() => setRunMode(opt.key)}
+                        onClick={() => {
+                          if (runMode !== opt.key) {
+                            setRunMode(opt.key)
+                            setMaxReachedStep((m) => Math.min(m, 3))
+                          }
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault()
-                            setRunMode(opt.key)
+                            if (runMode !== opt.key) {
+                              setRunMode(opt.key)
+                              setMaxReachedStep((m) => Math.min(m, 3))
+                            }
                           }
                         }}
                         style={{
@@ -1853,6 +1894,7 @@ function CreateContainerModalBody({
                     onChange={(e) => {
                       setEntityName(e.target.value)
                       setEntityNameDirty(true)
+                      setMaxReachedStep((m) => Math.min(m, 3))
                     }}
                     status={
                       entityName.trim() && !ENTITY_NAME_RE.test(entityName.trim())
@@ -1876,6 +1918,7 @@ function CreateContainerModalBody({
                     onChange={(e) => {
                       const nextVal = e.target.value
                       setComposeDir(nextVal)
+                      setMaxReachedStep((m) => Math.min(m, 3))
                       const nextClean = nextVal.trim().replace(/\/+$/, '')
                       if (residualCleanChoice && residualCleanChoice.forDir !== nextClean) {
                         setResidualCleanChoice(null)
@@ -1954,6 +1997,7 @@ function CreateContainerModalBody({
                   onChange={(e) => {
                     setEntityName(e.target.value)
                     setEntityNameDirty(true)
+                    setMaxReachedStep((m) => Math.min(m, 3))
                   }}
                   status={
                     entityName.trim() && !ENTITY_NAME_RE.test(entityName.trim())
@@ -2147,6 +2191,7 @@ function CreateContainerModalBody({
             filePath.replace(/\/compose\.ya?ml$/i, '').replace(/\/docker-compose\.ya?ml$/i, '') ||
             '/'
           setComposeDir(dir)
+          setMaxReachedStep((m) => Math.min(m, 3))
           if (meta) {
             setResidualCleanChoice({
               forDir: dir.replace(/\/+$/, ''),

@@ -26,6 +26,9 @@ func (a *Adapter) listRunningComposeServiceNames(ctx context.Context, projectNam
 	var out []string
 	seen := make(map[string]bool)
 	for _, cs := range list {
+		if isDKStoreBackupContainer(cs.Names, "") {
+			continue
+		}
 		if !strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projectName) {
 			continue
 		}
@@ -91,6 +94,9 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	_ = a.getJSON(ctx, "/containers/json?all=1", &list)
 	var projContainerIDs []string
 	for _, cs := range list {
+		if isDKStoreBackupContainer(cs.Names, "") {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
 			projContainerIDs = append(projContainerIDs, cs.ID)
 		}
@@ -144,6 +150,9 @@ func (a *Adapter) findLifecycleContainerID(ctx context.Context, req platform.Lif
 	}
 
 	for _, cs := range list {
+		if isDKStoreBackupContainer(cs.Names, "") {
+			continue
+		}
 		if (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) && wantSvc != "" {
 			if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) &&
 				strings.TrimSpace(cs.Labels["com.docker.compose.service"]) == wantSvc {

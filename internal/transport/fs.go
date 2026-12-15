@@ -73,8 +73,17 @@ const MaxUploadFileBytes = 32 << 20 // 32 MiB
 func isSensitiveFileBaseName(base string) bool {
 	switch strings.ToLower(strings.TrimSpace(base)) {
 	case "secret.key", "dkstore.db", "dkstore.db-wal", "dkstore.db-shm",
+		"dkstore", "dkstore.exe",
 		"authorized_keys", "authorized_keys2", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 		"passwd", "shadow", "gshadow", "sudoers", "master.passwd":
+		return true
+	}
+	return false
+}
+
+func isSensitiveFullWritePath(slashPath string) bool {
+	low := strings.ToLower(strings.TrimSpace(slashPath))
+	if strings.HasSuffix(low, "/bin/state.json") || strings.HasSuffix(low, "/.dkstore-override") {
 		return true
 	}
 	return false
@@ -103,7 +112,7 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 			return "", err
 		}
 		base := path.Base(normSlash)
-		if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t:*?\"<>|") || isSensitiveFileBaseName(base) || hasForbiddenSegment(cleanDir+"/"+base) {
+		if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t:*?\"<>|") || isSensitiveFileBaseName(base) || hasForbiddenSegment(cleanDir+"/"+base) || isSensitiveFullWritePath(cleanDir+"/"+base) {
 			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 		}
 		return cleanDir + "/" + base, nil
@@ -112,7 +121,7 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	clean := path.Clean(normSlash)
-	if clean == "/" || clean == "." || hasForbiddenSegment(clean) {
+	if clean == "/" || clean == "." || hasForbiddenSegment(clean) || isSensitiveFullWritePath(clean) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	dir := path.Dir(clean)
@@ -136,7 +145,8 @@ func isForbiddenCreateDir(p string) bool {
 		"/bin", "/lib", "/lib32", "/lib64", "/run", "/sbin",
 		"/boot/grub", "/boot/grub2", "/boot/efi",
 		"/etc/ssh", "/etc/pam.d", "/etc/sudoers.d", "/etc/systemd", "/etc/init.d",
-		"/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly", "/etc/security",
+		"/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly",
+		"/etc/crontabs", "/etc/config", "/etc/dkstore", "/etc/uci-defaults", "/etc/hotplug.d", "/etc/profile.d", "/etc/security",
 		"/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/libexec", "/usr/syno", "/usr/share",
 		"/var/run", "/var/lock", "/var/packages", "/var/apps", "/var/lib/docker", "/var/lib/dkstore",
 	} {
@@ -385,10 +395,15 @@ func (l *LocalTransport) WriteFileWithPerm(_ context.Context, filePath string, d
 	}
 	tmp := native + ".dkstore.tmp"
 	if err := os.WriteFile(tmp, data, perm); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	_ = os.Chmod(tmp, perm)
-	return os.Rename(tmp, native)
+	if err := os.Rename(tmp, native); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (t *SSHTransport) runHostProbeWithSudoFallback(ctx context.Context, script string, escalate func(out string, err error) bool) (string, error) {
@@ -686,13 +701,14 @@ func (t *SSHTransport) WriteFileWithPerm(ctx context.Context, filePath string, d
 	tmp := clean + ".dkstore.tmp"
 	modeOctal := fmt.Sprintf("%04o", perm.Perm())
 	script := fmt.Sprintf(
-		"mkdir -p -- %s && umask 077 && cat > %s && chmod %s -- %s && mv -f -- %s %s",
+		"mkdir -p -- %s && umask 077 && { cat > %s && chmod %s -- %s && mv -f -- %s %s || { rm -f -- %s; exit 1; }; }",
 		shellQuote(dir),
 		shellQuote(tmp),
 		modeOctal,
 		shellQuote(tmp),
 		shellQuote(tmp),
 		shellQuote(clean),
+		shellQuote(tmp),
 	)
 	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(script), data)
 	if err != nil {

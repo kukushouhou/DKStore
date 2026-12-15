@@ -21,6 +21,15 @@ const (
 	maxIconBytes     = 512 << 10 // 512 KiB
 )
 
+func writeIconResponse(w http.ResponseWriter, ct string, imgBytes []byte) {
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(imgBytes)
+}
+
 func (s *Server) handleGetIcon(w http.ResponseWriter, r *http.Request) {
 	if s.d.Reg == nil {
 		w.WriteHeader(http.StatusNotFound)
@@ -79,10 +88,7 @@ func (s *Server) handleGetIcon(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if ct, imgBytes, ok := unpackCachedIcon(cached); ok {
-			w.Header().Set("Content-Type", ct)
-			w.Header().Set("Cache-Control", "public, max-age=86400")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(imgBytes)
+			writeIconResponse(w, ct, imgBytes)
 			return
 		}
 	}
@@ -96,10 +102,7 @@ func (s *Server) handleGetIcon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.d.Reg.PutCache(r.Context(), cacheKey, packCachedIcon(ct, imgBytes), iconHitTTL)
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(imgBytes)
+	writeIconResponse(w, ct, imgBytes)
 }
 
 func (s *Server) resolveServiceIcon(

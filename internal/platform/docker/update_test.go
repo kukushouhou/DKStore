@@ -790,3 +790,306 @@ func TestPullImageWithMirrorPairs_PreservesDigestAndSkipsStaleMirror(t *testing.
 		t.Fatalf("expected preserved digest %q even after Docker stripped mirror RepoDigests, got %q", wantDigest, repoDigest)
 	}
 }
+
+func TestUpdateStandaloneConfig_VerifyFailureRollsBackToBackupContainer(t *testing.T) {
+	var calls []string
+	activeCID := "cid-orig"
+	activeImg := "sha256:oldimg"
+	healthStatus := "healthy"
+
+	tr := &fakeExecTransport{
+		doHandler: func(path string) (*http.Response, error) {
+			switch {
+			case strings.HasPrefix(path, "/containers/json"):
+				return jsonHTTPResp(200, []map[string]any{
+					{"Id": activeCID, "Names": []string{"/redis-prod"}},
+				}), nil
+			case strings.HasPrefix(path, "/containers/"+activeCID+"/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":    activeCID,
+					"Name":  "/redis-prod",
+					"Image": activeImg,
+					"State": map[string]any{
+						"Running": true,
+						"Status":  "running",
+						"Health":  map[string]any{"Status": healthStatus},
+					},
+					"Config":     map[string]any{"Image": "redis:7.2"},
+					"HostConfig": map[string]any{},
+				}), nil
+			case strings.Contains(path, "oldimg"):
+				return jsonHTTPResp(200, map[string]any{"Id": "sha256:oldimg", "Config": map[string]any{}}), nil
+			default:
+				return jsonHTTPResp(200, map[string]any{
+					"Id":          "sha256:newimg",
+					"RepoDigests": []string{"redis@sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"},
+				}), nil
+			}
+		},
+		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+			calls = append(calls, method+" "+path)
+			switch {
+			case method == http.MethodPost && strings.HasPrefix(path, "/images/create?"):
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"status":"Pull complete"}` + "\n")),
+				}, nil
+			case method == http.MethodPost && strings.HasPrefix(path, "/containers/create?"):
+				activeCID = "cid-new-broken"
+				activeImg = "sha256:newimg"
+				// Simulate container crashing right after start so verifyUpdatedService sees Running=false
+				return jsonHTTPResp(201, map[string]any{"Id": "cid-new-broken"}), nil
+			case method == http.MethodPost && path == "/containers/cid-new-broken/start":
+				return jsonHTTPResp(204, nil), nil
+			case method == http.MethodDelete && strings.HasPrefix(path, "/containers/cid-new-broken"):
+				activeCID = "cid-orig"
+				activeImg = "sha256:oldimg"
+				return jsonHTTPResp(204, nil), nil
+			default:
+				return jsonHTTPResp(204, nil), nil
+			}
+		},
+	}
+
+	// Override container inspect for cid-new-broken to simulate immediate crash after start (Running=false)
+	origDo := tr.doHandler
+	tr.doHandler = func(path string) (*http.Response, error) {
+		if strings.HasPrefix(path, "/containers/cid-new-broken/json") {
+			return jsonHTTPResp(200, map[string]any{
+				"Id":    "cid-new-broken",
+				"Name":  "/redis-prod",
+				"Image": "sha256:newimg",
+				"State": map[string]any{"Running": false, "Status": "exited"},
+			}), nil
+		}
+		return origDo(path)
+	}
+
+	ad := New("local", tr)
+	_, err := ad.UpdateStandaloneConfig(context.Background(), platform.StandaloneUpdateRequest{
+		AppName:         "redis-prod",
+		ServiceName:     "redis-prod",
+		ExpectedImageID: "sha256:oldimg",
+		OldImageRef:     "redis:7.2",
+		TargetImageRef:  "redis:7.4",
+	}, nil)
+	if err == nil {
+		t.Fatal("expected verify_failed when new container exits immediately after start")
+	}
+	joined := strings.Join(calls, " | ")
+	if strings.Contains(joined, "DELETE /containers/cid-orig") {
+		t.Fatalf("backup container cid-orig MUST NOT be deleted before verifyUpdatedService succeeds! calls: %s", joined)
+	}
+	if !strings.Contains(joined, "DELETE /containers/cid-new-broken?force=1") {
+		t.Fatalf("expected failed new container cid-new-broken to be removed on verify failure, calls: %s", joined)
+	}
+	if !strings.Contains(joined, "POST /containers/cid-orig/rename?name=redis-prod") || !strings.Contains(joined, "POST /containers/cid-orig/start") {
+		t.Fatalf("expected backup container cid-orig to be renamed back and restarted on verify failure, calls: %s", joined)
+	}
+}
+
+func TestApplyStandaloneOverrides_AnonymousVolsTmpfsHostNetAndRetryCount(t *testing.T) {
+	payload := map[string]any{
+		"Image": "redis:7.4",
+		"ExposedPorts": map[string]any{
+			"6379/tcp": map[string]any{},
+			"9121/tcp": map[string]any{}, // container-only exposed port
+		},
+		"HostConfig": map[string]any{
+			"PortBindings": map[string]any{
+				"6379/tcp": []map[string]string{{"HostIp": "", "HostPort": "6379"}},
+			},
+			"Mounts": []any{
+				map[string]any{"Type": "tmpfs", "Target": "/run"},
+				map[string]any{"Type": "bind", "Source": "/old", "Target": "/data"},
+			},
+			"RestartPolicy": map[string]any{"Name": "on-failure", "MaximumRetryCount": 5},
+		},
+	}
+
+	vols := []platform.VolumeBinding{
+		{HostPath: "", ContainerPath: "/data", Mode: "rw"}, // anonymous volume
+	}
+	ports := []platform.PortBinding{
+		{HostPort: "16379", ContainerPort: "6379", Protocol: "tcp"},
+	}
+	rp := "on-failure"
+	applyStandaloneOverrides(payload, nil, &standaloneOverrides{
+		ports:         &ports,
+		volumes:       &vols,
+		restartPolicy: &rp,
+	})
+
+	// 1. Anonymous volume placed in payload["Volumes"]["/data"], NOT bare "/data" in HostConfig.Binds
+	pVols, _ := payload["Volumes"].(map[string]any)
+	if _, ok := pVols["/data"]; !ok {
+		t.Fatalf("expected anonymous volume /data in payload[Volumes], got %+v", payload["Volumes"])
+	}
+	hc := payload["HostConfig"].(map[string]any)
+	if binds := toStringSlice(hc["Binds"]); len(binds) != 0 {
+		t.Fatalf("expected empty HostConfig.Binds for pure anonymous volume, got %v", binds)
+	}
+
+	// 2. tmpfs mount preserved in HostConfig.Mounts
+	keptMounts, _ := hc["Mounts"].([]any)
+	if len(keptMounts) != 1 {
+		t.Fatalf("expected 1 preserved tmpfs mount, got %+v", hc["Mounts"])
+	}
+
+	// 3. Container-only ExposedPort 9121/tcp preserved alongside updated 6379/tcp
+	exp, _ := payload["ExposedPorts"].(map[string]any)
+	if _, ok := exp["9121/tcp"]; !ok {
+		t.Fatalf("expected container-only ExposedPort 9121/tcp preserved, got %+v", exp)
+	}
+
+	// 4. RestartPolicy MaximumRetryCount=5 preserved when keeping on-failure
+	rpMap, _ := hc["RestartPolicy"].(map[string]any)
+	if rpMap["Name"] != "on-failure" || rpMap["MaximumRetryCount"] != 5 {
+		t.Fatalf("expected on-failure MaximumRetryCount=5 preserved, got %+v", rpMap)
+	}
+
+	// 5. Switching to host network clears PortBindings
+	nmHost := "host"
+	applyStandaloneOverrides(payload, nil, &standaloneOverrides{networkMode: &nmHost})
+	if _, exists := hc["PortBindings"]; exists {
+		t.Fatalf("expected PortBindings cleared when switching to host network, got %+v", hc["PortBindings"])
+	}
+}
+
+func TestBackupContainerFilteredDuringComposeVerifyAndListings(t *testing.T) {
+	if !isDKStoreBackupContainerName("/myapp-web-1-dkstore-bak-4821") || !isDKStoreBackupContainerName("redis-dkstore-bak-0") {
+		t.Fatal("expected valid -dkstore-bak-<digits> names to be recognized")
+	}
+	if isDKStoreBackupContainerName("myapp-dkstore-bak-prod") || isDKStoreBackupContainerName("-dkstore-bak-12") {
+		t.Fatal("expected user containers without trailing backup digits not to be falsely skipped")
+	}
+
+	tr := &fakeExecTransport{
+		doHandler: func(path string) (*http.Response, error) {
+			switch {
+			case strings.HasPrefix(path, "/containers/json"):
+				// Simulate stopped backup container appearing BEFORE the newly recreated running container,
+				// both carrying identical com.docker.compose.project & service labels.
+				return jsonHTTPResp(200, []map[string]any{
+					{
+						"Id":     "cid-old-bak-0001",
+						"Names":  []string{"/portal-web-1-dkstore-bak-9182"},
+						"Image":  "nginx:1.26",
+						"State":  "exited",
+						"Status": "Exited (0) 1 second ago",
+						"Labels": map[string]string{
+							"com.docker.compose.project": "portal",
+							"com.docker.compose.service": "web",
+						},
+					},
+					{
+						"Id":     "cid-new-live-0002",
+						"Names":  []string{"/portal-web-1"},
+						"Image":  "nginx:1.27",
+						"State":  "running",
+						"Status": "Up 1 second",
+						"Labels": map[string]string{
+							"com.docker.compose.project": "portal",
+							"com.docker.compose.service": "web",
+						},
+					},
+				}), nil
+			case strings.HasPrefix(path, "/containers/cid-new-live-0002/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":    "cid-new-live-0002",
+					"Name":  "/portal-web-1",
+					"Image": "sha256:new127",
+					"State": map[string]any{"Running": true, "Status": "running"},
+					"Config": map[string]any{
+						"Image": "nginx:1.27",
+						"Labels": map[string]string{
+							"com.docker.compose.project": "portal",
+							"com.docker.compose.service": "web",
+						},
+					},
+				}), nil
+			case strings.HasPrefix(path, "/images/"):
+				return jsonHTTPResp(200, map[string]any{"Id": "sha256:new127"}), nil
+			default:
+				return jsonHTTPResp(404, map[string]any{"message": "not found"}), nil
+			}
+		},
+	}
+
+	ad := New("local", tr)
+	ctx := context.Background()
+
+	// 1. findTargetContainer (used by verifyUpdatedService) must pick cid-new-live-0002, NOT stopped cid-old-bak-0001
+	gotID, _, running, err := ad.findTargetContainer(ctx, platform.UpdateRequest{
+		Source:      platform.SourceCompose,
+		AppName:     "portal",
+		ServiceName: "web",
+		Project:     &platform.ProjectInfo{Name: "portal"},
+	})
+	if err != nil || gotID != "cid-new-live-0002" || !running {
+		t.Fatalf("expected findTargetContainer to skip -dkstore-bak- and find running cid-new-live-0002, got id=%q running=%v err=%v", gotID, running, err)
+	}
+
+	// 2. ListRuntimeAppsWithOptions must only expose 1 container (portal-web-1), hiding the transient backup container
+	trees, err := ad.ListRuntimeAppsWithOptions(ctx, false)
+	if err != nil || len(trees) != 1 || len(trees[0].Containers) != 1 || trees[0].Containers[0].Name != "portal-web-1" {
+		t.Fatalf("expected ListRuntimeAppsWithOptions to hide transient backup container, got err=%v trees=%+v", err, trees)
+	}
+
+	// 3. ListApps must also skip the transient backup container
+	apps, err := ad.ListApps(ctx)
+	if err != nil || len(apps) != 1 || len(apps[0].Services) != 1 || len(apps[0].Services[0].ContainerIDs) != 1 {
+		t.Fatalf("expected ListApps to hide transient backup container, got err=%v apps=%+v", err, apps)
+	}
+}
+
+func TestExtractDockerVolumes_SkipsTmpfsAndRebuiltAnonymousHexVolumes(t *testing.T) {
+	anonHex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	mounts := []any{
+		map[string]any{
+			"Type":        "tmpfs",
+			"Source":      "",
+			"Destination": "/run",
+			"RW":          true,
+		},
+		map[string]any{
+			"Type":        "volume",
+			"Name":        anonHex,
+			"Source":      "/var/lib/docker/volumes/" + anonHex + "/_data",
+			"Destination": "/data",
+			"RW":          true,
+		},
+		map[string]any{
+			"Type":        "volume",
+			"Name":        "redis_named_vol",
+			"Source":      "/var/lib/docker/volumes/redis_named_vol/_data",
+			"Destination": "/cache",
+			"RW":          false,
+		},
+		map[string]any{
+			"Type":        "bind",
+			"Source":      "/volume1/docker/redis/conf",
+			"Destination": "/etc/redis",
+			"RW":          true,
+		},
+	}
+	// Even after a previous rebuild attached "<64-hex>:/data" into HostConfig.Binds,
+	// extractDockerVolumes MUST NOT leak "/var/lib/docker/volumes/<64-hex>/_data" or "/run" tmpfs.
+	hostCfg := map[string]any{
+		"Binds": []any{
+			anonHex + ":/data",
+			"redis_named_vol:/cache:ro",
+			"/volume1/docker/redis/conf:/etc/redis",
+		},
+	}
+	got := extractDockerVolumes(mounts, hostCfg)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 user-visible mounts (named volume + bind), got %d: %+v", len(got), got)
+	}
+	if got[0].HostPath != "redis_named_vol" || got[0].ContainerPath != "/cache" || got[0].Mode != "ro" {
+		t.Fatalf("unexpected named volume entry: %+v", got[0])
+	}
+	if got[1].HostPath != "/volume1/docker/redis/conf" || got[1].ContainerPath != "/etc/redis" || got[1].Mode != "rw" {
+		t.Fatalf("unexpected bind volume entry: %+v", got[1])
+	}
+}

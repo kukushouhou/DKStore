@@ -261,8 +261,7 @@ func (r *Registry) Close() error {
 func dsmConfigFingerprint(cfg synology.DSMConfig) string {
 	return strings.TrimRight(strings.TrimSpace(cfg.URL), "/") + "\x00" +
 		strings.TrimSpace(cfg.Username) + "\x00" +
-		cfg.Secret + "\x00" +
-		cfg.DeviceToken
+		cfg.Secret
 }
 
 func (r *Registry) acquireDSMSession(hostID string, cfg synology.DSMConfig) *synology.DSMSession {
@@ -278,6 +277,7 @@ func (r *Registry) acquireDSMSession(hostID string, cfg synology.DSMConfig) *syn
 	if cur := r.dsmPool[hostID]; cur != nil && cur.fingerprint == fp && cur.sess != nil {
 		sess := cur.sess
 		r.dsmMu.Unlock()
+		sess.SyncDeviceToken(cfg.DeviceToken)
 		return sess
 	} else if cur != nil {
 		oldSess = cur.sess
@@ -2161,11 +2161,19 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 	}
 
 	dsmSess := r.acquireDSMSession(h.ID, dsmCfg)
+	newSynologyAdapter := func(tr transport.Transport) *synology.Adapter {
+		ad := synology.NewWithSharedSession(h.ID, tr, dsmCfg, dsmSess)
+		hostID := h.ID
+		ad.SetOnDeviceTokenRefresh(func(newDID string) {
+			r.persistRefreshedDeviceToken(context.Background(), hostID, newDID)
+		})
+		return ad
+	}
 
 	if h.Transport == "dsm_api" {
 		h.TransportMode = "dsm_api"
-		ad := synology.NewWithSharedSession(h.ID, nil, dsmCfg, dsmSess)
-		// 主动登录一次：登录失败时立即标记离线
+		ad := newSynologyAdapter(nil)
+		// 首次建立或重连时确保已拥有有效 SID：登录失败时立即标记离线
 		if err := ad.Login(ctx); err != nil {
 			_ = ad.Close()
 			if !errors.Is(ctx.Err(), context.Canceled) {
@@ -2175,15 +2183,12 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 			h.LastError = i18n.EncodeHostConnError(err)
 			return nil, h, err
 		}
-		if newDID := ad.DeviceToken(); newDID != "" && newDID != dsmDeviceToken {
-			r.persistRefreshedDeviceToken(ctx, h.ID, refs.did, newDID)
-		}
 		return ad, h, nil
 	}
 	if h.Transport == "local" {
 		tr := transport.NewLocal("")
 		if h.Kind == "synology" || isSynologyTarget(ctx, tr) {
-			return synology.NewWithSharedSession(h.ID, tr, dsmCfg, dsmSess), h, nil
+			return newSynologyAdapter(tr), h, nil
 		}
 		return docker.New(h.ID, tr), h, nil
 	}
@@ -2244,7 +2249,7 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 			h.Kind = "synology"
 			_, _ = r.st.DB.ExecContext(ctx, `UPDATE host SET kind='synology' WHERE id=?`, h.ID)
 		}
-		return synology.NewWithSharedSession(h.ID, sshTr, dsmCfg, dsmSess), h, nil
+		return newSynologyAdapter(sshTr), h, nil
 	}
 	if h.Kind != "fnos" && isFnOSTarget(ctx, sshTr) {
 		h.Kind = "fnos"
@@ -2326,13 +2331,15 @@ func normalizeDSMTokenURL(raw string) string {
 	return strings.ToLower(strings.TrimRight(u, "/"))
 }
 
-func (r *Registry) persistRefreshedDeviceToken(ctx context.Context, hostID, oldDIDRef, newDID string) {
+func (r *Registry) persistRefreshedDeviceToken(ctx context.Context, hostID, newDID string) {
 	if r.st == nil || r.st.DB == nil || newDID == "" {
 		return
 	}
 	pCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	_ = r.withTx(pCtx, func(tx *sql.Tx) error {
+		var curDIDRef string
+		_ = tx.QueryRowContext(pCtx, `SELECT COALESCE(dsm_device_token_ref,'') FROM host WHERE id=?`, hostID).Scan(&curDIDRef)
 		ref, err := r.saveSecret(pCtx, tx, newDID)
 		if err != nil {
 			return err
@@ -2340,8 +2347,8 @@ func (r *Registry) persistRefreshedDeviceToken(ctx context.Context, hostID, oldD
 		if _, err := tx.ExecContext(pCtx, `UPDATE host SET dsm_device_token_ref=? WHERE id=?`, ref, hostID); err != nil {
 			return err
 		}
-		if oldDIDRef != "" && oldDIDRef != ref {
-			_ = deleteSecrets(pCtx, tx, oldDIDRef)
+		if curDIDRef != "" && curDIDRef != ref {
+			_ = deleteSecrets(pCtx, tx, curDIDRef)
 		}
 		return nil
 	})

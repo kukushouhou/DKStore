@@ -3306,7 +3306,22 @@ func PlatformMatches(host, cand string) bool {
 	return h.os == c.os && h.arch == c.arch && h.variant == c.variant
 }
 
-// selectPlatformIndex 返回与主机平台最匹配的候选下标：优先精确匹配，其次同 os/arch 而变体缺省的候选；无匹配返回 -1。
+func armVariantRank(v string) int {
+	switch v {
+	case "v7":
+		return 4
+	case "v6":
+		return 3
+	case "":
+		return 2
+	case "v5":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// selectPlatformIndex 返回与主机平台最匹配的候选下标：优先精确匹配，其次同 os/arch（32 位 arm 未报 variant 时按 v7 > v6 > 缺省 > v5 优选）；无匹配返回 -1。
 func selectPlatformIndex(host string, cands []string) int {
 	if !IsKnownPlatform(host) {
 		return -1
@@ -3317,6 +3332,20 @@ func selectPlatformIndex(host string, cands []string) int {
 		}
 	}
 	h := splitPlatform(host)
+	if h.arch == "arm" && h.variant == "" {
+		bestIdx := -1
+		bestRank := -1
+		for i, c := range cands {
+			cp := splitPlatform(c)
+			if cp.os == h.os && cp.arch == "arm" {
+				if rank := armVariantRank(cp.variant); rank > bestRank {
+					bestRank = rank
+					bestIdx = i
+				}
+			}
+		}
+		return bestIdx
+	}
 	for i, c := range cands {
 		cp := splitPlatform(c)
 		if cp.os == h.os && cp.arch == h.arch && (cp.variant == "" || h.variant == "") {

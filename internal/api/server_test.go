@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -339,5 +340,196 @@ func TestHandleSetup_RejectsUnauthenticatedHostPackageTakeover(t *testing.T) {
 	srv.ServeHTTP(okRec, okReq)
 	if okRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for authenticated host admin setup, got %d %s", okRec.Code, okRec.Body.String())
+	}
+}
+
+func TestCSRFAndSecurityHeadersAndRateLimiting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	box, err := secret.LoadOrCreate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authSvc := auth.New(st, nil)
+	regCli := registry.New(st, box)
+	hostReg := host.NewRegistry(st, box)
+	defer hostReg.Close()
+	ntfSvc := notify.New(st)
+
+	srv := New(Deps{
+		Log:    slog.Default(),
+		Store:  st,
+		Auth:   authSvc,
+		Hosts:  hostReg,
+		Reg:    regCli,
+		Notify: ntfSvc,
+	}).Handler()
+
+	// Setup password and capture session cookie
+	setupRec := httptest.NewRecorder()
+	setupReq := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/setup", strings.NewReader(`{"password":"password123"}`))
+	srv.ServeHTTP(setupRec, setupReq)
+	if setupRec.Code != http.StatusOK {
+		t.Fatalf("setup failed: %d", setupRec.Code)
+	}
+	cookies := setupRec.Result().Cookies()
+
+	// 1. Same-IP cross-port POST (http://192.168.31.8:3000 -> http://192.168.31.8:8090) MUST be rejected with 403
+	crossPortReq := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	crossPortReq.Header.Set("Origin", "http://192.168.31.8:3000")
+	crossPortReq.Header.Set("Sec-Fetch-Site", "same-site")
+	for _, ck := range cookies {
+		crossPortReq.AddCookie(ck)
+	}
+	crossPortRec := httptest.NewRecorder()
+	srv.ServeHTTP(crossPortRec, crossPortReq)
+	if crossPortRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for same-IP cross-port mutation, got %d %s", crossPortRec.Code, crossPortRec.Body.String())
+	}
+
+	// 2. Cross-site Sec-Fetch-Site or Origin: null MUST be rejected with 403
+	nullOriginReq := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	nullOriginReq.Header.Set("Origin", "null")
+	for _, ck := range cookies {
+		nullOriginReq.AddCookie(ck)
+	}
+	nullOriginRec := httptest.NewRecorder()
+	srv.ServeHTTP(nullOriginRec, nullOriginReq)
+	if nullOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Origin: null mutation, got %d", nullOriginRec.Code)
+	}
+
+	// 3. Same-origin POST succeeds (200 OK)
+	sameOriginReq := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	sameOriginReq.Header.Set("Origin", "http://192.168.31.8:8090")
+	sameOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, ck := range cookies {
+		sameOriginReq.AddCookie(ck)
+	}
+	sameOriginRec := httptest.NewRecorder()
+	srv.ServeHTTP(sameOriginRec, sameOriginReq)
+	if sameOriginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin mutation, got %d %s", sameOriginRec.Code, sameOriginRec.Body.String())
+	}
+
+	// 4. fnOS trusted Unix socket gateway (Host: localhost + Origin: https://192.168.31.18:5667 + Sec-Fetch-Site: same-origin) succeeds
+	fnOSReq := httptest.NewRequest(http.MethodPost, "http://localhost/app/dkstore/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	fnOSReq = fnOSReq.WithContext(hostauth.WithTrustedGatewayPeer(fnOSReq.Context(), false))
+	fnOSReq.Header.Set("Origin", "https://192.168.31.18:5667")
+	fnOSReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, ck := range cookies {
+		fnOSReq.AddCookie(ck)
+	}
+	fnOSRec := httptest.NewRecorder()
+	srv.ServeHTTP(fnOSRec, fnOSReq)
+	if fnOSRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for fnOS trusted gateway same-origin mutation, got %d %s", fnOSRec.Code, fnOSRec.Body.String())
+	}
+
+	// 5. Non-root trusted gateway peer (e.g. fnOS www-data) MUST still be rejected (403) on root-only /api/v1/auth/device-ticket
+	nonRootTicketReq := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/auth/device-ticket", strings.NewReader(`{}`))
+	nonRootTicketReq = nonRootTicketReq.WithContext(hostauth.WithTrustedGatewayPeer(nonRootTicketReq.Context(), false))
+	nonRootTicketRec := httptest.NewRecorder()
+	srv.ServeHTTP(nonRootTicketRec, nonRootTicketReq)
+	if nonRootTicketRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-root gateway peer on device-ticket, got %d", nonRootTicketRec.Code)
+	}
+
+	// 6. /api/v1/icons returns strict CSP sandbox & X-Content-Type-Options: nosniff for cached SVG
+	regCli.PutCache(ctx, "icon:docker.io/library/nginx", packCachedIcon("image/svg+xml", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)), time.Hour)
+	iconReq := httptest.NewRequest(http.MethodGet, "http://192.168.31.8:8090/api/v1/icons?image=nginx:latest", nil)
+	for _, ck := range cookies {
+		iconReq.AddCookie(ck)
+	}
+	iconRec := httptest.NewRecorder()
+	srv.ServeHTTP(iconRec, iconReq)
+	if iconRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on cached icon, got %d", iconRec.Code)
+	}
+	if csp := iconRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("expected strict CSP sandbox on /api/v1/icons, got %q", csp)
+	}
+	if nosniff := iconRec.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options=nosniff, got %q", nosniff)
+	}
+
+	// 7. Login brute-force rate limit triggers 429 per client IP and cannot be bypassed via spoofed X-Real-IP from LAN
+	for i := 0; i < 8; i++ {
+		badLogin := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"wrong"}`))
+		badLogin.RemoteAddr = "192.168.31.50:54321"
+		badLogin.Header.Set("X-Real-IP", fmt.Sprintf("10.0.0.%d", i+1))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, badLogin)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
+		}
+	}
+	blockedLogin := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"password123"}`))
+	blockedLogin.RemoteAddr = "192.168.31.50:54399"
+	blockedLogin.Header.Set("X-Real-IP", "10.0.0.250")
+	blockedRec := httptest.NewRecorder()
+	srv.ServeHTTP(blockedRec, blockedLogin)
+	if blockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 8 failed logins from 192.168.31.50 despite spoofed X-Real-IP, got %d", blockedRec.Code)
+	}
+
+	// Another client IP on LAN is unaffected
+	otherClientLogin := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"password123"}`))
+	otherClientLogin.RemoteAddr = "192.168.31.51:51000"
+	otherRec := httptest.NewRecorder()
+	srv.ServeHTTP(otherRec, otherClientLogin)
+	if otherRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for legitimate login from different LAN IP, got %d", otherRec.Code)
+	}
+
+	// 8. Standard Docker bridge reverse proxy (e.g. Nginx/NPM/1Panel default `proxy_set_header Host $host;` stripping :8443):
+	//    Allowed ONLY when Sec-Fetch-Site == "same-origin" and Host has no explicit port; rejected on same-site or missing Sec-Fetch-Site.
+	proxySameOrigin := httptest.NewRequest(http.MethodPost, "http://nas.example.com/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	proxySameOrigin.Host = "nas.example.com"
+	proxySameOrigin.RemoteAddr = "172.17.0.2:41234"
+	proxySameOrigin.Header.Set("Origin", "https://nas.example.com:8443")
+	proxySameOrigin.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, ck := range cookies {
+		proxySameOrigin.AddCookie(ck)
+	}
+	proxyOkRec := httptest.NewRecorder()
+	srv.ServeHTTP(proxyOkRec, proxySameOrigin)
+	if proxyOkRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for reverse-proxied same-origin mutation with portless Host, got %d", proxyOkRec.Code)
+	}
+
+	// Same-IP cross-port attacker sends Sec-Fetch-Site: same-site -> must be rejected (403)
+	proxyCrossPort := httptest.NewRequest(http.MethodPost, "http://nas.example.com/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	proxyCrossPort.Host = "nas.example.com"
+	proxyCrossPort.RemoteAddr = "172.17.0.2:41235"
+	proxyCrossPort.Header.Set("Origin", "https://nas.example.com:9443")
+	proxyCrossPort.Header.Set("Sec-Fetch-Site", "same-site")
+	for _, ck := range cookies {
+		proxyCrossPort.AddCookie(ck)
+	}
+	proxyCrossRec := httptest.NewRecorder()
+	srv.ServeHTTP(proxyCrossRec, proxyCrossPort)
+	if proxyCrossRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-port Sec-Fetch-Site=same-site mutation, got %d", proxyCrossRec.Code)
+	}
+
+	// Port mismatch without Sec-Fetch-Site=same-origin must also be rejected (403)
+	proxyNoSFS := httptest.NewRequest(http.MethodPost, "http://nas.example.com/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	proxyNoSFS.Host = "nas.example.com"
+	proxyNoSFS.RemoteAddr = "172.17.0.2:41236"
+	proxyNoSFS.Header.Set("Origin", "https://nas.example.com:8443")
+	for _, ck := range cookies {
+		proxyNoSFS.AddCookie(ck)
+	}
+	proxyNoSFSRec := httptest.NewRecorder()
+	srv.ServeHTTP(proxyNoSFSRec, proxyNoSFS)
+	if proxyNoSFSRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for port mismatch when Sec-Fetch-Site is absent, got %d", proxyNoSFSRec.Code)
 	}
 }

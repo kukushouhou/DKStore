@@ -9,6 +9,9 @@ BIN="${INSTALL_DIR}/bin/dkstore"
 
 case "$1" in
   start)
+    if [ -f "${PID_FILE}" ] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null)" 2>/dev/null; then
+      exit 0
+    fi
     mkdir -p "${VAR_DIR}"
     nohup "${BIN}" --listen ":8090" --data "${VAR_DIR}" >> "${LOG_FILE}" 2>&1 &
     echo $! > "${PID_FILE}"

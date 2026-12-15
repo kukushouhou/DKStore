@@ -54,9 +54,11 @@ type Adapter struct {
 	hostID    string
 	tr        transport.Transport
 	dock      *docker.Adapter
-	dsm       DSMConfig
-	dsmCli    *dsmClient
-	sharedDSM bool
+	dsm          DSMConfig
+	dsmCli       *dsmClient
+	sharedDSM    bool
+	initDID      string
+	onDIDRefresh func(newDID string)
 
 	projMu        sync.Mutex
 	cachedProjs   []dsmProject
@@ -96,10 +98,16 @@ func NewWithSharedSession(hostID string, tr transport.Transport, dsm DSMConfig, 
 		dsm:       dsm,
 		dsmCli:    dsmCli,
 		sharedDSM: shared,
+		initDID:   dsm.DeviceToken,
 	}
 }
 
 func (a *Adapter) Kind() string { return "synology" }
+
+// SetOnDeviceTokenRefresh 注册设备令牌（did）在运行期发生续期轮换时的持久化回调。
+func (a *Adapter) SetOnDeviceTokenRefresh(fn func(newDID string)) {
+	a.onDIDRefresh = fn
+}
 
 // DeviceToken 返回 DSM WebAPI 2FA 登录成功后颁发的免二次验证设备令牌（did）。
 func (a *Adapter) DeviceToken() string {
@@ -109,19 +117,38 @@ func (a *Adapter) DeviceToken() string {
 	return a.dsmCli.DeviceToken()
 }
 
-// Login 主动登录 DSM WebAPI（纯 dsm_api 模式下用于尽早发现登录失败）。
+// Login 确保 DSM WebAPI 已建立有效登录会话（共享会话模式下优先复用已有 SID，避免每次短请求重复调用 SYNO.API.Auth）。
 func (a *Adapter) Login(ctx context.Context) error {
 	if a.dsmCli == nil {
 		return i18n.NewHostError("dsm.not_configured", nil)
 	}
-	_, err := a.dsmCli.login(ctx)
+	var err error
+	if a.sharedDSM {
+		_, err = a.dsmCli.currentSID(ctx)
+	} else {
+		_, err = a.dsmCli.login(ctx)
+	}
+	if err == nil && a.onDIDRefresh != nil {
+		if newDID := a.DeviceToken(); newDID != "" && newDID != a.initDID {
+			a.initDID = newDID
+			a.onDIDRefresh(newDID)
+		}
+	}
 	return err
 }
 
 // Close 关闭底层传输；仅在非共享独立会话（如连接测试）时注销 DSM 会话并释放连接池。
 func (a *Adapter) Close() error {
-	if a.dsmCli != nil && !a.sharedDSM {
-		a.dsmCli.closeClient()
+	if a.dsmCli != nil {
+		if a.onDIDRefresh != nil {
+			if newDID := a.DeviceToken(); newDID != "" && newDID != a.initDID {
+				a.initDID = newDID
+				a.onDIDRefresh(newDID)
+			}
+		}
+		if !a.sharedDSM {
+			a.dsmCli.closeClient()
+		}
 	}
 	if a.dock != nil {
 		return a.dock.Close()
@@ -286,19 +313,20 @@ func (a *Adapter) UpdateService(
 	if !sameRepoTag {
 		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
 	}
-	// 同标签升级：若主机上存在其他容器共用同一镜像仓库，改走单容器克隆重建避免 UpgradeByRepository 连带重启其他容器
-	if !isCLICompose {
-		sharedCount := 0
-		normTargetRepo := normalizeRepo(repo)
-		for _, item := range containers {
-			itemRepo, _ := splitDSMRepoTag(containerImageRef(item))
-			if normalizeRepo(itemRepo) == normTargetRepo {
-				sharedCount++
-			}
+	// 同标签升级：若主机上存在其他容器共用同一镜像仓库，单容器改走克隆重建，CLI Compose 项目拒绝整仓升级避免 UpgradeByRepository 连带重启其他容器
+	sharedCount := 0
+	normTargetRepo := normalizeRepo(repo)
+	for _, item := range containers {
+		itemRepo, _ := splitDSMRepoTag(containerImageRef(item))
+		if normalizeRepo(itemRepo) == normTargetRepo {
+			sharedCount++
 		}
-		if sharedCount > 1 {
-			return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
+	}
+	if sharedCount > 1 {
+		if isCLICompose {
+			return nil, dsmCLIComposeUnsupportedErr()
 		}
+		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
 	}
 
 	if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
@@ -1973,6 +2001,34 @@ func (a *Adapter) Probe(ctx context.Context) (*platform.HostInfo, error) {
 	return info, nil
 }
 
+func indexDSMProjects(projs []dsmProject) (byPath, byName map[string]dsmProject) {
+	byPath = make(map[string]dsmProject, len(projs))
+	byName = make(map[string]dsmProject, len(projs))
+	for _, p := range projs {
+		if p.Path != "" {
+			byPath[strings.TrimRight(p.Path, "/")] = p
+		}
+		if p.Name != "" {
+			byName[strings.ToLower(p.Name)] = p
+		}
+	}
+	return byPath, byName
+}
+
+func matchDSMProject(byPath, byName map[string]dsmProject, workingDir, name string) *dsmProject {
+	if cleanDir := strings.TrimRight(strings.TrimSpace(workingDir), "/"); cleanDir != "" {
+		if p, ok := byPath[cleanDir]; ok {
+			return &p
+		}
+	}
+	if cleanName := strings.ToLower(strings.TrimSpace(name)); cleanName != "" {
+		if p, ok := byName[cleanName]; ok {
+			return &p
+		}
+	}
+	return nil
+}
+
 // ListApps 列出群晖主机上的所有容器、Compose 项目，并叠加 Container Manager 原生项目与套件归属信息。
 func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 	if a.dock == nil {
@@ -1985,31 +2041,27 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 	}
 
 	projs, _ := a.listDSMProjects(ctx)
-	byPath := make(map[string]dsmProject, len(projs))
-	byName := make(map[string]dsmProject, len(projs))
-	for _, p := range projs {
-		if p.Path != "" {
-			byPath[strings.TrimRight(p.Path, "/")] = p
-		}
-		if p.Name != "" {
-			byName[strings.ToLower(p.Name)] = p
-		}
-	}
+	byPath, byName := indexDSMProjects(projs)
 
 	for i := range apps {
 		app := &apps[i]
-		var matched *dsmProject
-		if app.Project != nil {
-			cleanDir := strings.TrimRight(app.Project.WorkingDir, "/")
-			if p, ok := byPath[cleanDir]; ok {
-				matched = &p
-			} else if p, ok := byName[strings.ToLower(app.Project.Name)]; ok {
-				matched = &p
-			}
+		if app.Project != nil && strings.HasPrefix(app.Project.WorkingDir, "/var/packages/") {
+			app.Source = platform.SourceVendorManaged
 		}
-
+		if app.Source != platform.SourceCompose {
+			continue
+		}
+		var workDir, projName string
+		if app.Project != nil {
+			workDir = app.Project.WorkingDir
+			projName = app.Project.Name
+		}
+		if projName == "" {
+			projName = app.Name
+		}
+		matched := matchDSMProject(byPath, byName, workDir, projName)
 		if matched != nil {
-			if matched.IsPackage {
+			if matched.IsPackage || strings.HasPrefix(matched.Path, "/var/packages/") {
 				app.Source = platform.SourceVendorManaged
 			} else {
 				app.Source = platform.SourceDSMProject
@@ -2024,7 +2076,7 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 			if app.Project.WorkingDir == "" {
 				app.Project.WorkingDir = matched.Path
 			}
-			// 将 app.Key 升级为 dsm_project 前缀，与实施文档 §2.2 保持一致
+			// 将 app.Key 升级为 dsm_project 前缀，与实施文档 §2.2 及 ListRuntimeAppsWithOptions 保持一致
 			if app.Source == platform.SourceDSMProject {
 				oldKey := app.Key
 				newKey := fmt.Sprintf("%s/dsm_project/%s", a.hostID, app.Name)
@@ -2034,11 +2086,6 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 				}
 			}
 		}
-
-	// 兜底识别群晖套件中心（/var/packages/...）托管的容器
-	if app.Project != nil && strings.HasPrefix(app.Project.WorkingDir, "/var/packages/") {
-		app.Source = platform.SourceVendorManaged
-	}
 	}
 
 	return apps, nil
@@ -2427,19 +2474,17 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 		return nil, err
 	}
 
-	byName := make(map[string]dsmProject, len(projs))
-	for _, p := range projs {
-		if p.Name != "" {
-			byName[strings.ToLower(p.Name)] = p
-		}
-	}
+	byPath, byName := indexDSMProjects(projs)
 
 	for i := range trees {
 		t := &trees[i]
+		if strings.HasPrefix(t.WorkingDir, "/var/packages/") {
+			t.Source = platform.SourceVendorManaged
+		}
 		if t.Source != platform.SourceCompose {
 			continue
 		}
-		if p, ok := byName[strings.ToLower(t.Name)]; ok {
+		if p := matchDSMProject(byPath, byName, t.WorkingDir, t.Name); p != nil {
 			if p.IsPackage || strings.HasPrefix(p.Path, "/var/packages/") {
 				t.Source = platform.SourceVendorManaged
 			} else {

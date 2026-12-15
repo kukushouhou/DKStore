@@ -50,9 +50,11 @@ type CreateStandaloneSubmitRequest struct {
 }
 
 type storedCreatePayload struct {
-	Mode       string                         `json:"mode"` // compose | standalone
-	Compose    *CreateComposeSubmitRequest    `json:"compose,omitempty"`
-	Standalone *CreateStandaloneSubmitRequest `json:"standalone,omitempty"`
+	Mode             string                         `json:"mode"` // compose | standalone | compose_update | standalone_config
+	Compose          *CreateComposeSubmitRequest    `json:"compose,omitempty"`
+	Standalone       *CreateStandaloneSubmitRequest `json:"standalone,omitempty"`
+	ComposeUpdate    *ComposeUpdateRequest          `json:"composeUpdate,omitempty"`
+	StandaloneConfig *StandaloneConfigUpdateRequest `json:"standaloneConfig,omitempty"`
 }
 
 // SyncHostInventory 按需将指定设备的实时容器同步进 app / service 库存表。
@@ -533,14 +535,18 @@ func (s *Service) StartCreateStandalone(ctx context.Context, req CreateStandalon
 	return &loc, nil
 }
 
+func (s *Service) saveJobPayload(ctx context.Context, jobID, payloadJSON string) {
+	if payloadJSON != "" && jobID != "" && s.st != nil && s.st.DB != nil {
+		stored := s.encryptCreatePayload(payloadJSON)
+		_, _ = s.st.DB.ExecContext(ctx, `UPDATE update_job SET create_payload_json=? WHERE id=?`, stored, jobID)
+	}
+}
+
 func (s *Service) insertCreateJob(ctx context.Context, j Job, createPayloadJSON string) error {
 	if err := s.insertJob(ctx, j); err != nil {
 		return err
 	}
-	if createPayloadJSON != "" && s.st != nil && s.st.DB != nil {
-		stored := s.encryptCreatePayload(createPayloadJSON)
-		_, _ = s.st.DB.ExecContext(ctx, `UPDATE update_job SET create_payload_json=? WHERE id=?`, stored, j.ID)
-	}
+	s.saveJobPayload(ctx, j.ID, createPayloadJSON)
 	return nil
 }
 
@@ -567,6 +573,16 @@ func (s *Service) retryCreateJob(ctx context.Context, orig Job, createPayloadJSO
 			return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
 		}
 		return s.StartCreateStandalone(ctx, *stored.Standalone, lang)
+	case "compose_update":
+		if stored.ComposeUpdate == nil {
+			return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
+		}
+		return s.StartComposeUpdate(ctx, *stored.ComposeUpdate, lang)
+	case "standalone_config":
+		if stored.StandaloneConfig == nil {
+			return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
+		}
+		return s.StartStandaloneConfigUpdate(ctx, *stored.StandaloneConfig, lang)
 	default:
 		return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
 	}

@@ -207,6 +207,10 @@ func buildForTarget(rootDir, distDir, ver, commit, binDir string, t targetArch) 
 		{path: "etc/config/dkstore", mode: 0o644, data: cfgBytes},
 		{path: "etc/init.d", isDir: true, mode: 0o755},
 		{path: "etc/init.d/dkstore", mode: 0o755, data: initBytes},
+		{path: "lib", isDir: true, mode: 0o755},
+		{path: "lib/upgrade", isDir: true, mode: 0o755},
+		{path: "lib/upgrade/keep.d", isDir: true, mode: 0o755},
+		{path: "lib/upgrade/keep.d/luci-app-dkstore", mode: 0o644, data: []byte("/etc/dkstore/\n")},
 		{path: "usr", isDir: true, mode: 0o755},
 		{path: "usr/bin", isDir: true, mode: 0o755},
 		{path: "usr/bin/dkstore", mode: 0o755, data: binBytes},
@@ -460,6 +464,8 @@ func buildAPKv2(entries []pkgEntry, installedSize int64, ver string, t targetArc
 	writeAPKRecord(ctw, ".PKGINFO", []byte(pkgInfo), 0o644, tar.TypeReg)
 	writeAPKRecord(ctw, ".pre-install", preinstScript(t), 0o755, tar.TypeReg)
 	writeAPKRecord(ctw, ".post-install", postinstScript(), 0o755, tar.TypeReg)
+	writeAPKRecord(ctw, ".pre-upgrade", preinstScript(t), 0o755, tar.TypeReg)
+	writeAPKRecord(ctw, ".post-upgrade", postinstScript(), 0o755, tar.TypeReg)
 	writeAPKRecord(ctw, ".pre-deinstall", prermScript(), 0o755, tar.TypeReg)
 	if err := ctw.Close(); err != nil {
 		return nil, err

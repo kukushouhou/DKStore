@@ -87,6 +87,7 @@ type AppRuntimeTree struct {
 	HostName     string                 `json:"hostName"`
 	HostAddress  string                 `json:"hostAddress,omitempty"`
 	Name         string                 `json:"name"`
+	WorkingDir   string                 `json:"-"`
 	IconURL      string                 `json:"iconUrl,omitempty"`
 	Source       SourceKind             `json:"source"`
 	RunningCount int                    `json:"runningCount"`

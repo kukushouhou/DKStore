@@ -1760,23 +1760,30 @@ func (c *dsmClient) DeleteImage(ctx context.Context, imageRef string) error {
 	if tag == "" {
 		tag = "latest"
 	}
-	_, strippedRepo := splitDSMRegistryAndRepo(repo)
+	regURL, strippedRepo := splitDSMRegistryAndRepo(repo)
 	if strippedRepo == "" {
 		strippedRepo = repo
 	}
+	primaryRepo := strippedRepo
+	fallbackRepo := repo
+	if regURL != "" {
+		// 第三方仓库（如 ghcr.io/foo/bar）在本地 Docker 中保留完整域名前缀，优先精确删除带域名的标签，避免误删同名 Docker Hub 镜像
+		primaryRepo = repo
+		fallbackRepo = strippedRepo
+	}
 	items := []map[string]string{
 		{
-			"repository": strippedRepo,
+			"repository": primaryRepo,
 			"tag":        tag,
 		},
 	}
 	if err := c.call(ctx, "SYNO.Docker.Image", "1", "delete", map[string]string{
 		"images": jsonParam(items),
 	}, nil); err != nil {
-		if strippedRepo != repo {
-			itemsFull := []map[string]string{{"repository": repo, "tag": tag}}
+		if fallbackRepo != "" && fallbackRepo != primaryRepo {
+			itemsAlt := []map[string]string{{"repository": fallbackRepo, "tag": tag}}
 			return c.call(ctx, "SYNO.Docker.Image", "1", "delete", map[string]string{
-				"images": jsonParam(itemsFull),
+				"images": jsonParam(itemsAlt),
 			}, nil)
 		}
 		return err
