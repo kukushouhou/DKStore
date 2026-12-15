@@ -6,18 +6,15 @@ import (
 
 	"github.com/kukushouhou/DKStore/internal/i18n"
 	"github.com/kukushouhou/DKStore/internal/platform"
+	"github.com/kukushouhou/DKStore/internal/platform/docker"
 )
 
 func (c *dsmClient) StartContainer(ctx context.Context, name string) error {
-	return c.call(ctx, "SYNO.Docker.Container", "1", "start", map[string]string{
-		"name": jsonParam(name),
-	}, nil)
+	return c.callContainerByName(ctx, "start", name, nil, nil)
 }
 
 func (c *dsmClient) RestartContainer(ctx context.Context, name string) error {
-	return c.call(ctx, "SYNO.Docker.Container", "1", "restart", map[string]string{
-		"name": jsonParam(name),
-	}, nil)
+	return c.callContainerByName(ctx, "restart", name, nil, nil)
 }
 
 func (c *dsmClient) StartProject(ctx context.Context, projectID string) error {
@@ -123,9 +120,11 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	if req.Project != nil && strings.TrimSpace(req.Project.Name) != "" {
 		projName = strings.TrimSpace(req.Project.Name)
 	}
+	projMatchSet := map[string]bool{strings.ToLower(projName): true}
 	var names []string
 	for _, c := range containers {
-		if strings.EqualFold(strings.TrimSpace(c.Labels["com.docker.compose.project"]), projName) {
+		if strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) ||
+			docker.MatchesExemptContainerName(c.Name, projMatchSet) {
 			if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
 				names = append(names, n)
 			}
@@ -195,12 +194,13 @@ func (a *Adapter) resolveDSMLifecycleContainerName(ctx context.Context, req plat
 			return n, nil
 		}
 		if wantSvc != "" && (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) {
-			if strings.EqualFold(strings.TrimSpace(c.Labels["com.docker.compose.project"]), projName) &&
-				strings.TrimSpace(c.Labels["com.docker.compose.service"]) == wantSvc && n != "" {
+			if strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) &&
+				strings.TrimSpace(c.Label("com.docker.compose.service")) == wantSvc && n != "" {
 				return n, nil
 			}
 		}
-		if (wantSvc != "" && n == wantSvc) || (req.AppName != "" && n == req.AppName) {
+		if (wantSvc != "" && docker.MatchesExemptContainerName(n, map[string]bool{strings.ToLower(wantSvc): true})) ||
+			(req.AppName != "" && docker.MatchesExemptContainerName(n, map[string]bool{strings.ToLower(req.AppName): true})) {
 			return n, nil
 		}
 	}

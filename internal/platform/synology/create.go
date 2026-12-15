@@ -185,7 +185,7 @@ func (a *Adapter) InspectCreateEnv(ctx context.Context) (*platform.HostCreateEnv
 	return out, nil
 }
 
-// CheckHostPorts 检测群晖设备上的端口占用情况（SSH/Local 复用底层 /proc/net；纯 DSM WebAPI 合并容器端口与 TCP 并发探测）。
+// CheckHostPorts 检测群晖设备上的端口占用情况（SSH/Local 复用底层 /proc/net；纯 DSM WebAPI 合并全量容器端口与 TCP 并发探测，并按原生项目归属及容器名规则豁免自身正在运行的容器）。
 func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.PortBinding, exemptNames []string) (*platform.PortCheckResult, error) {
 	if a.dock != nil {
 		return a.dock.CheckHostPorts(ctx, candidatePorts, exemptNames)
@@ -194,7 +194,7 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 		return nil, i18n.NewHostError("dsm.not_configured", nil)
 	}
 
-	exemptSet := make(map[string]bool, len(exemptNames))
+	exemptSet := make(map[string]bool, len(exemptNames)+4)
 	for _, n := range exemptNames {
 		clean := strings.TrimPrefix(strings.TrimSpace(n), "/")
 		if clean != "" {
@@ -202,25 +202,74 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 		}
 	}
 
-	tcpUsed := make(map[int]bool)
-	udpUsed := make(map[int]bool)
-	exemptTCP := make(map[int]bool)
-	exemptUDP := make(map[int]bool)
+	exemptIDSet := make(map[string]bool)
+	addExemptCID := func(cid string) {
+		cid = strings.TrimSpace(cid)
+		if cid == "" {
+			return
+		}
+		exemptIDSet[cid] = true
+		if sid := shortID(cid); sid != "-" {
+			exemptIDSet[sid] = true
+		}
+	}
+	if len(exemptSet) > 0 {
+		if projs, pErr := a.listDSMProjectsCached(ctx); pErr == nil {
+			for _, p := range projs {
+				pNameLow := strings.ToLower(strings.TrimSpace(p.Name))
+				pIDLow := strings.ToLower(strings.TrimSpace(p.ID))
+				if (pNameLow != "" && exemptSet[pNameLow]) || (pIDLow != "" && exemptSet[pIDLow]) {
+					if pNameLow != "" {
+						exemptSet[pNameLow] = true
+					}
+					if pIDLow != "" {
+						exemptSet[pIDLow] = true
+					}
+					for _, cid := range p.ContainerIDs {
+						addExemptCID(cid)
+					}
+					if len(p.ContainerIDs) == 0 && strings.TrimSpace(p.ID) != "" {
+						if det, dErr := a.dsmCli.GetProject(ctx, p.ID); dErr == nil && det != nil {
+							for _, cid := range det.ContainerIDs {
+								addExemptCID(cid)
+							}
+							for _, dc := range det.Containers {
+								addExemptCID(dc.ID)
+								if dn := strings.TrimPrefix(strings.TrimSpace(dc.Name), "/"); dn != "" {
+									exemptSet[strings.ToLower(dn)] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	otherTCPUsed := make(map[int]bool)
+	otherUDPUsed := make(map[int]bool)
+	hostProbeTCP := make(map[int]bool)
+	runningExemptTCP := make(map[int]bool)
+	runningExemptUDP := make(map[int]bool)
 	var selfExemptList []string
 	seenSelfExempt := make(map[string]bool)
 
 	if containers, err := a.dsmCli.ListContainers(ctx); err == nil {
 		a.ensureContainerPortsCached(ctx, containers)
 		for _, c := range containers {
-			cName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"))
-			cProj := strings.ToLower(strings.TrimSpace(c.Labels["com.docker.compose.project"]))
-			isExempt := (cName != "" && exemptSet[cName]) || (cProj != "" && exemptSet[cProj])
+			cProj := strings.ToLower(strings.TrimSpace(c.Label("com.docker.compose.project")))
+			isExempt := exemptIDSet[c.ID] ||
+				exemptIDSet[shortID(c.ID)] ||
+				(cProj != "" && exemptSet[cProj]) ||
+				docker.MatchesExemptContainerName(c.Name, exemptSet)
+			isRunning := c.IsRunning()
+
 			var allPts []platform.PortBinding
 			allPts = append(allPts, extractDSMPortItems(c.Ports)...)
 			allPts = append(allPts, extractDSMPortItems(c.PortBindings)...)
 			allPts = append(allPts, extractDSMPortItems(c.DockerPorts)...)
-			allPts = append(allPts, a.lookupContainerPorts(c)...)
-			for _, pt := range allPts {
+			allPts = append(allPts, a.lookupContainerAllPorts(c)...)
+			for _, pt := range dedupRawPortBindings(allPts) {
 				hp, pErr := strconv.Atoi(strings.TrimSpace(pt.HostPort))
 				if pErr != nil || hp <= 0 || hp > 65535 {
 					continue
@@ -230,21 +279,23 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 					proto = "tcp"
 				}
 				if isExempt {
-					if proto == "udp" {
-						exemptUDP[hp] = true
-					} else {
-						exemptTCP[hp] = true
-					}
-					k := fmt.Sprintf("%d/%s", hp, proto)
-					if !seenSelfExempt[k] {
-						seenSelfExempt[k] = true
-						selfExemptList = append(selfExemptList, k)
+					if isRunning {
+						if proto == "udp" {
+							runningExemptUDP[hp] = true
+						} else {
+							runningExemptTCP[hp] = true
+						}
+						k := fmt.Sprintf("%d/%s", hp, proto)
+						if !seenSelfExempt[k] {
+							seenSelfExempt[k] = true
+							selfExemptList = append(selfExemptList, k)
+						}
 					}
 				} else {
 					if proto == "udp" {
-						udpUsed[hp] = true
+						otherUDPUsed[hp] = true
 					} else {
-						tcpUsed[hp] = true
+						otherTCPUsed[hp] = true
 					}
 				}
 			}
@@ -263,7 +314,7 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 		for _, cp := range candidatePorts {
 			hp, err := strconv.Atoi(strings.TrimSpace(cp.HostPort))
 			proto := strings.ToLower(strings.TrimSpace(cp.Protocol))
-			if err != nil || hp <= 0 || hp > 65535 || proto == "udp" || tcpUsed[hp] || exemptTCP[hp] || probed[hp] {
+			if err != nil || hp <= 0 || hp > 65535 || proto == "udp" || otherTCPUsed[hp] || runningExemptTCP[hp] || probed[hp] {
 				continue
 			}
 			probed[hp] = true
@@ -274,7 +325,7 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 				if dErr == nil {
 					_ = conn.Close()
 					mu.Lock()
-					tcpUsed[port] = true
+					hostProbeTCP[port] = true
 					mu.Unlock()
 				}
 			}(hp)
@@ -295,9 +346,9 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 		}
 		used := false
 		if proto == "udp" {
-			used = udpUsed[hp] && !exemptUDP[hp]
+			used = !runningExemptUDP[hp] && otherUDPUsed[hp]
 		} else {
-			used = tcpUsed[hp] && !exemptTCP[hp]
+			used = !runningExemptTCP[hp] && (otherTCPUsed[hp] || hostProbeTCP[hp])
 		}
 		occupied[fmt.Sprintf("%d/%s", hp, proto)] = used
 		if used {
@@ -307,14 +358,23 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 		}
 	}
 
-	var allTCP, allUDP []int
-	for p := range tcpUsed {
-		if !exemptTCP[p] {
-			allTCP = append(allTCP, p)
+	allTCPSet := make(map[int]bool, len(otherTCPUsed)+len(hostProbeTCP))
+	for p := range otherTCPUsed {
+		if !runningExemptTCP[p] {
+			allTCPSet[p] = true
 		}
 	}
-	for p := range udpUsed {
-		if !exemptUDP[p] {
+	for p := range hostProbeTCP {
+		if !runningExemptTCP[p] {
+			allTCPSet[p] = true
+		}
+	}
+	var allTCP, allUDP []int
+	for p := range allTCPSet {
+		allTCP = append(allTCP, p)
+	}
+	for p := range otherUDPUsed {
+		if !runningExemptUDP[p] {
 			allUDP = append(allUDP, p)
 		}
 	}
@@ -588,13 +648,16 @@ func (a *Adapter) collectDSMDirOccupantsFromSnapshot(shares []dsmShareEntry, sna
 	for _, sc := range snap.standalone {
 		c := sc.summary
 		cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
-		cProj := strings.TrimSpace(c.Labels["com.docker.compose.project"])
+		cProj := strings.TrimSpace(c.Label("com.docker.compose.project"))
+		if cProj == "" && sc.hasDet {
+			cProj = strings.TrimSpace(sc.details.Config.Labels["com.docker.compose.project"])
+		}
 		label := cProj
 		if label == "" {
 			label = cn
 		}
-		running := c.State.Running || strings.EqualFold(c.State.Status, "running") || strings.EqualFold(c.Status, "running")
-		_, normWork, workProt, _ := normalizeAndClassifyDSMPath(shares, c.Labels["com.docker.compose.project.working_dir"])
+		running := c.IsRunning()
+		_, normWork, workProt, _ := normalizeAndClassifyDSMPath(shares, c.Label("com.docker.compose.project.working_dir"))
 		var mounts []string
 		if sc.hasDet {
 			if normWork == "" {

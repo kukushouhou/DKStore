@@ -177,7 +177,65 @@ func parsePasswdUsers(b []byte) []platform.HostUserItem {
 	return regularUsers
 }
 
-// CheckHostPorts 检测目标机器上的端口占用状态（合并 /proc/net 监听表与全部容器已声明端口，并豁免正在编辑的自身容器端口）。
+// MatchesExemptContainerName 判断实际容器名是否归属于当前豁免的容器/项目集合：
+// 同时兼容字面容器名、旧版 Compose 重建前缀 `<6~64位小写hex>_<容器名>`（如 `4db1da2f4cf4_comfy-colab-kit`）以及 Compose 默认实例名 `<project>-<service>-<数字>` / `<project>_<service>_<数字>`。
+func MatchesExemptContainerName(containerName string, exemptSet map[string]bool) bool {
+	if len(exemptSet) == 0 {
+		return false
+	}
+	clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(containerName), "/"))
+	if clean == "" {
+		return false
+	}
+	if exemptSet[clean] {
+		return true
+	}
+	// 1. 兼容旧版 docker-compose 重建留下的 `<短ID>_<容器名>` 前缀
+	if idx := strings.IndexByte(clean, '_'); idx >= 6 && idx <= 64 {
+		allHex := true
+		for i := 0; i < idx; i++ {
+			ch := clean[i]
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			rest := clean[idx+1:]
+			if exemptSet[rest] {
+				return true
+			}
+			clean = rest
+		}
+	}
+	// 2. 兼容 Compose 自动生成的 `<project>-<service>-< replica >` 或 `<project>_<service>_< replica >`
+	for _, sep := range []byte{'-', '_'} {
+		lastSep := strings.LastIndexByte(clean, sep)
+		if lastSep <= 0 || lastSep == len(clean)-1 {
+			continue
+		}
+		rep := clean[lastSep+1:]
+		allDigits := true
+		for i := 0; i < len(rep); i++ {
+			if rep[i] < '0' || rep[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if !allDigits {
+			continue
+		}
+		prefix := clean[:lastSep]
+		for ex := range exemptSet {
+			if len(prefix) > len(ex)+1 && strings.HasPrefix(prefix, ex) && prefix[len(ex)] == sep {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CheckHostPorts 检测目标机器上的端口占用状态（合并 /proc/net 监听表与全部容器已声明端口，并豁免正在编辑的自身运行容器端口）。
 func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.PortBinding, exemptNames []string) (*platform.PortCheckResult, error) {
 	exemptSet := make(map[string]bool, len(exemptNames))
 	for _, n := range exemptNames {
@@ -203,12 +261,13 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 			}
 			if !isExempt {
 				for _, nm := range cs.Names {
-					if exemptSet[strings.ToLower(strings.TrimPrefix(strings.TrimSpace(nm), "/"))] {
+					if MatchesExemptContainerName(nm, exemptSet) {
 						isExempt = true
 						break
 					}
 				}
 			}
+			isRunning := cs.State == "" || strings.EqualFold(strings.TrimSpace(cs.State), "running")
 			for _, p := range cs.Ports {
 				if p.PublicPort <= 0 {
 					continue
@@ -218,15 +277,17 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 					proto = "tcp"
 				}
 				if isExempt {
-					if proto == "udp" {
-						exemptUDP[p.PublicPort] = true
-					} else {
-						exemptTCP[p.PublicPort] = true
-					}
-					key := fmt.Sprintf("%d/%s", p.PublicPort, proto)
-					if !seenSelfExempt[key] {
-						seenSelfExempt[key] = true
-						selfExemptList = append(selfExemptList, key)
+					if isRunning {
+						if proto == "udp" {
+							exemptUDP[p.PublicPort] = true
+						} else {
+							exemptTCP[p.PublicPort] = true
+						}
+						key := fmt.Sprintf("%d/%s", p.PublicPort, proto)
+						if !seenSelfExempt[key] {
+							seenSelfExempt[key] = true
+							selfExemptList = append(selfExemptList, key)
+						}
 					}
 				} else {
 					if proto == "udp" {

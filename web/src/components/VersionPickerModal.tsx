@@ -2070,6 +2070,12 @@ function VersionPickerModalBody({
                 hostId={app?.hostId}
                 hostName={yamlHostName || app?.hostName}
                 excludeAppKey={app?.key}
+                serviceStates={Object.fromEntries(
+                  (app?.allServices?.length ? app.allServices : app?.services ?? [service]).map(
+                    (s) => [s.name, s.state],
+                  ),
+                )}
+                defaultServiceRunning={(service.state || '').trim().toLowerCase() === 'running'}
                 composeBaseDir={composeBaseDir}
                 defaultUploadDir={composeBaseDir}
                 envPath={envPath || (composeBaseDir ? `${composeBaseDir}/.env` : '.env')}
@@ -2153,6 +2159,7 @@ function VersionPickerModalBody({
                 hostId={app?.hostId}
                 hostName={app?.hostName}
                 excludeAppKey={app?.key}
+                defaultServiceRunning={(service.state || '').trim().toLowerCase() === 'running'}
                 defaultUploadDir={`/volume1/docker/${app?.name || appName || 'app'}`}
                 textValue={cmdText}
                 origTextValue={origCmdText}

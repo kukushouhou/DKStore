@@ -61,6 +61,8 @@ export interface ConfigVisualEditorProps {
   hostId?: string
   hostName?: string
   excludeAppKey?: string
+  serviceStates?: Record<string, string>
+  defaultServiceRunning?: boolean
   composeBaseDir?: string
   defaultUploadDir?: string
   envPath?: string
@@ -169,6 +171,8 @@ export default function ConfigVisualEditor({
   hostId,
   hostName,
   excludeAppKey,
+  serviceStates,
+  defaultServiceRunning,
   composeBaseDir,
   defaultUploadDir,
   envPath,
@@ -221,6 +225,7 @@ export default function ConfigVisualEditor({
   }, [composeBaseDir, defaultUploadDir, envPath])
 
   const envMap = useMemo(() => parseDotEnvText(envText), [envText])
+  const origEnvMap = useMemo(() => parseDotEnvText(origEnvText), [origEnvText])
   const templateVars = useMemo(
     () => (mode === 'yaml' ? scanComposeTemplateVars(textValue) : []),
     [mode, textValue],
@@ -369,9 +374,36 @@ export default function ConfigVisualEditor({
 
   const svcDiff = activeSvc ? diff.byService[activeSvc.name] : undefined
 
-  // 汇总全部服务的待检测端口（Compose 模式下自动结合 .env / 模板默认值解析端口表达式）
-  const allCandidatePorts = useMemo(() => {
+  // 正在正常运行的容器/服务，其原配置中已在使用的端口本来就是自身合法占用，直接放行、无需向宿主机发端口冲突探测
+  const origRunningPortSet = useMemo(() => {
+    const set = new Set<string>()
+    if (!isUpdateScene) return set
+    for (const origSvc of origConfigs) {
+      const explicitState = serviceStates?.[origSvc.name]
+      const isRunning =
+        explicitState !== undefined
+          ? explicitState.trim().toLowerCase() === 'running'
+          : origConfigs.length === 1 && Boolean(defaultServiceRunning)
+      if (!isRunning) continue
+      const nm = normalizeNetMode(origSvc.networkMode)
+      if (nm === 'host' || nm === 'none') continue
+      for (const op of origSvc.ports) {
+        const rawHp = op.hostPort.trim()
+        if (!rawHp) continue
+        const resolvedHp =
+          mode === 'yaml' ? expandComposeValue(rawHp, origEnvMap).value.trim() : rawHp
+        if (!isValidResolvedPortSpec(resolvedHp)) continue
+        const proto = (op.protocol || 'tcp').toLowerCase()
+        set.add(`${resolvedHp}/${proto}`)
+      }
+    }
+    return set
+  }, [defaultServiceRunning, isUpdateScene, mode, origConfigs, origEnvMap, serviceStates])
+
+  // 汇总需要向目标机器核查占用的候选端口（仅检查新建容器、已停止容器、或修改/新增后的新端口）
+  const { allCandidatePorts, needOccupiedPoolForRandom } = useMemo(() => {
     const out: { hostIp?: string; hostPort: string; containerPort: string; protocol: string }[] = []
+    let hasEmptyRow = false
     for (const s of effectiveConfigs) {
       const nm = normalizeNetMode(s.networkMode)
       if (nm === 'host' || nm === 'none') continue
@@ -379,6 +411,14 @@ export default function ConfigVisualEditor({
         const rawHp = p.hostPort.trim()
         const resolvedHp =
           mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
+        if (resolvedHp === '') {
+          hasEmptyRow = true
+          continue
+        }
+        const proto = (p.protocol || 'tcp').toLowerCase()
+        if (origRunningPortSet.has(`${resolvedHp}/${proto}`)) {
+          continue
+        }
         const resolvedCp =
           mode === 'yaml'
             ? expandComposeValue(p.containerPort.trim(), envMap).value.trim()
@@ -392,26 +432,42 @@ export default function ConfigVisualEditor({
             ...(resolvedIp ? { hostIp: resolvedIp } : {}),
             hostPort: resolvedHp,
             containerPort: resolvedCp || resolvedHp,
-            protocol: (p.protocol || 'tcp').toLowerCase(),
+            protocol: proto,
           })
         }
       }
     }
-    return out
-  }, [effectiveConfigs, envMap, mode])
+    return { allCandidatePorts: out, needOccupiedPoolForRandom: hasEmptyRow }
+  }, [effectiveConfigs, envMap, mode, origRunningPortSet])
 
   const portsSig = useMemo(
-    () => allCandidatePorts.map((p) => `${p.hostPort}/${p.protocol}`).join(','),
-    [allCandidatePorts],
+    () =>
+      `${needOccupiedPoolForRandom ? '1' : '0'}|${allCandidatePorts
+        .map((p) => `${p.hostPort}/${p.protocol}`)
+        .join(',')}`,
+    [allCandidatePorts, needOccupiedPoolForRandom],
   )
 
   useEffect(() => {
     if (!hostId) return
+    if (isUpdateScene && allCandidatePorts.length === 0 && !needOccupiedPoolForRandom) {
+      return
+    }
     const timer = window.setTimeout(async () => {
       try {
+        const excludeNameList = isUpdateScene
+          ? Array.from(
+              new Set(
+                origConfigs
+                  .flatMap((o) => [o.name, o.containerName ?? ''])
+                  .map((x) => x.trim())
+                  .filter(Boolean),
+              ),
+            )
+          : []
         const res = await api.checkHostPorts(hostId, allCandidatePorts, {
           excludeAppKey,
-          excludeNames: isUpdateScene ? origConfigs.map((o) => o.name).filter(Boolean) : [],
+          excludeNames: excludeNameList,
         })
         setPortOccupiedMap(res.occupied ?? {})
         setAllOccupiedTcp(res.allOccupiedTcp ?? [])
@@ -421,7 +477,15 @@ export default function ConfigVisualEditor({
       }
     }, 260)
     return () => window.clearTimeout(timer)
-  }, [allCandidatePorts, excludeAppKey, hostId, isUpdateScene, origConfigs, portsSig])
+  }, [
+    allCandidatePorts,
+    excludeAppKey,
+    hostId,
+    isUpdateScene,
+    needOccupiedPoolForRandom,
+    origConfigs,
+    portsSig,
+  ])
 
   // 汇总全部服务的 bind 目录路径并防抖检测是否存在（自动展开 ${VAR:-./data}）
   const allBindPaths = useMemo(() => {
@@ -503,6 +567,7 @@ export default function ConfigVisualEditor({
             envMap,
             portFreq,
             portOccupiedMap,
+            selfRunningPorts: origRunningPortSet,
           })
           if (check.hasError) {
             portConflicts++
@@ -568,6 +633,7 @@ export default function ConfigVisualEditor({
     hostId,
     missingRequiredVars.length,
     mode,
+    origRunningPortSet,
     portOccupiedMap,
     t.configEditor,
     volKindOverrides,
@@ -1054,13 +1120,14 @@ export default function ConfigVisualEditor({
           envMap,
           portFreq: validationState.portFreq,
           portOccupiedMap,
+          selfRunningPorts: origRunningPortSet,
         }).hasError
       ) {
         cnt++
       }
     }
     return cnt
-  }, [activeSvc, envMap, mode, portOccupiedMap, validationState.portFreq])
+  }, [activeSvc, envMap, mode, origRunningPortSet, portOccupiedMap, validationState.portFreq])
 
   const activeVolErrorsCount = useMemo(() => {
     if (!activeSvc) return 0
@@ -2314,6 +2381,7 @@ export default function ConfigVisualEditor({
                             envMap,
                             portFreq: validationState.portFreq,
                             portOccupiedMap,
+                            selfRunningPorts: origRunningPortSet,
                           })
                           const resolvedHp = portCheck.resolvedHp
                           const displayHp = boundPortVar ? resolvedHp : p.hostPort

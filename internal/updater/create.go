@@ -104,6 +104,7 @@ func (s *Service) CheckHostPorts(ctx context.Context, hostID string, ports []pla
 				var proj platform.ProjectInfo
 				if json.Unmarshal([]byte(projJSON), &proj) == nil {
 					addExempt(proj.Name)
+					addExempt(proj.DSMProjectID)
 				}
 			}
 		}

@@ -37,12 +37,13 @@ type DSMConfig struct {
 
 // dsmProject 对应 SYNO.Docker.Project method=list 返回的单个项目项。
 type dsmProject struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Path         string   `json:"path"`
-	Status       string   `json:"status"`
-	IsPackage    bool     `json:"is_package"`
-	ContainerIDs []string `json:"containerIds"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Path            string   `json:"path"`
+	Status          string   `json:"status"`
+	IsPackage       bool     `json:"is_package"`
+	ContainerIDs    []string `json:"containerIds"`
+	AltContainerIDs []string `json:"container_ids"`
 }
 
 type synoWebAPIExecutor interface {
@@ -68,8 +69,9 @@ type Adapter struct {
 	prevDSMStats  map[string]dsmCPUStats
 	prevDSMStatAt time.Time
 
-	portsMu    sync.Mutex
-	portsByCID map[string][]platform.PortBinding
+	portsMu       sync.Mutex
+	portsByCID    map[string][]platform.PortBinding
+	realNameByCID map[string]string
 }
 
 // New 创建群晖 DSM 平台适配器。当 tr == nil 时工作在纯 DSM WebAPI 免 SSH 模式。
@@ -300,7 +302,7 @@ func (a *Adapter) UpdateService(
 	sameRepoTag := oldRef != "" && normalizeRepo(oldRepo) == normalizeRepo(repo) && oldTag == tag
 
 	isCLICompose := req.Source == platform.SourceCompose ||
-		(standalone != nil && strings.TrimSpace(standalone.Labels["com.docker.compose.project"]) != "")
+		(standalone != nil && strings.TrimSpace(standalone.Label("com.docker.compose.project")) != "")
 	if isCLICompose && !sameRepoTag {
 		return nil, dsmCLIComposeUnsupportedErr()
 	}
@@ -675,7 +677,7 @@ func (a *Adapter) upgradeStandalone(ctx context.Context, req platform.UpdateRequ
 	if oldImageID == "" {
 		oldImageID = req.ExpectedImageID
 	}
-	beforeRunning := before.State.Running || strings.EqualFold(before.State.Status, "running") || strings.EqualFold(before.Status, "running")
+	beforeRunning := before.IsRunning()
 	wantRunning := beforeRunning
 	if req.StartAfter != nil {
 		wantRunning = *req.StartAfter
@@ -1064,7 +1066,7 @@ func (a *Adapter) UpdateStandaloneConfig(
 			Message: bi("未在群晖容器列表中找到目标容器 "+req.AppName, "Target container not found in DSM container list: "+req.AppName),
 		}
 	}
-	if strings.TrimSpace(standalone.Labels["com.docker.compose.project"]) != "" {
+	if strings.TrimSpace(standalone.Label("com.docker.compose.project")) != "" {
 		return nil, dsmCLIComposeUnsupportedErr()
 	}
 	repo, tag := splitDSMRepoTag(req.TargetImageRef)
@@ -1156,15 +1158,51 @@ func extractDSMPortMap(pbMap map[string]any) []platform.PortBinding {
 	return out
 }
 
-func extractDSMListWebPorts(c dsmContainerListItem) []platform.PortBinding {
+func dedupRawPortBindings(raw []platform.PortBinding) []platform.PortBinding {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]platform.PortBinding, 0, len(raw))
+	for _, p := range raw {
+		hp := strings.TrimSpace(p.HostPort)
+		if hp == "" {
+			continue
+		}
+		proto := strings.ToLower(strings.TrimSpace(p.Protocol))
+		if proto == "" {
+			proto = "tcp"
+		}
+		ip := strings.TrimSpace(p.HostIP)
+		cp := strings.TrimSpace(p.ContainerPort)
+		key := ip + "|" + hp + "|" + cp + "/" + proto
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, platform.PortBinding{
+			HostIP:        ip,
+			HostPort:      hp,
+			ContainerPort: cp,
+			Protocol:      proto,
+		})
+	}
+	return out
+}
+
+func extractDSMListAllPorts(c dsmContainerListItem) []platform.PortBinding {
 	var raw []platform.PortBinding
 	raw = append(raw, extractDSMPortItems(c.Ports)...)
 	raw = append(raw, extractDSMPortItems(c.PortBindings)...)
 	raw = append(raw, extractDSMPortItems(c.DockerPorts)...)
-	return platform.FilterAndSortWebPorts(raw)
+	return dedupRawPortBindings(raw)
 }
 
-func extractDSMDetailedWebPorts(c dsmContainerDetailed, listItem *dsmContainerListItem) []platform.PortBinding {
+func extractDSMListWebPorts(c dsmContainerListItem) []platform.PortBinding {
+	return platform.FilterAndSortWebPorts(extractDSMListAllPorts(c))
+}
+
+func extractDSMDetailedAllPorts(c dsmContainerDetailed, listItem *dsmContainerListItem) []platform.PortBinding {
 	var raw []platform.PortBinding
 	if len(c.NetworkSettings.Ports) > 0 {
 		raw = append(raw, extractDSMPortMap(c.NetworkSettings.Ports)...)
@@ -1173,9 +1211,13 @@ func extractDSMDetailedWebPorts(c dsmContainerDetailed, listItem *dsmContainerLi
 		raw = append(raw, extractDSMPortMap(hcPB)...)
 	}
 	if listItem != nil {
-		raw = append(raw, extractDSMListWebPorts(*listItem)...)
+		raw = append(raw, extractDSMListAllPorts(*listItem)...)
 	}
-	return platform.FilterAndSortWebPorts(raw)
+	return dedupRawPortBindings(raw)
+}
+
+func extractDSMDetailedWebPorts(c dsmContainerDetailed, listItem *dsmContainerListItem) []platform.PortBinding {
+	return platform.FilterAndSortWebPorts(extractDSMDetailedAllPorts(c, listItem))
 }
 
 func (a *Adapter) ensureContainerPortsCached(ctx context.Context, containers []dsmContainerListItem) {
@@ -1193,6 +1235,9 @@ func (a *Adapter) ensureContainerPortsCached(ctx context.Context, containers []d
 	if a.portsByCID == nil {
 		a.portsByCID = make(map[string][]platform.PortBinding, len(containers))
 	}
+	if a.realNameByCID == nil {
+		a.realNameByCID = make(map[string]string, len(containers))
+	}
 	for _, c := range containers {
 		if c.ID == "" {
 			continue
@@ -1201,7 +1246,7 @@ func (a *Adapter) ensureContainerPortsCached(ctx context.Context, containers []d
 		if _, ok := a.portsByCID[c.ID]; ok {
 			continue
 		}
-		if inline := extractDSMListWebPorts(c); len(inline) > 0 {
+		if inline := extractDSMListAllPorts(c); len(inline) > 0 {
 			a.portsByCID[c.ID] = inline
 			continue
 		}
@@ -1213,6 +1258,11 @@ func (a *Adapter) ensureContainerPortsCached(ctx context.Context, containers []d
 	for k := range a.portsByCID {
 		if !liveIDs[k] {
 			delete(a.portsByCID, k)
+		}
+	}
+	for k := range a.realNameByCID {
+		if !liveIDs[k] {
+			delete(a.realNameByCID, k)
 		}
 	}
 	a.portsMu.Unlock()
@@ -1234,7 +1284,7 @@ func (a *Adapter) ensureContainerPortsCached(ctx context.Context, containers []d
 			}
 			pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
-			pts, err := a.dsmCli.GetContainerWebPorts(pCtx, it.name)
+			pts, realName, err := a.dsmCli.GetContainerAllPortsForID(pCtx, it.name, it.id)
 			if err != nil {
 				return
 			}
@@ -1243,14 +1293,29 @@ func (a *Adapter) ensureContainerPortsCached(ctx context.Context, containers []d
 			}
 			a.portsMu.Lock()
 			a.portsByCID[it.id] = pts
+			if realName != "" {
+				a.realNameByCID[it.id] = realName
+			}
 			a.portsMu.Unlock()
 		}(item)
 	}
 	wg.Wait()
 }
 
-func (a *Adapter) lookupContainerPorts(c dsmContainerListItem) []platform.PortBinding {
-	if inline := extractDSMListWebPorts(c); len(inline) > 0 {
+func (a *Adapter) lookupContainerRealName(c dsmContainerListItem) string {
+	if c.ID != "" {
+		a.portsMu.Lock()
+		rn := a.realNameByCID[c.ID]
+		a.portsMu.Unlock()
+		if rn != "" {
+			return rn
+		}
+	}
+	return strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+}
+
+func (a *Adapter) lookupContainerAllPorts(c dsmContainerListItem) []platform.PortBinding {
+	if inline := extractDSMListAllPorts(c); len(inline) > 0 {
 		return inline
 	}
 	if c.ID == "" {
@@ -1263,6 +1328,10 @@ func (a *Adapter) lookupContainerPorts(c dsmContainerListItem) []platform.PortBi
 		return nil
 	}
 	return append([]platform.PortBinding(nil), pts...)
+}
+
+func (a *Adapter) lookupContainerPorts(c dsmContainerListItem) []platform.PortBinding {
+	return platform.FilterAndSortWebPorts(a.lookupContainerAllPorts(c))
 }
 
 func pickDSMCustomIcon(labels map[string]string) string {
@@ -1387,18 +1456,15 @@ func extractDSMVolumes(prof map[string]any) []platform.VolumeBinding {
 }
 
 func standaloneStateMatches(c dsmContainerListItem, wantRunning bool) bool {
-	st := strings.ToLower(strings.TrimSpace(c.State.Status))
-	if st == "" {
-		st = strings.ToLower(strings.TrimSpace(c.Status))
-	}
+	st := c.NormalizedState()
 	if wantRunning {
-		if c.State.Running || st == "running" || strings.HasPrefix(st, "up") {
+		if c.IsRunning() {
 			return true
 		}
 		// 若列表项未填充任何状态字段（仅含 id/name/ImageID），视为不阻塞
 		return st == ""
 	}
-	return !c.State.Running && st != "running"
+	return !c.IsRunning()
 }
 
 func profileLabelValue(profile map[string]any, key string) string {
@@ -1450,8 +1516,8 @@ func findStandaloneContainer(list []dsmContainerListItem, req platform.UpdateReq
 	}
 	if req.AppName != "" && req.ServiceName != "" {
 		for i := range list {
-			if strings.EqualFold(list[i].Labels["com.docker.compose.project"], req.AppName) &&
-				list[i].Labels["com.docker.compose.service"] == req.ServiceName {
+			if strings.EqualFold(list[i].Label("com.docker.compose.project"), req.AppName) &&
+				list[i].Label("com.docker.compose.service") == req.ServiceName {
 				return &list[i]
 			}
 		}
@@ -1875,10 +1941,10 @@ func (a *Adapter) cleanupRemovedDSMProjectContainers(ctx context.Context, projec
 	}
 	if list, err := a.dsmCli.ListContainers(ctx); err == nil {
 		for _, c := range list {
-			if projName != "" && strings.EqualFold(strings.TrimSpace(c.Labels["com.docker.compose.project"]), projName) &&
-				removedSet[strings.TrimSpace(c.Labels["com.docker.compose.service"])] {
+			if projName != "" && strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) &&
+				removedSet[strings.TrimSpace(c.Label("com.docker.compose.service"))] {
 				if n := strings.TrimPrefix(c.Name, "/"); n != "" {
-					running := c.State.Running || strings.EqualFold(c.State.Status, "running") || strings.EqualFold(c.Status, "running")
+					running := c.IsRunning()
 					if prev, exists := targetNames[n]; !exists || running {
 						targetNames[n] = prev || running
 					}
@@ -2265,14 +2331,14 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 			imgRef = c.ImageAlt
 		}
 		digests := lookupDigests(imgRef, c.ImageID)
-		state := c.State.Status
+		state := c.NormalizedState()
 		if state == "" {
-			state = c.Status
+			state = "stopped"
 		}
-		workDir := strings.TrimSpace(c.Labels["com.docker.compose.project.working_dir"])
+		workDir := strings.TrimSpace(c.Label("com.docker.compose.project.working_dir"))
 		isPkg := c.IsPackage || strings.HasPrefix(workDir, "/var/packages/")
 
-		if projName := strings.TrimSpace(c.Labels["com.docker.compose.project"]); projName != "" {
+		if projName := strings.TrimSpace(c.Label("com.docker.compose.project")); projName != "" {
 			// 已在 DSM Project 列表中处理过的同名项目跳过
 			already := false
 			for _, a := range apps {
@@ -2292,7 +2358,7 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 					src = platform.SourceVendorManaged
 				}
 				var cfgFiles []string
-				for _, p := range strings.Split(c.Labels["com.docker.compose.project.config_files"], ",") {
+				for _, p := range strings.Split(c.Label("com.docker.compose.project.config_files"), ",") {
 					if p = strings.TrimSpace(p); p != "" {
 						cfgFiles = append(cfgFiles, p)
 					}
@@ -2311,7 +2377,7 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 				cliComposeApps[appKey] = app
 				cliComposeOrder = append(cliComposeOrder, appKey)
 			}
-			svcName := strings.TrimSpace(c.Labels["com.docker.compose.service"])
+			svcName := strings.TrimSpace(c.Label("com.docker.compose.service"))
 			if svcName == "" {
 				svcName = name
 			}
@@ -2340,7 +2406,7 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 					ImageRef:     imgRef,
 					ImageID:      c.ImageID,
 					RepoDigests:  digests,
-					Labels:       c.Labels,
+					Labels:       c.EffectiveLabels(),
 					Ports:        cPorts,
 				})
 			}
@@ -2365,7 +2431,7 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 					ImageRef:     imgRef,
 					ImageID:      c.ImageID,
 					RepoDigests:  digests,
-					Labels:       c.Labels,
+					Labels:       c.EffectiveLabels(),
 					Ports:        a.lookupContainerPorts(c),
 				},
 			},
@@ -2627,10 +2693,10 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 		if n != "" {
 			byName[n] = c
 		}
-		if pn := strings.ToLower(strings.TrimSpace(c.Labels["com.docker.compose.project"])); pn != "" {
+		if pn := strings.ToLower(strings.TrimSpace(c.Label("com.docker.compose.project"))); pn != "" {
 			byProjName[pn] = append(byProjName[pn], c)
 		}
-		if wd := strings.TrimRight(strings.TrimSpace(c.Labels["com.docker.compose.project.working_dir"]), "/"); wd != "" {
+		if wd := strings.TrimRight(strings.TrimSpace(c.Label("com.docker.compose.project.working_dir")), "/"); wd != "" {
 			byWorkDir[wd] = append(byWorkDir[wd], c)
 		}
 	}
@@ -2719,20 +2785,13 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 	var out []platform.AppRuntimeTree
 
 	buildStatFromListItem := func(c dsmContainerListItem) (platform.ContainerRuntimeStat, string, float64, int64) {
-		cName := strings.TrimPrefix(c.Name, "/")
+		cName := a.lookupContainerRealName(c)
 		if cName == "" {
 			cName = shortID(c.ID)
 		}
-		state := strings.ToLower(strings.TrimSpace(c.State.Status))
+		state := c.NormalizedState()
 		if state == "" {
-			state = strings.ToLower(strings.TrimSpace(c.Status))
-		}
-		if state == "" {
-			if c.State.Running {
-				state = "running"
-			} else {
-				state = "stopped"
-			}
+			state = "stopped"
 		}
 		var cpu float64
 		var memU, memL int64
@@ -2744,9 +2803,9 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 		return platform.ContainerRuntimeStat{
 			ID:                  shortID(c.ID),
 			Name:                cName,
-			Service:             strings.TrimSpace(c.Labels["com.docker.compose.service"]),
+			Service:             strings.TrimSpace(c.Label("com.docker.compose.service")),
 			Image:               containerImageRef(c),
-			CustomIcon:          pickDSMCustomIcon(c.Labels),
+			CustomIcon:          pickDSMCustomIcon(c.EffectiveLabels()),
 			State:               state,
 			Health:              health,
 			HealthFailingStreak: hStreak,
@@ -2821,11 +2880,11 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 				}
 
 				state := strings.ToLower(strings.TrimSpace(c.State.Status))
+				if state == "up" || strings.HasPrefix(state, "up ") {
+					state = "running"
+				}
 				if state == "" && hasList {
-					state = strings.ToLower(strings.TrimSpace(listItem.State.Status))
-					if state == "" {
-						state = strings.ToLower(strings.TrimSpace(listItem.Status))
-					}
+					state = listItem.NormalizedState()
 				}
 				if state == "" {
 					if c.State.Running || (hasList && listItem.State.Running) {
@@ -2878,7 +2937,7 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 				}
 				customIcon := pickDSMCustomIcon(c.Config.Labels)
 				if customIcon == "" && hasList {
-					customIcon = pickDSMCustomIcon(listItem.Labels)
+					customIcon = pickDSMCustomIcon(listItem.EffectiveLabels())
 				}
 				cPorts := extractDSMDetailedWebPorts(c, listPtr)
 				if len(cPorts) == 0 && hasList {
@@ -2886,7 +2945,7 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 				}
 				svcLabel := strings.TrimSpace(c.Config.Labels["com.docker.compose.service"])
 				if svcLabel == "" && hasList {
-					svcLabel = strings.TrimSpace(listItem.Labels["com.docker.compose.service"])
+					svcLabel = strings.TrimSpace(listItem.Label("com.docker.compose.service"))
 				}
 				cStat := platform.ContainerRuntimeStat{
 					ID:                  shortID(c.ID),
@@ -2952,7 +3011,7 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 		if claimed[c.ID] || claimed[shortID(c.ID)] || (cName != "" && claimed[cName]) {
 			continue
 		}
-		if c.Labels["dkstore.self"] == "true" {
+		if c.Label("dkstore.self") == "true" {
 			continue
 		}
 		cStat, state, cpu, memU := buildStatFromListItem(c)
@@ -2960,8 +3019,8 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 			cName = cStat.Name
 		}
 
-		projName := strings.TrimSpace(c.Labels["com.docker.compose.project"])
-		workDir := strings.TrimSpace(c.Labels["com.docker.compose.project.working_dir"])
+		projName := strings.TrimSpace(c.Label("com.docker.compose.project"))
+		workDir := strings.TrimSpace(c.Label("com.docker.compose.project.working_dir"))
 		if projName != "" {
 			already := false
 			for _, existing := range out {
@@ -3189,6 +3248,9 @@ func parseSynoWebAPIProjects(raw []byte) ([]dsmProject, error) {
 	for k, p := range resp.Data {
 		if p.ID == "" {
 			p.ID = k
+		}
+		if len(p.ContainerIDs) == 0 && len(p.AltContainerIDs) > 0 {
+			p.ContainerIDs = p.AltContainerIDs
 		}
 		out = append(out, p)
 	}

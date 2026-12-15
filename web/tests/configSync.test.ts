@@ -294,3 +294,66 @@ test('parseRegistryInputRef handles localhost:5000, IPv6 [::1]:5000, and bare of
     sampleImage: 'docker.io/library/redis:7',
   })
 })
+
+test('parseComposeServices extracts container_name and validatePortRow selfRunningPorts skips false occupancy', () => {
+  const yaml = [
+    'services:',
+    '  comfy-gate:',
+    '    image: ghcr.io/firetable/comfy-colab-kit:latest',
+    '    container_name: comfy-colab-kit',
+    '    ports:',
+    '      - "28188:8080"',
+    '',
+  ].join('\n')
+
+  const svcs = parseComposeServices(yaml)
+  assert.equal(svcs.length, 1)
+  assert.equal(svcs[0]?.name, 'comfy-gate')
+  assert.equal(svcs[0]?.containerName, 'comfy-colab-kit')
+
+  const selfRunningPorts = new Set<string>(['28188/tcp'])
+
+  // 1. Unchanged running container port is directly valid even if portOccupiedMap contains stale true
+  const ownPortRes = validatePortRow(
+    { hostPort: '28188', containerPort: '8080', protocol: 'tcp' },
+    {
+      mode: 'yaml',
+      envMap: {},
+      portFreq: new Map([['28188/tcp', 1]]),
+      portOccupiedMap: { '28188/tcp': true },
+      selfRunningPorts,
+    },
+  )
+  assert.equal(ownPortRes.isOccupied, false)
+  assert.equal(ownPortRes.isDup, false)
+  assert.equal(ownPortRes.hasError, false)
+
+  // 2. Duplicate port inside the same form still triggers isDup even for selfRunningPorts
+  const dupOwnPortRes = validatePortRow(
+    { hostPort: '28188', containerPort: '9090', protocol: 'tcp' },
+    {
+      mode: 'yaml',
+      envMap: {},
+      portFreq: new Map([['28188/tcp', 2]]),
+      portOccupiedMap: {},
+      selfRunningPorts,
+    },
+  )
+  assert.equal(dupOwnPortRes.isOccupied, false)
+  assert.equal(dupOwnPortRes.isDup, true)
+  assert.equal(dupOwnPortRes.hasError, true)
+
+  // 3. Modified port not in selfRunningPorts still checks portOccupiedMap normally
+  const changedOccupiedRes = validatePortRow(
+    { hostPort: '8080', containerPort: '8080', protocol: 'tcp' },
+    {
+      mode: 'yaml',
+      envMap: {},
+      portFreq: new Map([['8080/tcp', 1]]),
+      portOccupiedMap: { '8080/tcp': true },
+      selfRunningPorts,
+    },
+  )
+  assert.equal(changedOccupiedRes.isOccupied, true)
+  assert.equal(changedOccupiedRes.hasError, true)
+})

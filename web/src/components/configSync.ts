@@ -8,6 +8,7 @@ import type {
 
 export interface EditableServiceConfig {
   name: string
+  containerName?: string
   image: string
   networkMode: string // 'bridge' | 'host' | 'none' | custom network
   networkSource?: 'network_mode' | 'networks'
@@ -105,6 +106,7 @@ export function validatePortRow(
     envMap: Record<string, string>
     portFreq: Map<string, number>
     portOccupiedMap: Record<string, boolean>
+    selfRunningPorts?: ReadonlySet<string>
   },
 ): PortRowValidation {
   const rawHp = p.hostPort.trim()
@@ -135,9 +137,11 @@ export function validatePortRow(
     !isInvalidHostPort &&
     resolvedHp !== '' &&
     (opts.portFreq.get(freqKey) ?? 0) > 1
+  const isSelfRunningPort = Boolean(opts.selfRunningPorts?.has(freqKey))
   const isOccupied =
     !isUnresolved &&
     !isInvalidHostPort &&
+    !isSelfRunningPort &&
     resolvedHp !== '' &&
     Boolean(opts.portOccupiedMap[freqKey])
 
@@ -1082,6 +1086,8 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
 
         if (key === 'image' && rest) {
           cfg.image = unquoteYamlScalar(rest)
+        } else if (key === 'container_name' && rest) {
+          cfg.containerName = unquoteYamlScalar(rest)
         } else if (key === 'network_mode' && rest) {
           cfg.networkMode = normalizeNetMode(unquoteYamlScalar(rest))
           cfg.networkSource = 'network_mode'

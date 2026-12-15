@@ -714,15 +714,77 @@ type dsmContainerListItem struct {
 	UpStatus     string            `json:"up_status"`
 	IsPackage    bool              `json:"is_package"`
 	Labels       map[string]string `json:"Labels"`
-	Ports        []map[string]any  `json:"ports"`
-	PortBindings []map[string]any  `json:"port_bindings"`
-	DockerPorts  []map[string]any  `json:"Ports"`
+	Config       struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+	Ports        []map[string]any `json:"ports"`
+	PortBindings []map[string]any `json:"port_bindings"`
+	DockerPorts  []map[string]any `json:"Ports"`
 	State        struct {
 		Status    string         `json:"Status"`
 		Running   bool           `json:"Running"`
 		StartedAt string         `json:"StartedAt"`
 		Health    dsmHealthState `json:"Health"`
 	} `json:"State"`
+}
+
+func (c dsmContainerListItem) Label(key string) string {
+	if c.Labels != nil {
+		if v, ok := c.Labels[key]; ok && v != "" {
+			return v
+		}
+	}
+	if c.Config.Labels != nil {
+		if v, ok := c.Config.Labels[key]; ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func (c dsmContainerListItem) EffectiveLabels() map[string]string {
+	if len(c.Labels) > 0 && len(c.Config.Labels) == 0 {
+		return c.Labels
+	}
+	if len(c.Config.Labels) > 0 && len(c.Labels) == 0 {
+		return c.Config.Labels
+	}
+	if len(c.Labels) == 0 && len(c.Config.Labels) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.Config.Labels)+len(c.Labels))
+	for k, v := range c.Config.Labels {
+		out[k] = v
+	}
+	for k, v := range c.Labels {
+		out[k] = v
+	}
+	return out
+}
+
+func (c dsmContainerListItem) NormalizedState() string {
+	for _, raw := range []string{c.State.Status, c.Status} {
+		st := strings.ToLower(strings.TrimSpace(raw))
+		if st == "" {
+			continue
+		}
+		if st == "running" || st == "up" || strings.HasPrefix(st, "up ") {
+			return "running"
+		}
+		return st
+	}
+	if c.State.Running {
+		return "running"
+	}
+	up := strings.ToLower(strings.TrimSpace(c.UpStatus))
+	if up == "up" || strings.HasPrefix(up, "up ") {
+		return "running"
+	}
+	return ""
+}
+
+func (c dsmContainerListItem) IsRunning() bool {
+	return c.State.Running || c.NormalizedState() == "running"
 }
 
 type dsmCPUUsage struct {
@@ -769,6 +831,9 @@ func (c *dsmClient) ListProjects(ctx context.Context) ([]dsmProject, error) {
 	for k, p := range data {
 		if p.ID == "" {
 			p.ID = k
+		}
+		if len(p.ContainerIDs) == 0 && len(p.AltContainerIDs) > 0 {
+			p.ContainerIDs = p.AltContainerIDs
 		}
 		out = append(out, p)
 	}
@@ -1297,15 +1362,71 @@ func (c *dsmClient) UpgradeByRepository(ctx context.Context, repository string) 
 	}
 }
 
+func stripComposeRecreateHashPrefix(name string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	prefix, rest, ok := strings.Cut(clean, "_")
+	if !ok || len(prefix) < 6 || len(prefix) > 64 || rest == "" {
+		return ""
+	}
+	for i := 0; i < len(prefix); i++ {
+		ch := prefix[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return ""
+		}
+	}
+	return rest
+}
+
+func sameContainerID(a, b string) bool {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if a == "" || b == "" {
+		return true
+	}
+	return a == b || strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+}
+
+func isDSMContainerNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var de *DSMError
+	if errors.As(err, &de) && (de.Code == 1301 || de.Code == 1200) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no such container")
+}
+
+// callContainerByName 调用按 name 定位的 SYNO.Docker.Container 接口；
+// 当群晖 Container.list 缓存了 Compose 重建临时前缀（如 4db1da2f4cf4_comfy-colab-kit）导致返回 1301 No such container 时，自动剥离十六进制前缀重试真实容器名。
+func (c *dsmClient) callContainerByName(ctx context.Context, method, name string, extraParams map[string]string, out any) error {
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	buildParams := func(target string) map[string]string {
+		p := make(map[string]string, len(extraParams)+1)
+		for k, v := range extraParams {
+			p[k] = v
+		}
+		p["name"] = jsonParam(target)
+		return p
+	}
+	err := c.call(ctx, "SYNO.Docker.Container", "1", method, buildParams(clean), out)
+	if isDSMContainerNotFoundErr(err) {
+		if stripped := stripComposeRecreateHashPrefix(clean); stripped != "" && stripped != clean {
+			if retryErr := c.call(ctx, "SYNO.Docker.Container", "1", method, buildParams(stripped), out); retryErr == nil {
+				return nil
+			}
+		}
+	}
+	return err
+}
+
 // GetContainerDetails 读取单个容器的 DSM profile 与底层 Docker Engine details（含 Mounts 命名卷与绑定目录）。
 func (c *dsmClient) GetContainerDetails(ctx context.Context, name string) (profile map[string]any, details dsmContainerDetailed, err error) {
 	var data struct {
 		Profile map[string]any       `json:"profile"`
 		Details dsmContainerDetailed `json:"details"`
 	}
-	if err := c.call(ctx, "SYNO.Docker.Container", "1", "get", map[string]string{
-		"name": jsonParam(name),
-	}, &data); err != nil {
+	if err := c.callContainerByName(ctx, "get", name, nil, &data); err != nil {
 		return nil, dsmContainerDetailed{}, err
 	}
 	if data.Profile != nil {
@@ -1325,9 +1446,7 @@ func (c *dsmClient) GetContainerProfile(ctx context.Context, name string) (profi
 			} `json:"State"`
 		} `json:"details"`
 	}
-	if err := c.call(ctx, "SYNO.Docker.Container", "1", "get", map[string]string{
-		"name": jsonParam(name),
-	}, &data); err != nil {
+	if err := c.callContainerByName(ctx, "get", name, nil, &data); err != nil {
 		return nil, false, err
 	}
 	if data.Profile == nil {
@@ -1337,37 +1456,51 @@ func (c *dsmClient) GetContainerProfile(ctx context.Context, name string) (profi
 	return data.Profile, data.Details.State.Running, nil
 }
 
-// GetContainerWebPorts 读取群晖单个容器明确配置的对外 Web 映射端口（仅采集真实端口映射，不对 host 网络模式读取 ExposedPorts 猜测端口）。
-func (c *dsmClient) GetContainerWebPorts(ctx context.Context, name string) ([]platform.PortBinding, error) {
+// GetContainerAllPortsForID 读取群晖单个容器明确配置的全部宿主机端口映射及底层真实容器名（不做网页协议/回环过滤，并校验 expectedID 防止同名误关联）。
+func (c *dsmClient) GetContainerAllPortsForID(ctx context.Context, name, expectedID string) ([]platform.PortBinding, string, error) {
 	var data struct {
 		Profile map[string]any       `json:"profile"`
 		Details dsmContainerDetailed `json:"details"`
 	}
-	if err := c.call(ctx, "SYNO.Docker.Container", "1", "get", map[string]string{
-		"name": jsonParam(name),
-	}, &data); err != nil {
-		return nil, err
+	if err := c.callContainerByName(ctx, "get", name, nil, &data); err != nil {
+		return nil, "", err
+	}
+	if expectedID != "" && data.Details.ID != "" && !sameContainerID(data.Details.ID, expectedID) {
+		return nil, "", fmt.Errorf("container %s id mismatch: got %s, want %s", name, data.Details.ID, expectedID)
 	}
 	var raw []platform.PortBinding
 	if data.Profile != nil {
 		normalizeProfilePortBindings(data.Profile)
 		raw = append(raw, extractDSMPorts(data.Profile)...)
 	}
-	raw = append(raw, extractDSMDetailedWebPorts(data.Details, nil)...)
+	raw = append(raw, extractDSMDetailedAllPorts(data.Details, nil)...)
+	realName := strings.TrimPrefix(strings.TrimSpace(data.Details.Name), "/")
+	return dedupRawPortBindings(raw), realName, nil
+}
+
+// GetContainerAllPorts 读取群晖单个容器明确配置的全部宿主机端口映射（不做网页协议/回环过滤，供端口冲突检测与空闲端口分配使用）。
+func (c *dsmClient) GetContainerAllPorts(ctx context.Context, name string) ([]platform.PortBinding, error) {
+	pts, _, err := c.GetContainerAllPortsForID(ctx, name, "")
+	return pts, err
+}
+
+// GetContainerWebPorts 读取群晖单个容器明确配置的对外 Web 映射端口（仅采集真实端口映射，不对 host 网络模式读取 ExposedPorts 猜测端口）。
+func (c *dsmClient) GetContainerWebPorts(ctx context.Context, name string) ([]platform.PortBinding, error) {
+	raw, err := c.GetContainerAllPorts(ctx, name)
+	if err != nil {
+		return nil, err
+	}
 	return platform.FilterAndSortWebPorts(raw), nil
 }
 
 // StopContainer 停止指定名称的独立容器。
 func (c *dsmClient) StopContainer(ctx context.Context, name string) error {
-	return c.call(ctx, "SYNO.Docker.Container", "1", "stop", map[string]string{
-		"name": jsonParam(name),
-	}, nil)
+	return c.callContainerByName(ctx, "stop", name, nil, nil)
 }
 
 // DeleteContainer 删除指定名称的独立容器（不保留旧 profile，以便随后同名重建）。
 func (c *dsmClient) DeleteContainer(ctx context.Context, name string) error {
-	return c.call(ctx, "SYNO.Docker.Container", "1", "delete", map[string]string{
-		"name":             jsonParam(name),
+	return c.callContainerByName(ctx, "delete", name, map[string]string{
 		"force":            "false",
 		"preserve_profile": "false",
 	}, nil)
@@ -1375,8 +1508,7 @@ func (c *dsmClient) DeleteContainer(ctx context.Context, name string) error {
 
 // DeleteContainerForce 强制删除指定名称的容器（用于清理带非法匿名卷的阻塞旧容器）。
 func (c *dsmClient) DeleteContainerForce(ctx context.Context, name string) error {
-	return c.call(ctx, "SYNO.Docker.Container", "1", "delete", map[string]string{
-		"name":             jsonParam(name),
+	return c.callContainerByName(ctx, "delete", name, map[string]string{
 		"force":            "true",
 		"preserve_profile": "false",
 	}, nil)

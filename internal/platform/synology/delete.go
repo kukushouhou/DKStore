@@ -263,14 +263,15 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 		if cName == "" || skipContainers[cName] || !sc.hasDet {
 			continue
 		}
-		cProj := strings.TrimSpace(c.Labels["com.docker.compose.project"])
+		cProj := strings.TrimSpace(firstNonEmpty(c.Label("com.docker.compose.project"), sc.details.Config.Labels["com.docker.compose.project"]))
 		if skipProjectName != "" && len(skipContainers) == 0 && strings.EqualFold(cProj, skipProjectName) {
 			continue
 		}
 		ps, vs := extractDetailedMounts(sc.details, sc.profile)
 		if len(ps) > 0 || len(vs) > 0 {
+			cSvc := strings.TrimSpace(firstNonEmpty(c.Label("com.docker.compose.service"), sc.details.Config.Labels["com.docker.compose.service"]))
 			out = append(out, docker.ExternalMountRef{
-				Label:     docker.FormatReferencerLabel(cProj, c.Labels["com.docker.compose.service"], cName),
+				Label:     docker.FormatReferencerLabel(cProj, cSvc, cName),
 				HostPaths: ps,
 				Volumes:   vs,
 			})
@@ -632,8 +633,10 @@ func (a *Adapter) inspectDSMDeletePlan(
 			rawWorkDir = strings.TrimSpace(project.WorkingDir)
 		}
 		var rawBinds []rawBindItem
+		projMatchSet := map[string]bool{strings.ToLower(projName): true}
 		for _, c := range containers {
-			if !strings.EqualFold(strings.TrimSpace(c.Labels["com.docker.compose.project"]), projName) {
+			if !strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) &&
+				!docker.MatchesExemptContainerName(c.Name, projMatchSet) {
 				continue
 			}
 			cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
@@ -643,7 +646,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 			}
 			addImg(containerImageRef(c))
 			if rawWorkDir == "" {
-				rawWorkDir = strings.TrimSpace(c.Labels["com.docker.compose.project.working_dir"])
+				rawWorkDir = strings.TrimSpace(c.Label("com.docker.compose.project.working_dir"))
 			}
 			if cn != "" {
 				if prof, det, dErr := a.dsmCli.GetContainerDetails(ctx, cn); dErr == nil {
@@ -1270,7 +1273,7 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 			if !wantSet[cName] {
 				continue
 			}
-			if c.State.Running || strings.EqualFold(c.State.Status, "running") || strings.EqualFold(c.Status, "running") {
+			if c.IsRunning() {
 				_ = a.dsmCli.StopContainer(ctx, cName)
 			}
 			if err := a.dsmCli.DeleteContainer(ctx, cName); err != nil {

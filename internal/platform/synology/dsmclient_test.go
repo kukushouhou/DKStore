@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -939,5 +941,214 @@ func TestDSMProjectUpdate_AutoCleansLegacyInvalidVolumeContainer(t *testing.T) {
 	}
 	if !stoppedCalled || !oldDeleted || res.NewImageID != "sha256:d57da5" {
 		t.Fatalf("unexpected state stopped=%v deleted=%v res=%+v", stoppedCalled, oldDeleted, res)
+	}
+}
+
+func TestDSMCheckHostPorts_ProjectContainerIDsHashPrefixDBUDPAndStoppedConflict(t *testing.T) {
+	lnComfy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen comfy port: %v", err)
+	}
+	defer lnComfy.Close()
+	comfyPort := strconv.Itoa(lnComfy.Addr().(*net.TCPAddr).Port)
+
+	lnTaken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen taken port: %v", err)
+	}
+	defer lnTaken.Close()
+	takenPort := strconv.Itoa(lnTaken.Addr().(*net.TCPAddr).Port)
+
+	f := &fakeDSM{}
+	f.handler = func(api, method string, form map[string]string, sid string) (any, int) {
+		switch api + "." + method {
+		case "SYNO.Docker.Project.list":
+			return map[string]any{
+				"p-comfy": map[string]any{
+					"id":            "p-comfy",
+					"name":          "comfy-colab-kit",
+					"status":        "RUNNING",
+					"container_ids": []string{"e19e09998114"},
+				},
+				"p-lvyou": map[string]any{
+					"id":            "p-lvyou",
+					"name":          "lvyou-production",
+					"status":        "RUNNING",
+					"container_ids": []string{}, // 模拟 list 未带出 container_ids，触发 Project.get 兜底
+				},
+				"p-stopped": map[string]any{
+					"id":            "p-stopped",
+					"name":          "stopped-app",
+					"status":        "STOPPED",
+					"container_ids": []string{"dead00001111"},
+				},
+			}, 0
+		case "SYNO.Docker.Project.get":
+			var pid string
+			_ = json.Unmarshal([]byte(form["id"]), &pid)
+			if pid == "p-lvyou" {
+				return map[string]any{
+					"id":   "p-lvyou",
+					"name": "lvyou-production",
+					"containers": []any{
+						map[string]any{"Id": "a11122223333", "Name": "/lvyou-production-app"},
+					},
+				}, 0
+			}
+			return map[string]any{}, 0
+		case "SYNO.Docker.Container.list":
+			return map[string]any{"containers": []any{
+				map[string]any{
+					"id":        "e19e09998114",
+					"name":      "4db1da2f4cf4_comfy-colab-kit",
+					"status":    "up",
+					"up_status": "Up 23 hours (healthy)",
+				},
+				map[string]any{
+					"id":     "a11122223333",
+					"name":   "lvyou-production-app",
+					"status": "running",
+					"Config": map[string]any{
+						"Labels": map[string]string{"com.docker.compose.project": "lvyou-production"},
+					},
+					"ports": []any{
+						map[string]any{"host_port": "2531", "container_port": "3000", "type": "tcp"},
+					},
+				},
+				map[string]any{
+					"id":     "db3306",
+					"name":   "mysql84",
+					"status": "running",
+					"ports": []any{
+						map[string]any{"host_port": "3306", "container_port": "3306", "type": "tcp"},
+					},
+				},
+				map[string]any{
+					"id":     "wg51820",
+					"name":   "wireguard",
+					"status": "running",
+					"ports": []any{
+						map[string]any{"host_port": "51820", "container_port": "51820", "type": "udp"},
+					},
+				},
+				map[string]any{
+					"id":     "rd16379",
+					"name":   "redis-local",
+					"status": "running",
+					"ports": []any{
+						map[string]any{"host_ip": "127.0.0.1", "host_port": "16379", "container_port": "6379", "type": "tcp"},
+					},
+				},
+				map[string]any{
+					"id":     "dead00001111",
+					"name":   "stopped-app",
+					"status": "exited",
+					"State":  map[string]any{"Status": "exited", "Running": false},
+					"ports": []any{
+						map[string]any{"host_port": takenPort, "container_port": "80", "type": "tcp"},
+					},
+				},
+			}}, 0
+		case "SYNO.Docker.Container.get":
+			var cname string
+			_ = json.Unmarshal([]byte(form["name"]), &cname)
+			// 1:1 复现群晖真机行为：Container.list 缓存了 4db1da2f4cf4_comfy-colab-kit，但 Container.get 按该临时名查询会报 1301 No such container，仅按真实名 comfy-colab-kit 返回
+			if cname == "4db1da2f4cf4_comfy-colab-kit" {
+				return nil, 1301
+			}
+			if cname == "comfy-colab-kit" {
+				return map[string]any{
+					"details": map[string]any{"Id": "e19e09998114", "Name": "/comfy-colab-kit"},
+					"profile": map[string]any{
+						"port_bindings": []any{
+							map[string]any{"host_port": comfyPort, "container_port": "8080", "type": "tcp"},
+						},
+					},
+				}, 0
+			}
+			return map[string]any{}, 0
+		}
+		return map[string]any{}, 0
+	}
+
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	ad := New("h-ports", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "x"})
+	defer ad.Close()
+
+	// 1. 新建容器（无豁免）：数据库 3306/tcp、UDP 51820/udp、回环 127.0.0.1:16379/tcp、运行中 comfyPort 均必须检出占用
+	resAll, err := ad.CheckHostPorts(context.Background(), []platform.PortBinding{
+		{HostPort: comfyPort, ContainerPort: "8080", Protocol: "tcp"},
+		{HostPort: "2531", ContainerPort: "3000", Protocol: "tcp"},
+		{HostPort: "3306", ContainerPort: "3306", Protocol: "tcp"},
+		{HostPort: "51820", ContainerPort: "51820", Protocol: "udp"},
+		{HostPort: "16379", ContainerPort: "6379", Protocol: "tcp"},
+		{HostPort: takenPort, ContainerPort: "80", Protocol: "tcp"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("CheckHostPorts(nil) error: %v", err)
+	}
+	for _, key := range []string{comfyPort + "/tcp", "2531/tcp", "3306/tcp", "51820/udp", "16379/tcp", takenPort + "/tcp"} {
+		if !resAll.Occupied[key] {
+			t.Fatalf("expected %s occupied in new-container check, got %+v", key, resAll.Occupied)
+		}
+	}
+	hasUDP51820 := false
+	for _, p := range resAll.AllOccupiedUDP {
+		if p == 51820 {
+			hasUDP51820 = true
+		}
+	}
+	if !hasUDP51820 {
+		t.Fatalf("expected 51820 in AllOccupiedUDP, got %+v", resAll.AllOccupiedUDP)
+	}
+	// 同时确认 UI 打开按钮用的 Web 端口过滤未受影响（3306 与 127.0.0.1:16379 不应出现在 Web 打开列表，而 2531 正常显示）
+	trees, err := ad.listRuntimeAppsViaDSMAPI(context.Background(), false)
+	if err != nil {
+		t.Fatalf("listRuntimeAppsViaDSMAPI error: %v", err)
+	}
+	for _, tr := range trees {
+		for _, ctr := range tr.Containers {
+			if (ctr.Name == "mysql84" || ctr.Name == "redis-local") && len(ctr.Ports) != 0 {
+				t.Fatalf("expected %s ports hidden from UI web links, got %+v", ctr.Name, ctr.Ports)
+			}
+		}
+	}
+
+	// 2. 编辑运行中的 comfy-colab-kit（容器实际名为 4db1da2f4cf4_comfy-colab-kit 且本机端口正在监听）：自身端口必须豁免，其他端口仍报占用
+	resComfy, err := ad.CheckHostPorts(context.Background(), []platform.PortBinding{
+		{HostPort: comfyPort, ContainerPort: "8080", Protocol: "tcp"},
+		{HostPort: "3306", ContainerPort: "3306", Protocol: "tcp"},
+	}, []string{"comfy-colab-kit", "comfy-gate"})
+	if err != nil {
+		t.Fatalf("CheckHostPorts(comfy) error: %v", err)
+	}
+	if resComfy.Occupied[comfyPort+"/tcp"] {
+		t.Fatalf("expected running comfy-colab-kit own port %s exempted, got %+v", comfyPort, resComfy.Occupied)
+	}
+	if !resComfy.Occupied["3306/tcp"] {
+		t.Fatalf("expected 3306/tcp still occupied when editing comfy-colab-kit, got %+v", resComfy.Occupied)
+	}
+
+	// 3. 编辑运行中的自定义 container_name 项目 lvyou-production（通过 DSMProjectID + Project.get 兜底关联）：2531 必须豁免
+	resLvyou, err := ad.CheckHostPorts(context.Background(), []platform.PortBinding{
+		{HostPort: "2531", ContainerPort: "3000", Protocol: "tcp"},
+	}, []string{"p-lvyou"})
+	if err != nil {
+		t.Fatalf("CheckHostPorts(lvyou) error: %v", err)
+	}
+	if resLvyou.Occupied["2531/tcp"] {
+		t.Fatalf("expected running lvyou-production-app port 2531 exempted via project ID, got %+v", resLvyou.Occupied)
+	}
+
+	// 4. 编辑已停止的 stopped-app，而其配置端口已被宿主机其他进程监听（lnTaken）：严禁误豁免，必须如实报冲突
+	resStopped, err := ad.CheckHostPorts(context.Background(), []platform.PortBinding{
+		{HostPort: takenPort, ContainerPort: "80", Protocol: "tcp"},
+	}, []string{"stopped-app", "p-stopped"})
+	if err != nil {
+		t.Fatalf("CheckHostPorts(stopped) error: %v", err)
+	}
+	if !resStopped.Occupied[takenPort+"/tcp"] {
+		t.Fatalf("expected stopped container's externally occupied port %s to report conflict, got %+v", takenPort, resStopped.Occupied)
 	}
 }

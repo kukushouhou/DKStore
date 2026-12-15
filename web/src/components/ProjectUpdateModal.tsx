@@ -866,6 +866,12 @@ function ProjectUpdateModalBody({
                   hostId={app.hostId}
                   hostName={yamlHostName || app.hostName}
                   excludeAppKey={app.key}
+                  serviceStates={Object.fromEntries(
+                    (app.allServices?.length ? app.allServices : app.services).map((s) => [
+                      s.name,
+                      s.state,
+                    ]),
+                  )}
                   composeBaseDir={composeBaseDir}
                   defaultUploadDir={composeBaseDir}
                   envPath={envPath || (composeBaseDir ? `${composeBaseDir}/.env` : '.env')}

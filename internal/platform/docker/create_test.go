@@ -103,3 +103,81 @@ ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash
 		t.Fatalf("expected 8888 exempted and 8090 occupied, got %+v", resUpdate.Occupied)
 	}
 }
+
+func TestMatchesExemptContainerNameAndStoppedContainerConflict(t *testing.T) {
+	exempt := map[string]bool{
+		"comfy-colab-kit": true,
+		"teslamate-cn":    true,
+		"iptv":            true,
+	}
+	mustMatch := []string{
+		"comfy-colab-kit",
+		"/comfy-colab-kit",
+		"4db1da2f4cf4_comfy-colab-kit",
+		"/e19e09998114_comfy-colab-kit",
+		"teslamate-cn-grafana-1",
+		"teslamate-cn-database-12",
+		"iptv_rtp2httpd_1",
+	}
+	for _, name := range mustMatch {
+		if !MatchesExemptContainerName(name, exempt) {
+			t.Fatalf("expected %q to match exempt set", name)
+		}
+	}
+	mustNotMatch := []string{
+		"",
+		"nothex_comfy-colab-kit",
+		"12345_comfy-colab-kit", // < 6 hex chars
+		"comfy-colab-kit-other", // trailing segment is not replica number
+		"teslamate-cn-backup",
+		"other-project-1",
+	}
+	for _, name := range mustNotMatch {
+		if MatchesExemptContainerName(name, exempt) {
+			t.Fatalf("expected %q NOT to match exempt set", name)
+		}
+	}
+
+	// 已停止的容器（State: "exited"）若其历史端口 8888 (0x22B8) 当前在 /proc/net/tcp 中处于 LISTEN (0A)，说明已被其他进程抢占，不可豁免
+	procTCP := []byte(`  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:22B8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12346 1 0 100 0
+`)
+	tr := &fakeCreateTransport{
+		files: map[string][]byte{"/proc/net/tcp": procTCP},
+		containers: []containerSummary{
+			{
+				ID:    "cid-hash",
+				Names: []string{"/4db1da2f4cf4_comfy-colab-kit"},
+				State: "running",
+				Ports: []dockerSummaryPort{{PublicPort: 28188, PrivatePort: 8080, Type: "tcp"}},
+			},
+			{
+				ID:    "cid-stopped",
+				Names: []string{"/stopped-web"},
+				State: "exited",
+				Ports: []dockerSummaryPort{{PublicPort: 8888, PrivatePort: 80, Type: "tcp"}},
+			},
+		},
+	}
+	ad := New("h2", tr)
+
+	resHash, err := ad.CheckHostPorts(context.Background(), []platform.PortBinding{
+		{HostPort: "28188", ContainerPort: "8080", Protocol: "tcp"},
+	}, []string{"comfy-colab-kit"})
+	if err != nil {
+		t.Fatalf("CheckHostPorts(hash) error: %v", err)
+	}
+	if resHash.Occupied["28188/tcp"] {
+		t.Fatalf("expected 4db1da2f4cf4_comfy-colab-kit port 28188 exempted, got %+v", resHash.Occupied)
+	}
+
+	resStopped, err := ad.CheckHostPorts(context.Background(), []platform.PortBinding{
+		{HostPort: "8888", ContainerPort: "80", Protocol: "tcp"},
+	}, []string{"stopped-web"})
+	if err != nil {
+		t.Fatalf("CheckHostPorts(stopped) error: %v", err)
+	}
+	if !resStopped.Occupied["8888/tcp"] {
+		t.Fatalf("expected stopped container's taken port 8888 to report occupied, got %+v", resStopped.Occupied)
+	}
+}
