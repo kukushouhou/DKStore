@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -22,23 +24,102 @@ const restoreTimeout = 60 * time.Second
 
 const dkstoreBackupNameMarker = "-dkstore-bak-"
 
-// isDKStoreBackupContainerName 判断容器名是否为引擎重建与健康核验窗口期内暂留的旧回滚容器（<orig>-dkstore-bak-<digits>）。
-func isDKStoreBackupContainerName(name string) bool {
+// parseDKStoreBackupContainerName 解析临时回滚备份容器名：
+//   - 新格式：<orig>-dkstore-bak-r-<digits>（原运行中）或 <orig>-dkstore-bak-s-<digits>（原已停止）
+//   - 兼容旧格式：<orig>-dkstore-bak-<digits>（默认按原已停止处理）
+func parseDKStoreBackupContainerName(name string) (origName string, wasRunning bool, ok bool) {
 	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
 	idx := strings.LastIndex(clean, dkstoreBackupNameMarker)
 	if idx <= 0 {
-		return false
+		return "", false, false
 	}
+	origName = clean[:idx]
 	suffix := clean[idx+len(dkstoreBackupNameMarker):]
+	if strings.HasPrefix(suffix, "r-") {
+		wasRunning = true
+		suffix = suffix[2:]
+	} else if strings.HasPrefix(suffix, "s-") {
+		wasRunning = false
+		suffix = suffix[2:]
+	}
 	if len(suffix) == 0 {
-		return false
+		return "", false, false
 	}
 	for i := 0; i < len(suffix); i++ {
 		if suffix[i] < '0' || suffix[i] > '9' {
-			return false
+			return "", false, false
 		}
 	}
-	return true
+	return origName, wasRunning, true
+}
+
+// isDKStoreBackupContainerName 判断容器名是否为引擎重建与健康核验窗口期内暂留的旧回滚容器。
+func isDKStoreBackupContainerName(name string) bool {
+	_, _, ok := parseDKStoreBackupContainerName(name)
+	return ok
+}
+
+// ReconcileBackupContainers 在当前主机无活跃更新任务时，清扫因断电、重启或网络中断残留的 -dkstore-bak- 备份容器：
+//   - 若同名正式容器已不存在：将备份容器改回原名，并按备份名中记录的更新前状态（r=运行中 / s=已停止）决定是否自动启动；
+//   - 若同名正式容器已存在且正在运行：安全删除残留备份容器（不删任何卷）。
+func (a *Adapter) ReconcileBackupContainers(ctx context.Context) error {
+	execTr, ok := a.tr.(transport.ExecutableTransport)
+	if !ok {
+		return nil
+	}
+	var list []containerSummary
+	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
+		return err
+	}
+	existingByName := make(map[string]containerSummary, len(list))
+	for _, c := range list {
+		for _, raw := range c.Names {
+			clean := strings.TrimPrefix(strings.TrimSpace(raw), "/")
+			if clean != "" {
+				existingByName[clean] = c
+			}
+		}
+	}
+	for _, c := range list {
+		var origName string
+		var wasRunning bool
+		var isBak bool
+		for _, raw := range c.Names {
+			if o, r, ok := parseDKStoreBackupContainerName(raw); ok {
+				origName, wasRunning, isBak = o, r, true
+				break
+			}
+		}
+		if !isBak {
+			continue
+		}
+		if live, exists := existingByName[origName]; exists {
+			if strings.EqualFold(live.State, "running") {
+				if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(c.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
+					_ = resp.Body.Close()
+				}
+			}
+			continue
+		}
+		renResp, err := execTr.RequestDocker(ctx, http.MethodPost,
+			"/containers/"+url.PathEscape(c.ID)+"/rename?name="+url.QueryEscape(origName), nil, nil)
+		if err != nil {
+			continue
+		}
+		renOK := renResp.StatusCode >= 200 && renResp.StatusCode < 300
+		_ = renResp.Body.Close()
+		if !renOK {
+			continue
+		}
+		existingByName[origName] = c
+		if wasRunning && !strings.EqualFold(c.State, "running") {
+			if stResp, stErr := execTr.RequestDocker(ctx, http.MethodPost,
+				"/containers/"+url.PathEscape(c.ID)+"/start", nil, nil); stErr == nil && stResp != nil {
+				_ = stResp.Body.Close()
+			}
+		}
+	}
+	return nil
 }
 
 func isDKStoreBackupContainer(names []string, singleName string) bool {
@@ -420,7 +501,7 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 	wasRunning bool,
 	wantRunning bool,
 	ov *standaloneOverrides,
-) (newID string, commitCleanup func(), rollbackToOld func(), err error) {
+) (newID string, commitCleanup func(), rollbackToOld func() error, err error) {
 	rawName, _ := rawInspect["Name"].(string)
 	origName := strings.TrimPrefix(rawName, "/")
 	if origName == "" {
@@ -558,8 +639,13 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 		_ = resp.Body.Close()
 	}
 
-	// 2. 将旧容器临时改名，以便新容器沿用原名；若新容器创建、启动或健康核验失败可立即恢复旧容器
-	backupName := origName + "-dkstore-bak-" + strconv.FormatInt(time.Now().Unix()%10000, 10)
+	// 2. 将旧容器临时改名，以便新容器沿用原名；在后缀中编码更新前运行状态（r=运行中 / s=已停止），
+	// 即使本机或远端设备异常断电，恢复上线后也能按原状态精确还原。
+	stateTag := "s"
+	if wasRunning {
+		stateTag = "r"
+	}
+	backupName := origName + dkstoreBackupNameMarker + stateTag + "-" + strconv.FormatInt(time.Now().Unix()%10000, 10)
 	renResp, err := execTr.RequestDocker(ctx, http.MethodPost,
 		"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(backupName), nil, nil)
 	if err != nil {
@@ -574,30 +660,57 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 	}
 	_ = renResp.Body.Close()
 
-	restoreOld := func() {
+	restoreOld := func() error {
 		rctx, cancel := cleanupCtx()
 		defer cancel()
+		var errs []string
 		if r, e := execTr.RequestDocker(rctx, http.MethodPost,
-			"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(origName), nil, nil); e == nil {
+			"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(origName), nil, nil); e != nil {
+			errs = append(errs, "rename backup: "+e.Error())
+		} else {
+			if r.StatusCode >= 300 {
+				errs = append(errs, "rename backup: "+dockerHTTPErr(r.StatusCode, readBodyString(r.Body)))
+			}
 			_ = r.Body.Close()
 		}
 		if wasRunning {
 			if r, e := execTr.RequestDocker(rctx, http.MethodPost,
-				"/containers/"+url.PathEscape(oldID)+"/start", nil, nil); e == nil {
+				"/containers/"+url.PathEscape(oldID)+"/start", nil, nil); e != nil {
+				errs = append(errs, "start backup: "+e.Error())
+			} else {
+				if r.StatusCode >= 300 && r.StatusCode != http.StatusNotModified {
+					errs = append(errs, "start backup: "+dockerHTTPErr(r.StatusCode, readBodyString(r.Body)))
+				}
 				_ = r.Body.Close()
 			}
 		}
+		if len(errs) > 0 {
+			return errors.New(strings.Join(errs, "; "))
+		}
+		return nil
 	}
-	removeNew := func(id string) {
+	removeNew := func(id string) error {
 		if id == "" {
-			return
+			return nil
 		}
 		rctx, cancel := cleanupCtx()
 		defer cancel()
 		// 仅删除新容器本身，不带 v=1，避免误删沿用的卷
-		if r, e := execTr.RequestDocker(rctx, http.MethodDelete, "/containers/"+url.PathEscape(id)+"?force=1", nil, nil); e == nil {
-			_ = r.Body.Close()
+		r, e := execTr.RequestDocker(rctx, http.MethodDelete, "/containers/"+url.PathEscape(id)+"?force=1", nil, nil)
+		if e != nil {
+			return fmt.Errorf("remove new container: %w", e)
 		}
+		defer r.Body.Close()
+		if r.StatusCode >= 300 && r.StatusCode != http.StatusNotFound {
+			return fmt.Errorf("remove new container: %s", dockerHTTPErr(r.StatusCode, readBodyString(r.Body)))
+		}
+		return nil
+	}
+	withRollbackErr := func(base string, rbErr error) string {
+		if rbErr == nil {
+			return base
+		}
+		return base + " (rollback failed: " + rbErr.Error() + ")"
 	}
 
 	// 3. 创建新容器
@@ -607,14 +720,14 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 		map[string]string{"Content-Type": "application/json"},
 	)
 	if err != nil {
-		restoreOld()
-		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, err.Error())
+		rbErr := restoreOld()
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr(err.Error(), rbErr))
 	}
 	if crResp.StatusCode < 200 || crResp.StatusCode >= 300 {
 		msg := readBodyString(crResp.Body)
 		_ = crResp.Body.Close()
-		restoreOld()
-		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, dockerHTTPErr(crResp.StatusCode, msg))
+		rbErr := restoreOld()
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr(dockerHTTPErr(crResp.StatusCode, msg), rbErr))
 	}
 	var crRes struct {
 		ID string `json:"Id"`
@@ -642,16 +755,18 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 	if wantRunning {
 		stResp, err := execTr.RequestDocker(ctx, http.MethodPost, "/containers/"+url.PathEscape(newID)+"/start", nil, nil)
 		if err != nil {
-			removeNew(newID)
-			restoreOld()
-			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, err.Error())
+			rmErr := removeNew(newID)
+			rbErr := restoreOld()
+			combined := errors.Join(rmErr, rbErr)
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, withRollbackErr(err.Error(), combined))
 		}
 		if stResp.StatusCode >= 300 && stResp.StatusCode != http.StatusNotModified {
 			msg := readBodyString(stResp.Body)
 			_ = stResp.Body.Close()
-			removeNew(newID)
-			restoreOld()
-			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, dockerHTTPErr(stResp.StatusCode, msg))
+			rmErr := removeNew(newID)
+			rbErr := restoreOld()
+			combined := errors.Join(rmErr, rbErr)
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, withRollbackErr(dockerHTTPErr(stResp.StatusCode, msg), combined))
 		}
 		_ = stResp.Body.Close()
 	}
@@ -665,9 +780,10 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 		}
 		dcancel()
 	}
-	rollbackToOld = func() {
-		removeNew(createdID)
-		restoreOld()
+	rollbackToOld = func() error {
+		rmErr := removeNew(createdID)
+		rbErr := restoreOld()
+		return errors.Join(rmErr, rbErr)
 	}
 	return createdID, commitCleanup, rollbackToOld, nil
 }

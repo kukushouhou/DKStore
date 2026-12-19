@@ -692,6 +692,11 @@ type HostFileUploadAdapter interface {
 	WriteHostFile(ctx context.Context, filePath string, data []byte, mode uint32) error
 }
 
+// BackupContainerReconciler 是可选扩展接口：在目标主机无活跃更新任务时，清扫因异常中断遗留的 -dkstore-bak- 容器。
+type BackupContainerReconciler interface {
+	ReconcileBackupContainers(ctx context.Context) error
+}
+
 // HealthProbeLogEntry 描述 Docker State.Health.Log 中的单条探活执行记录。
 type HealthProbeLogEntry struct {
 	ExitCode int    `json:"ExitCode"`

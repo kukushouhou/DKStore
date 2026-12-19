@@ -86,6 +86,7 @@ func run() error {
 	ntfSvc.EnsureMigrated(ctx)
 	chkSvc := checker.New(log, st, hostReg, invSvc, regCli, ignSvc, ntfSvc)
 	upSvc := updater.New(log, st, hostReg, invSvc, regCli)
+	invSvc.SetBusyChecker(upSvc.HasActiveJobsForHost)
 	upSvc.SetCipher(box)
 	upSvc.EnsureMigrated(ctx)
 	if repairedKeys := upSvc.RepairedServiceKeys(); len(repairedKeys) > 0 {

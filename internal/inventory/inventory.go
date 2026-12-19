@@ -16,13 +16,19 @@ import (
 
 // Service 管理应用与服务的持久化库存。
 type Service struct {
-	st    *store.Store
-	hosts *host.Registry
+	st         *store.Store
+	hosts      *host.Registry
+	isHostBusy func(hostID string) bool
 }
 
 // New 创建 Inventory 服务。
 func New(st *store.Store, hosts *host.Registry) *Service {
 	return &Service{st: st, hosts: hosts}
+}
+
+// SetBusyChecker 注入主机忙碌检测回调，用于在主机无活跃更新任务时安全清扫异常中断残留的临时备份容器。
+func (s *Service) SetBusyChecker(fn func(hostID string) bool) {
+	s.isHostBusy = fn
 }
 
 // SyncHost 连接单台主机，执行发现并将结果 upsert 到 app / service 表。
@@ -47,6 +53,9 @@ func (s *Service) SyncHost(ctx context.Context, hostID string) ([]platform.App, 
 	if err != nil {
 		markFail(err)
 		return nil, nil, err
+	}
+	if rec, ok := ad.(platform.BackupContainerReconciler); ok && (s.isHostBusy == nil || !s.isHostBusy(hostID)) {
+		_ = rec.ReconcileBackupContainers(ctx)
 	}
 	apps, err := ad.ListApps(ctx)
 	if err != nil {

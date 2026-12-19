@@ -326,7 +326,8 @@ func (a *Adapter) UpdateService(
 		}
 	}
 
-	var commitEngineCleanup, rollbackEngineOld func()
+	var commitEngineCleanup func()
+	var rollbackEngineOld func() error
 	if !usedComposeCLI {
 		var newCID string
 		var err error
@@ -352,13 +353,18 @@ func (a *Adapter) UpdateService(
 	})
 	res, err := a.verifyUpdatedService(ctx, req, newImageID, newRepoDigest, wantRunning)
 	if err != nil {
+		detail := i18n.DetailOf(err)
 		if rollbackEngineOld != nil {
-			rollbackEngineOld()
-			addLog("verify failed, rolled back to previous backup container %s", shortID(targetContainerID))
+			if rbErr := rollbackEngineOld(); rbErr != nil {
+				addLog("verify failed, rollback to previous backup container %s FAILED: %v", shortID(targetContainerID), rbErr)
+				detail = detail + " (rollback failed: " + rbErr.Error() + ")"
+			} else {
+				addLog("verify failed, rolled back to previous backup container %s", shortID(targetContainerID))
+			}
 		}
 		return nil, &platform.UpdateError{
 			Code:    "verify_failed",
-			Message: restoreComposeAndService(i18n.DetailOf(err), usedComposeCLI, newImageID),
+			Message: restoreComposeAndService(detail, usedComposeCLI, newImageID),
 		}
 	}
 	if commitEngineCleanup != nil {

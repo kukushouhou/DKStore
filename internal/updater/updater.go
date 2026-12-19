@@ -391,6 +391,25 @@ func (s *Service) HasActiveJobs() bool {
 	return len(s.activeJobs) > 0
 }
 
+// HasActiveJobsForHost 返回指定主机当前是否存在正在排队或执行中的更新任务。
+func (s *Service) HasActiveJobsForHost(hostID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if hostID == "" {
+		return len(s.activeJobs) > 0
+	}
+	prefix := hostID + ":"
+	for svcKey, j := range s.activeJobs {
+		if j.HostID == hostID || strings.HasPrefix(svcKey, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) recoverInterruptedJobs() {
 	if s.st == nil {
 		return

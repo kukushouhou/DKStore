@@ -259,11 +259,16 @@ func (a *Adapter) UpdateStandaloneConfig(
 	})
 	res, err := a.verifyUpdatedService(ctx, upReq, newImageID, newRepoDigest, wantRunning)
 	if err != nil {
+		detail := i18n.DetailOf(err)
 		if rollbackOld != nil {
-			rollbackOld()
-			addLog("verify failed, rolled back standalone container to %s", shortID(targetContainerID))
+			if rbErr := rollbackOld(); rbErr != nil {
+				addLog("verify failed, rollback standalone container to %s FAILED: %v", shortID(targetContainerID), rbErr)
+				detail = detail + " (rollback failed: " + rbErr.Error() + ")"
+			} else {
+				addLog("verify failed, rolled back standalone container to %s", shortID(targetContainerID))
+			}
 		}
-		return nil, &platform.UpdateError{Code: "verify_failed", Message: i18n.DetailOf(err)}
+		return nil, &platform.UpdateError{Code: "verify_failed", Message: detail}
 	}
 	if commitCleanup != nil {
 		commitCleanup()
