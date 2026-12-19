@@ -8,7 +8,8 @@ Type=simple
 ExecStart=/usr/local/bin/dkstore --listen :8090 --data /var/lib/dkstore
 Restart=on-failure
 RestartSec=5
-WorkingDirectory=/var/lib/dkstore
+StateDirectory=dkstore
+WorkingDirectory=-/var/lib/dkstore
 
 [Install]
 WantedBy=multi-user.target

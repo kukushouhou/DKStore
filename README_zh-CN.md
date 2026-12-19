@@ -138,3 +138,10 @@ go vet ./... && go test ./...
 go run ./tools/build_release.go -version "v1.0.0"
 ```
 
+---
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](./LICENSE) 开源。
+
+

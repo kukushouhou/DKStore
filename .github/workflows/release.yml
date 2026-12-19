@@ -58,13 +58,21 @@ jobs:
           fi
 
           # Avoid duplicate run if tag already exists and triggered via main branch push
+          # Allow re-runs (GITHUB_RUN_ATTEMPT > 1) when the existing tag already points to this exact commit
           if [[ "${NEED_TAG}" == "true" ]] && git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "refs/tags/${VERSION}")"
             if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-              echo "Tag ${VERSION} already exists; skipping branch-triggered duplicate release."
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              exit 0
+              if [[ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 && "${TAG_SHA}" == "${GITHUB_SHA}" ]]; then
+                echo "Tag ${VERSION} already points to ${GITHUB_SHA} on re-run attempt ${GITHUB_RUN_ATTEMPT}; continuing release."
+                NEED_TAG="false"
+              else
+                echo "Tag ${VERSION} already exists; skipping branch-triggered duplicate release."
+                echo "should_release=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              NEED_TAG="false"
             fi
-            NEED_TAG="false"
           fi
 
           IS_PRE="false"
@@ -101,16 +109,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Create and push Git tag when triggered by release commit or manual dispatch
-        if: needs.detect.outputs.need_tag == 'true'
-        env:
-          TAG_NAME: ${{ needs.detect.outputs.version }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${TAG_NAME}" "${GITHUB_SHA}" -m "Release ${TAG_NAME}"
-          git push origin "${TAG_NAME}"
-
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -140,6 +138,25 @@ jobs:
       - name: Extract bilingual release notes from CHANGELOG.md
         run: |
           go run ./tools/release_notes.go -version "${{ needs.detect.outputs.version }}" -out dist/RELEASE_NOTES.md
+
+      - name: Create and push Git tag after build & tests pass
+        if: needs.detect.outputs.need_tag == 'true'
+        env:
+          TAG_NAME: ${{ needs.detect.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null; then
+            TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG_NAME}")"
+            if [[ "${TAG_SHA}" == "${GITHUB_SHA}" ]]; then
+              echo "Tag ${TAG_NAME} already points to ${GITHUB_SHA}; skipping tag creation."
+              exit 0
+            fi
+            echo "Tag ${TAG_NAME} already exists and points to ${TAG_SHA} (expected ${GITHUB_SHA})." >&2
+            exit 1
+          fi
+          git tag -a "${TAG_NAME}" "${GITHUB_SHA}" -m "Release ${TAG_NAME}"
+          git push origin "${TAG_NAME}"
 
       - name: Publish GitHub Release & upload packages
         uses: softprops/action-gh-release@v2
