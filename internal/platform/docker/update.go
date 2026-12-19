@@ -31,6 +31,33 @@ func (a *Adapter) HasLocalImage(ctx context.Context, imageIDOrRef string) bool {
 	return a.getJSON(ctx, "/images/"+url.PathEscape(imageIDOrRef)+"/json", &ii) == nil && ii.ID != ""
 }
 
+// retagLocalImage 将目标主机本地镜像（按 ImageID）重新打标回指定 repo:tag（不支持 @sha256: 摘要引用）。
+func (a *Adapter) retagLocalImage(ctx context.Context, execTr transport.ExecutableTransport, imageID, targetRef string) error {
+	if strings.TrimSpace(imageID) == "" || strings.TrimSpace(targetRef) == "" || strings.Contains(targetRef, "@sha256:") {
+		return nil
+	}
+	repo, tag := splitPullImageAndTag(targetRef)
+	if repo == "" {
+		return nil
+	}
+	if tag == "" {
+		tag = "latest"
+	}
+	q := url.Values{}
+	q.Set("repo", repo)
+	q.Set("tag", tag)
+	tagPath := fmt.Sprintf("/images/%s/tag?%s", url.PathEscape(imageID), q.Encode())
+	resp, err := execTr.RequestDocker(ctx, http.MethodPost, tagPath, nil, nil)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("docker tag HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // UpdateService 执行单服务镜像拉取、冲突检测、按原配置重建与状态核验（立项文档 §7 / §8 / §9）。
 // 返回的 UpdateError.Message 为 i18n.EngineDetail 编码，由上层按请求语言渲染（审计 I1）。
 func (a *Adapter) UpdateService(
@@ -125,31 +152,66 @@ func (a *Adapter) UpdateService(
 		}
 	}
 
-	// restoreCompose 在 Compose 文件或 .env 已改写、但后续重建或校验失败时写回原内容（审计 M5），返回附带回写结果的错误详情。
-	restoreCompose := func(detail string) string {
-		if !composeRewritten && !svcEnvRewritten {
-			return detail
-		}
+	// restoreComposeAndService 在 Compose 文件或 .env 已改写、或 Compose 重建/校验失败时写回原配置，
+	// 并在需要时按原配置与原运行状态重新执行 docker compose 恢复服务。
+	restoreComposeAndService := func(detail string, rebuildService bool, pulledImageID string) string {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
 		defer cancel()
+
+		filesRestored := false
 		if svcEnvRewritten && svcEnvPath != "" {
 			if svcEnvExisted {
-				_ = a.WriteHostFile(rctx, svcEnvPath, svcOrigEnvBytes, 0o600)
+				if err := a.WriteHostFile(rctx, svcEnvPath, svcOrigEnvBytes, 0o600); err != nil {
+					addLog("restore env file %s failed: %v", svcEnvPath, err)
+					return i18n.EngineDetail(i18n.MsgDockerComposeRestoreErr, detail, err.Error())
+				}
 			} else if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
 				_ = cleanTr.RemoveHostPaths(rctx, []string{svcEnvPath})
 			}
 			svcEnvRewritten = false
+			filesRestored = true
 		}
-		if !composeRewritten {
+		if composeRewritten {
+			if err := execTr.WriteFileAtomic(rctx, composePath, composeBytes, writtenSHA); err != nil {
+				addLog("restore compose file %s failed: %v", composePath, err)
+				return i18n.EngineDetail(i18n.MsgDockerComposeRestoreErr, detail, err.Error())
+			}
+			composeRewritten = false
+			filesRestored = true
+			addLog("restored original compose file %s", composePath)
+		}
+
+		retagRestored := false
+		if rebuildService && composePath != "" && req.Project != nil {
+			// 若为浮动标签（如 :latest）更新，拉取阶段已覆盖本地标签，先将旧镜像重新打回原标签再重建
+			if req.OldImageRef != "" && req.OldImageRef == req.TargetImageRef &&
+				curImageID != "" && curImageID != pulledImageID {
+				if err := a.retagLocalImage(rctx, execTr, curImageID, req.OldImageRef); err != nil {
+					addLog("retag previous image %s -> %s skipped/failed: %v", shortID(curImageID), req.OldImageRef, err)
+				} else {
+					retagRestored = true
+					addLog("retagged previous image %s -> %s for compose rollback", shortID(curImageID), req.OldImageRef)
+				}
+			}
+			if _, rbErr := execTr.ExecComposeService(
+				rctx,
+				req.Project.WorkingDir,
+				req.Project.ConfigFiles,
+				req.Project.EnvFiles,
+				req.Project.Name,
+				req.ServiceName,
+				wasRunning,
+			); rbErr != nil {
+				addLog("restore compose service %s failed: %v", req.ServiceName, rbErr)
+				return i18n.EngineDetail(i18n.MsgDockerComposeRebuildErr, detail, rbErr.Error())
+			}
+			addLog("restored compose service %s (wasRunning=%v)", req.ServiceName, wasRunning)
+		}
+
+		if filesRestored || retagRestored {
 			return i18n.EngineDetail(i18n.MsgDockerComposeRestored, detail)
 		}
-		if err := execTr.WriteFileAtomic(rctx, composePath, composeBytes, writtenSHA); err != nil {
-			addLog("restore compose file %s failed: %v", composePath, err)
-			return i18n.EngineDetail(i18n.MsgDockerComposeRestoreErr, detail, err.Error())
-		}
-		composeRewritten = false
-		addLog("restored original compose file %s", composePath)
-		return i18n.EngineDetail(i18n.MsgDockerComposeRestored, detail)
+		return detail
 	}
 
 	// 2. 拉取目标镜像并流式解析分层进度（立项文档 §7.1 / §7.3 / A04 / 附录 E.1）
@@ -253,8 +315,14 @@ func (a *Adapter) UpdateService(
 			if out != "" {
 				addLog("docker compose output: %s", out)
 			}
+		} else if errors.Is(cErr, transport.ErrComposeUnavailable) {
+			addLog("docker compose cli unavailable, fallback to engine api (%v)", cErr)
 		} else {
-			addLog("docker compose cli fallback to engine api (%v)", cErr)
+			addLog("docker compose service recreate failed: %v", cErr)
+			return nil, &platform.UpdateError{
+				Code:    "recreate_failed",
+				Message: restoreComposeAndService(i18n.DetailOf(cErr), true, newImageID),
+			}
 		}
 	}
 
@@ -264,7 +332,7 @@ func (a *Adapter) UpdateService(
 		var err error
 		newCID, commitEngineCleanup, rollbackEngineOld, err = a.recreateContainerViaEngineDeferred(ctx, execTr, targetContainerID, rawInspect, req.TargetImageRef, wasRunning, wantRunning, nil)
 		if err != nil {
-			return nil, &platform.UpdateError{Code: "recreate_failed", Message: restoreCompose(i18n.DetailOf(err))}
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: restoreComposeAndService(i18n.DetailOf(err), false, newImageID)}
 		}
 		addLog("recreated container via Engine API: %s", shortID(newCID))
 		emit(platform.PullProgress{
@@ -288,7 +356,10 @@ func (a *Adapter) UpdateService(
 			rollbackEngineOld()
 			addLog("verify failed, rolled back to previous backup container %s", shortID(targetContainerID))
 		}
-		return nil, &platform.UpdateError{Code: "verify_failed", Message: restoreCompose(i18n.DetailOf(err))}
+		return nil, &platform.UpdateError{
+			Code:    "verify_failed",
+			Message: restoreComposeAndService(i18n.DetailOf(err), usedComposeCLI, newImageID),
+		}
 	}
 	if commitEngineCleanup != nil {
 		commitEngineCleanup()

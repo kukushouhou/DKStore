@@ -87,6 +87,7 @@ func TestUpdateProjectCompose_RestoresOriginalOnFailure(t *testing.T) {
 type fakeExecTransport struct {
 	doHandler          func(path string) (*http.Response, error)
 	reqHandler         func(method, path string, body []byte) (*http.Response, error)
+	composeSvcHandler  func(workDir, projectName, serviceName string, startContainer bool) (string, error)
 	composeProjHandler func(workDir string, pullAndRemoveOrphans bool) (string, error)
 	files              map[string][]byte
 }
@@ -119,7 +120,10 @@ func (f *fakeExecTransport) WriteFileAtomic(_ context.Context, path string, cont
 	f.files[path] = content
 	return nil
 }
-func (f *fakeExecTransport) ExecComposeService(_ context.Context, _ string, _, _ []string, _, _ string, _ bool) (string, error) {
+func (f *fakeExecTransport) ExecComposeService(_ context.Context, workDir string, _, _ []string, projectName, serviceName string, startContainer bool) (string, error) {
+	if f.composeSvcHandler != nil {
+		return f.composeSvcHandler(workDir, projectName, serviceName, startContainer)
+	}
 	return "compose ok", nil
 }
 func (f *fakeExecTransport) ExecComposeProject(_ context.Context, workDir string, _, _ []string, _ string, pullAndRemoveOrphans bool) (string, error) {
@@ -1091,5 +1095,302 @@ func TestExtractDockerVolumes_SkipsTmpfsAndRebuiltAnonymousHexVolumes(t *testing
 	}
 	if got[1].HostPath != "/volume1/docker/redis/conf" || got[1].ContainerPath != "/etc/redis" || got[1].Mode != "rw" {
 		t.Fatalf("unexpected bind volume entry: %+v", got[1])
+	}
+}
+
+func TestUpdateService_ComposeExecFailureRestoresYAMLAndRebuildsWithoutEngineFallback(t *testing.T) {
+	origYAML := "services:\n  web:\n    image: nginx:1.26.0\n"
+	composePath := "/opt/app/compose.yaml"
+	var composeCalls []string
+	var engineMutated bool
+
+	tr := &fakeExecTransport{
+		files: map[string][]byte{composePath: []byte(origYAML)},
+		doHandler: func(path string) (*http.Response, error) {
+			switch {
+			case strings.HasPrefix(path, "/containers/json"):
+				return jsonHTTPResp(200, []map[string]any{{
+					"Id":    "old-cid-1234567890",
+					"Names": []string{"/app-web-1"},
+					"Image": "nginx:1.26.0",
+					"State": "running",
+					"Labels": map[string]string{
+						"com.docker.compose.project": "app",
+						"com.docker.compose.service": "web",
+					},
+				}}), nil
+			case strings.HasPrefix(path, "/containers/old-cid-1234567890/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":    "old-cid-1234567890",
+					"Name":  "/app-web-1",
+					"Image": "sha256:oldimg111111",
+					"State": map[string]any{"Running": true, "Status": "running"},
+					"Config": map[string]any{
+						"Image": "nginx:1.26.0",
+					},
+					"HostConfig": map[string]any{},
+				}), nil
+			case strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":          "sha256:newimg222222",
+					"RepoDigests": []string{"nginx@sha256:222222"},
+				}), nil
+			default:
+				return jsonHTTPResp(404, map[string]string{"message": "not found"}), nil
+			}
+		},
+		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+			if strings.HasPrefix(path, "/images/create") {
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"status":"Status: Downloaded newer image for nginx:1.27.0"}` + "\n")),
+				}, nil
+			}
+			if strings.Contains(path, "/containers/") {
+				engineMutated = true
+			}
+			return jsonHTTPResp(200, map[string]any{}), nil
+		},
+		composeSvcHandler: func(_, _, svc string, start bool) (string, error) {
+			composeCalls = append(composeCalls, svc+":"+string(trFileImage(origYAML)))
+			if len(composeCalls) == 1 {
+				return "port already allocated", errors.New("exit status 1")
+			}
+			if !start {
+				t.Fatalf("expected rollback compose up to preserve wasRunning=true")
+			}
+			return "restored", nil
+		},
+	}
+
+	ad := New("h1", tr)
+	_, err := ad.UpdateService(context.Background(), platform.UpdateRequest{
+		AppName:        "app",
+		Source:         platform.SourceCompose,
+		ServiceName:    "web",
+		OldImageRef:    "nginx:1.26.0",
+		TargetImageRef: "nginx:1.27.0",
+		Project: &platform.ProjectInfo{
+			Name:        "app",
+			WorkingDir:  "/opt/app",
+			ConfigFiles: []string{"compose.yaml"},
+		},
+	}, nil)
+	if err == nil {
+		t.Fatal("expected error when compose exec fails")
+	}
+	if engineMutated {
+		t.Fatal("compose execution failure must NOT fall back to Engine API container mutation")
+	}
+	if len(composeCalls) != 2 {
+		t.Fatalf("expected 2 compose calls (initial + rollback), got %d", len(composeCalls))
+	}
+	if string(tr.files[composePath]) != origYAML {
+		t.Fatalf("expected compose.yaml to be restored, got:\n%s", string(tr.files[composePath]))
+	}
+	if !strings.Contains(err.Error(), "docker.compose_restored") {
+		t.Fatalf("expected compose_restored error detail, got: %v", err)
+	}
+}
+
+func trFileImage(s string) string { return strings.TrimSpace(s) }
+
+func TestUpdateService_ComposeVerifyFailureRollsBackFloatingTag(t *testing.T) {
+	origYAML := "services:\n  web:\n    image: nginx:latest\n"
+	composePath := "/opt/app/compose.yaml"
+	var composeCalls int
+	var retagPath string
+
+	tr := &fakeExecTransport{
+		files: map[string][]byte{composePath: []byte(origYAML)},
+		doHandler: func(path string) (*http.Response, error) {
+			switch {
+			case strings.HasPrefix(path, "/containers/json"):
+				// First call is findTargetContainer (running old image); subsequent calls are verifyUpdatedService (unhealthy new container).
+				if composeCalls == 0 {
+					return jsonHTTPResp(200, []map[string]any{{
+						"Id":    "old-cid-1234567890",
+						"Names": []string{"/app-web-1"},
+						"Image": "nginx:latest",
+						"State": "running",
+						"Labels": map[string]string{
+							"com.docker.compose.project": "app",
+							"com.docker.compose.service": "web",
+						},
+					}}), nil
+				}
+				return jsonHTTPResp(200, []map[string]any{{
+					"Id":    "new-cid-9876543210",
+					"Names": []string{"/app-web-1"},
+					"Image": "nginx:latest",
+					"State": "exited",
+					"Labels": map[string]string{
+						"com.docker.compose.project": "app",
+						"com.docker.compose.service": "web",
+					},
+				}}), nil
+			case strings.HasPrefix(path, "/containers/old-cid-1234567890/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":         "old-cid-1234567890",
+					"Name":       "/app-web-1",
+					"Image":      "sha256:oldimg111111",
+					"State":      map[string]any{"Running": true, "Status": "running"},
+					"Config":     map[string]any{"Image": "nginx:latest"},
+					"HostConfig": map[string]any{},
+				}), nil
+			case strings.HasPrefix(path, "/containers/new-cid-9876543210/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":     "new-cid-9876543210",
+					"Name":   "/app-web-1",
+					"Image":  "sha256:newimg222222",
+					"State":  map[string]any{"Running": false, "Status": "exited", "ExitCode": 1},
+					"Config": map[string]any{"Image": "nginx:latest"},
+				}), nil
+			case strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":          "sha256:newimg222222",
+					"RepoDigests": []string{"nginx@sha256:222222"},
+				}), nil
+			default:
+				return jsonHTTPResp(404, map[string]string{"message": "not found"}), nil
+			}
+		},
+		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+			if strings.HasPrefix(path, "/images/create") {
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"status":"Status: Downloaded newer image for nginx:latest"}` + "\n")),
+				}, nil
+			}
+			if method == http.MethodPost && strings.Contains(path, "/tag?") {
+				retagPath = path
+			}
+			return jsonHTTPResp(200, map[string]any{}), nil
+		},
+		composeSvcHandler: func(_, _, _ string, start bool) (string, error) {
+			composeCalls++
+			if composeCalls == 2 && !start {
+				t.Fatalf("expected rollback compose call to start restored service")
+			}
+			return "ok", nil
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ad := New("h1", tr)
+	_, err := ad.UpdateService(ctx, platform.UpdateRequest{
+		AppName:        "app",
+		Source:         platform.SourceCompose,
+		ServiceName:    "web",
+		OldImageRef:    "nginx:latest",
+		TargetImageRef: "nginx:latest",
+		Project: &platform.ProjectInfo{
+			Name:        "app",
+			WorkingDir:  "/opt/app",
+			ConfigFiles: []string{"compose.yaml"},
+		},
+	}, nil)
+	if err == nil {
+		t.Fatal("expected verify error when updated container exited")
+	}
+	if composeCalls != 2 {
+		t.Fatalf("expected 2 compose calls (update + rollback), got %d", composeCalls)
+	}
+	if !strings.Contains(retagPath, "sha256:oldimg111111/tag?") || !strings.Contains(retagPath, "repo=nginx") || !strings.Contains(retagPath, "tag=latest") {
+		t.Fatalf("expected floating tag rollback to retag previous image, got path: %q", retagPath)
+	}
+}
+
+func TestUpdateService_ComposeUnavailableFallsBackToEngineAPI(t *testing.T) {
+	origYAML := "services:\n  web:\n    image: nginx:1.26.0\n"
+	composePath := "/opt/app/compose.yaml"
+	var composeCalls int
+	var engineCreated bool
+
+	tr := &fakeExecTransport{
+		files: map[string][]byte{composePath: []byte(origYAML)},
+		doHandler: func(path string) (*http.Response, error) {
+			switch {
+			case strings.HasPrefix(path, "/containers/json"):
+				id := "old-cid-1234567890"
+				img := "nginx:1.26.0"
+				if engineCreated {
+					id = "new-cid-9876543210"
+					img = "nginx:1.27.0"
+				}
+				return jsonHTTPResp(200, []map[string]any{{
+					"Id":    id,
+					"Names": []string{"/app-web-1"},
+					"Image": img,
+					"State": "running",
+					"Labels": map[string]string{
+						"com.docker.compose.project": "app",
+						"com.docker.compose.service": "web",
+					},
+				}}), nil
+			case strings.HasPrefix(path, "/containers/old-cid-1234567890/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":         "old-cid-1234567890",
+					"Name":       "/app-web-1",
+					"Image":      "sha256:oldimg111111",
+					"State":      map[string]any{"Running": true, "Status": "running"},
+					"Config":     map[string]any{"Image": "nginx:1.26.0"},
+					"HostConfig": map[string]any{},
+				}), nil
+			case strings.HasPrefix(path, "/containers/new-cid-9876543210/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":     "new-cid-9876543210",
+					"Name":   "/app-web-1",
+					"Image":  "sha256:newimg222222",
+					"State":  map[string]any{"Running": true, "Status": "running"},
+					"Config": map[string]any{"Image": "nginx:1.27.0"},
+				}), nil
+			case strings.HasPrefix(path, "/images/") && strings.HasSuffix(path, "/json"):
+				return jsonHTTPResp(200, map[string]any{
+					"Id":          "sha256:newimg222222",
+					"RepoDigests": []string{"nginx@sha256:222222"},
+				}), nil
+			default:
+				return jsonHTTPResp(404, map[string]string{"message": "not found"}), nil
+			}
+		},
+		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+			if strings.HasPrefix(path, "/images/create") {
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"status":"Status: Downloaded newer image for nginx:1.27.0"}` + "\n")),
+				}, nil
+			}
+			if method == http.MethodPost && strings.HasPrefix(path, "/containers/create") {
+				engineCreated = true
+				return jsonHTTPResp(201, map[string]any{"Id": "new-cid-9876543210"}), nil
+			}
+			return jsonHTTPResp(204, nil), nil
+		},
+		composeSvcHandler: func(_, _, _ string, _ bool) (string, error) {
+			composeCalls++
+			return "", transport.ErrComposeUnavailable
+		},
+	}
+
+	ad := New("h1", tr)
+	res, err := ad.UpdateService(context.Background(), platform.UpdateRequest{
+		AppName:        "app",
+		Source:         platform.SourceCompose,
+		ServiceName:    "web",
+		OldImageRef:    "nginx:1.26.0",
+		TargetImageRef: "nginx:1.27.0",
+		Project: &platform.ProjectInfo{
+			Name:        "app",
+			WorkingDir:  "/opt/app",
+			ConfigFiles: []string{"compose.yaml"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("expected fallback to Engine API to succeed, got: %v", err)
+	}
+	if composeCalls != 1 || !engineCreated || res.NewContainerID != "new-cid-9876543210" {
+		t.Fatalf("unexpected fallback outcome: composeCalls=%d engineCreated=%v res=%+v", composeCalls, engineCreated, res)
 	}
 }

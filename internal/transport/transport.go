@@ -42,6 +42,9 @@ const (
 // ErrFileConflict 表示目标文件在更新执行前已被外部修改。
 var ErrFileConflict = errors.New("external file conflict")
 
+// ErrComposeUnavailable 表示目标主机未安装 docker compose / docker-compose CLI，可安全降级到 Engine API。
+var ErrComposeUnavailable = errors.New("docker compose cli unavailable")
+
 // Transport 封装到一台目标主机的基础连接。
 type Transport interface {
 	// Mode 返回实际生效的传输模式。
@@ -255,11 +258,13 @@ func (l *LocalTransport) ExecComposeServiceStream(ctx context.Context, workDir s
 		c.Env = env
 		return c
 	}
-	// 仅当 docker compose 插件不存在时才回退 docker-compose；真实执行失败不重复执行（审计 L4）
+	// 仅当 docker compose 插件不存在时才回退 docker-compose；两者均不可用时返回 ErrComposeUnavailable 供上层安全降级（审计 L4）
 	name, cmdArgs := "docker", append([]string{"compose"}, args...)
 	if err := newCmd("docker", "compose", "version").Run(); err != nil {
 		if _, lerr := exec.LookPath("docker-compose"); lerr == nil {
 			name, cmdArgs = "docker-compose", args
+		} else {
+			return "", fmt.Errorf("%w: %v", ErrComposeUnavailable, err)
 		}
 	}
 	cmd := newCmd(name, cmdArgs...)
@@ -885,10 +890,15 @@ func (t *SSHTransport) ExecComposeServiceStream(ctx context.Context, workDir str
 	}
 	args := buildComposeArgs(workDir, configFiles, envFiles, projectName, serviceName, startContainer)
 	out, err := t.runPrivilegedCmdStream(ctx, "sh -c "+shellQuote(composeShellScript(workDir, args)), nil, onChunk)
+	outStr := strings.TrimSpace(string(out))
 	if err != nil {
-		return strings.TrimSpace(string(out)), fmt.Errorf("remote docker compose: %w (%s)", err, strings.TrimSpace(string(out)))
+		var exitErr *ssh.ExitError
+		if (errors.As(err, &exitErr) && exitErr.ExitStatus() == 127) || strings.Contains(outStr, "docker compose: command not found") {
+			return outStr, fmt.Errorf("%w: remote docker compose: %v (%s)", ErrComposeUnavailable, err, outStr)
+		}
+		return outStr, fmt.Errorf("remote docker compose: %w (%s)", err, outStr)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return outStr, nil
 }
 
 func (t *SSHTransport) ExecComposeProject(ctx context.Context, workDir string, configFiles, envFiles []string, projectName string, pullAndRemoveOrphans bool) (string, error) {
