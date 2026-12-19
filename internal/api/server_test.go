@@ -3,10 +3,13 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -459,9 +462,58 @@ func TestCSRFAndSecurityHeadersAndRateLimiting(t *testing.T) {
 		t.Fatalf("expected X-Content-Type-Options=nosniff, got %q", nosniff)
 	}
 
-	// 7. Login brute-force rate limit triggers 429 per client IP and cannot be bypassed via spoofed X-Real-IP from LAN
+	// 7. Login progressive PoW challenge + brute-force rate limit per client IP (cannot be bypassed via spoofed X-Real-IP from LAN)
+	solveTestPow := func(chal string, diff int) string {
+		if diff <= 0 {
+			return ""
+		}
+		for n := 0; ; n++ {
+			cand := strconv.FormatInt(int64(n), 36)
+			if hasLeadingZeroBits(sha256.Sum256([]byte(chal+":"+cand)), diff) {
+				return cand
+			}
+		}
+	}
+	fetchChallenge := func(remoteAddr, spoofIP string) (string, int) {
+		chReq := httptest.NewRequest(http.MethodGet, "http://192.168.31.8:8090/api/v1/auth/challenge", nil)
+		chReq.RemoteAddr = remoteAddr
+		if spoofIP != "" {
+			chReq.Header.Set("X-Real-IP", spoofIP)
+		}
+		chRec := httptest.NewRecorder()
+		srv.ServeHTTP(chRec, chReq)
+		if chRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on /auth/challenge, got %d", chRec.Code)
+		}
+		var out struct {
+			Challenge  string `json:"challenge"`
+			Difficulty int    `json:"difficulty"`
+		}
+		if err := json.Unmarshal(chRec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode challenge: %v", err)
+		}
+		return out.Challenge, out.Difficulty
+	}
+
 	for i := 0; i < 8; i++ {
-		badLogin := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"wrong"}`))
+		chal, diff := fetchChallenge("192.168.31.50:54321", fmt.Sprintf("10.0.0.%d", i+1))
+		wantDiff := loginChallengeDifficulty(i)
+		if diff != wantDiff {
+			t.Fatalf("attempt %d: expected challenge difficulty %d, got %d", i+1, wantDiff, diff)
+		}
+		if i == 1 {
+			// After first failure, missing challenge/nonce must be rejected with 429
+			noPow := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"wrong"}`))
+			noPow.RemoteAddr = "192.168.31.50:54321"
+			noPowRec := httptest.NewRecorder()
+			srv.ServeHTTP(noPowRec, noPow)
+			if noPowRec.Code != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 when challenge/nonce omitted after prior failure, got %d", noPowRec.Code)
+			}
+		}
+		nonce := solveTestPow(chal, diff)
+		payload := fmt.Sprintf(`{"password":"wrong","challenge":%q,"nonce":%q}`, chal, nonce)
+		badLogin := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(payload))
 		badLogin.RemoteAddr = "192.168.31.50:54321"
 		badLogin.Header.Set("X-Real-IP", fmt.Sprintf("10.0.0.%d", i+1))
 		rec := httptest.NewRecorder()
@@ -469,6 +521,19 @@ func TestCSRFAndSecurityHeadersAndRateLimiting(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
 		}
+		if i == 1 {
+			// Replaying the same consumed challenge must be rejected with 429
+			replay := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(payload))
+			replay.RemoteAddr = "192.168.31.50:54321"
+			replayRec := httptest.NewRecorder()
+			srv.ServeHTTP(replayRec, replay)
+			if replayRec.Code != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 on replayed challenge, got %d", replayRec.Code)
+			}
+		}
+	}
+	if _, maxDiff := fetchChallenge("192.168.31.50:54399", "10.0.0.250"); maxDiff != 16 {
+		t.Fatalf("expected capped difficulty 16 after 8 failures, got %d", maxDiff)
 	}
 	blockedLogin := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"password123"}`))
 	blockedLogin.RemoteAddr = "192.168.31.50:54399"
@@ -479,7 +544,10 @@ func TestCSRFAndSecurityHeadersAndRateLimiting(t *testing.T) {
 		t.Fatalf("expected 429 after 8 failed logins from 192.168.31.50 despite spoofed X-Real-IP, got %d", blockedRec.Code)
 	}
 
-	// Another client IP on LAN is unaffected
+	// Another client IP on LAN is unaffected and starts at difficulty 0
+	if _, otherDiff := fetchChallenge("192.168.31.51:51000", ""); otherDiff != 0 {
+		t.Fatalf("expected 0 difficulty for fresh LAN IP, got %d", otherDiff)
+	}
 	otherClientLogin := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"password123"}`))
 	otherClientLogin.RemoteAddr = "192.168.31.51:51000"
 	otherRec := httptest.NewRecorder()

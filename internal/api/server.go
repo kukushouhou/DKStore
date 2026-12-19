@@ -2,6 +2,9 @@
 package api
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,14 +54,22 @@ type Deps struct {
 type Server struct {
 	d Deps
 
-	loginLimitMu sync.Mutex
-	loginFails   map[string]loginFailRecord
+	loginLimitMu    sync.Mutex
+	loginFails      map[string]loginFailRecord
+	loginInFlight   map[string]bool
+	loginChallenges map[string]loginChallengeRecord
 }
 
 type loginFailRecord struct {
 	fails        int
 	blockedUntil time.Time
 	lastFailAt   time.Time
+}
+
+type loginChallengeRecord struct {
+	clientKey  string
+	difficulty int
+	expiresAt  time.Time
 }
 
 // New 创建 API 服务。
@@ -79,7 +90,12 @@ func New(d Deps) *Server {
 			})
 		}
 	}
-	return &Server{d: d, loginFails: make(map[string]loginFailRecord)}
+	return &Server{
+		d:               d,
+		loginFails:      make(map[string]loginFailRecord),
+		loginInFlight:   make(map[string]bool),
+		loginChallenges: make(map[string]loginChallengeRecord),
+	}
 }
 
 // Handler 返回根 http.Handler。
@@ -89,6 +105,7 @@ func (s *Server) Handler() http.Handler {
 	// 无需登录的公开端点
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("GET /api/v1/auth/challenge", s.handleLoginChallenge)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)
@@ -285,6 +302,78 @@ func clientAttemptKey(r *http.Request) string {
 	return "local"
 }
 
+// loginChallengeDifficulty 按近期连续失败次数阶梯递增工作量挑战难度（bit 前导零）：
+// 0 次失败免算（0），1..7 次逐级 9..15 bit，8 次及以上封顶 16 bit（常规旧手机 1 秒内可算完）。
+func loginChallengeDifficulty(fails int) int {
+	if fails <= 0 {
+		return 0
+	}
+	if fails >= 8 {
+		return 16
+	}
+	return 8 + fails
+}
+
+func hasLeadingZeroBits(sum [32]byte, bits int) bool {
+	if bits <= 0 {
+		return true
+	}
+	fullBytes := bits / 8
+	remBits := bits % 8
+	for i := 0; i < fullBytes && i < len(sum); i++ {
+		if sum[i] != 0 {
+			return false
+		}
+	}
+	if remBits > 0 && fullBytes < len(sum) {
+		mask := byte(0xff << (8 - remBits))
+		if sum[fullBytes]&mask != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) currentLoginFailsLocked(key string, now time.Time) int {
+	rec, ok := s.loginFails[key]
+	if !ok || now.Sub(rec.lastFailAt) > 10*time.Minute {
+		return 0
+	}
+	return rec.fails
+}
+
+func (s *Server) handleLoginChallenge(w http.ResponseWriter, r *http.Request) {
+	key := clientAttemptKey(r)
+	now := time.Now()
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		writeError(w, s.langOf(r), http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	chal := hex.EncodeToString(buf[:])
+
+	s.loginLimitMu.Lock()
+	if len(s.loginChallenges) > 1024 {
+		for k, v := range s.loginChallenges {
+			if now.After(v.expiresAt) {
+				delete(s.loginChallenges, k)
+			}
+		}
+	}
+	diff := loginChallengeDifficulty(s.currentLoginFailsLocked(key, now))
+	s.loginChallenges[chal] = loginChallengeRecord{
+		clientKey:  key,
+		difficulty: diff,
+		expiresAt:  now.Add(2 * time.Minute),
+	}
+	s.loginLimitMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"challenge":  chal,
+		"difficulty": diff,
+	})
+}
+
 func (s *Server) checkLoginAllowed(r *http.Request) bool {
 	key := clientAttemptKey(r)
 	now := time.Now()
@@ -296,6 +385,48 @@ func (s *Server) checkLoginAllowed(r *http.Request) bool {
 		}
 	}
 	return true
+}
+
+func (s *Server) acquireLoginSlot(r *http.Request) (key string, reqDiff int, allowed bool) {
+	key = clientAttemptKey(r)
+	now := time.Now()
+	s.loginLimitMu.Lock()
+	defer s.loginLimitMu.Unlock()
+	if s.loginInFlight[key] {
+		return key, 0, false
+	}
+	if rec, ok := s.loginFails[key]; ok {
+		if now.Before(rec.blockedUntil) {
+			return key, 0, false
+		}
+	}
+	s.loginInFlight[key] = true
+	return key, loginChallengeDifficulty(s.currentLoginFailsLocked(key, now)), true
+}
+
+func (s *Server) releaseLoginSlot(key string) {
+	s.loginLimitMu.Lock()
+	delete(s.loginInFlight, key)
+	s.loginLimitMu.Unlock()
+}
+
+func (s *Server) verifyAndConsumeLoginChallenge(key, chal, nonce string, requiredDiff int) bool {
+	chal = strings.TrimSpace(chal)
+	s.loginLimitMu.Lock()
+	rec, ok := s.loginChallenges[chal]
+	if ok {
+		delete(s.loginChallenges, chal)
+	}
+	s.loginLimitMu.Unlock()
+
+	if requiredDiff <= 0 {
+		return true
+	}
+	if !ok || chal == "" || time.Now().After(rec.expiresAt) || rec.clientKey != key || rec.difficulty < requiredDiff {
+		return false
+	}
+	sum := sha256.Sum256([]byte(chal + ":" + nonce))
+	return hasLeadingZeroBits(sum, rec.difficulty)
 }
 
 func (s *Server) recordLoginResult(r *http.Request, ok bool) {
@@ -328,14 +459,23 @@ func (s *Server) recordLoginResult(r *http.Request, ok bool) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if !s.checkLoginAllowed(r) {
+	key, reqDiff, allowed := s.acquireLoginSlot(r)
+	if !allowed {
 		writeError(w, s.langOf(r), http.StatusTooManyRequests, "too_many_requests", "")
 		return
 	}
+	defer s.releaseLoginSlot(key)
+
 	var body struct {
-		Password string `json:"password"`
+		Password  string `json:"password"`
+		Challenge string `json:"challenge"`
+		Nonce     string `json:"nonce"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	if reqDiff > 0 && !s.verifyAndConsumeLoginChallenge(key, body.Challenge, body.Nonce, reqDiff) {
+		writeError(w, s.langOf(r), http.StatusTooManyRequests, "too_many_requests", "")
+		return
+	}
 	if err := s.d.Auth.Login(r.Context(), w, body.Password); err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
 			s.recordLoginResult(r, false)

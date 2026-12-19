@@ -1,5 +1,6 @@
 import { message } from 'antd'
 import { useUIStore } from '../store/ui'
+import { solvePowChallenge } from '../utils/pow'
 
 export class ApiError extends Error {
   status: number
@@ -107,6 +108,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     if (
       isAuthExpiredError(apiErr) &&
       path !== '/auth/login' &&
+      path !== '/auth/challenge' &&
       path !== '/auth/status' &&
       path !== '/auth/logout'
     ) {
@@ -1074,8 +1076,23 @@ export interface CreateStandalonePayload {
 
 export const api = {
   authStatus: () => request<AuthStatus>('/auth/status'),
-  login: (password: string) =>
-    request<{ ok: boolean }>('/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
+  login: async (password: string) => {
+    let challenge = ''
+    let nonce = ''
+    try {
+      const ch = await request<{ challenge: string; difficulty: number }>('/auth/challenge')
+      challenge = ch.challenge || ''
+      if (challenge && ch.difficulty > 0) {
+        nonce = await solvePowChallenge(challenge, ch.difficulty)
+      }
+    } catch {
+      // 兼容旧版或 0 难度场景，交由后端最终校验
+    }
+    return request<{ ok: boolean }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password, challenge, nonce }),
+    })
+  },
   logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
   /** 首次设置管理员密码（仅未设置密码时可用），成功后直接登录。 */
   setupPassword: (password: string) =>
