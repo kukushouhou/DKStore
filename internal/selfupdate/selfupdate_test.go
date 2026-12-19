@@ -710,3 +710,30 @@ func TestApplyBusyGuardAndForceOverride(t *testing.T) {
 		t.Fatal("expected waitUntilIdle to return true once tasks finish")
 	}
 }
+
+func TestRolledBackVersionSkipsAutoUpdateUntilNewerRelease(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := writeOverrideState(dataDir, OverrideState{
+		Version:           "v1.0.1",
+		RolledBackVersion: "v1.0.1",
+		RolledBackNote:    "v1.0.1 failed to start 3 times; rolled back to v1.0.0",
+		BootAttempts:      3,
+		Healthy:           false,
+	}); err != nil {
+		t.Fatalf("writeOverrideState: %v", err)
+	}
+
+	got := RolledBackVersion(dataDir)
+	if got != "v1.0.1" {
+		t.Fatalf("expected RolledBackVersion=v1.0.1, got %q", got)
+	}
+	if !isVersionSkippedByRollback("v1.0.1", got) {
+		t.Fatal("expected same rolled-back version v1.0.1 to be skipped by auto-update")
+	}
+	if !isVersionSkippedByRollback("v1.0.0", got) {
+		t.Fatal("expected lower version v1.0.0 to be skipped when rolled back from v1.0.1")
+	}
+	if isVersionSkippedByRollback("v1.0.2", got) {
+		t.Fatal("expected newer version v1.0.2 to resume auto-update")
+	}
+}

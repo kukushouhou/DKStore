@@ -25,13 +25,14 @@ const (
 
 // OverrideState 记录持久化数据目录下热更新二进制（<DataDir>/bin/dkstore）的状态与熔断保护计数。
 type OverrideState struct {
-	Version        string `json:"version"`
-	SHA256         string `json:"sha256"`
-	BaseExeSHA256  string `json:"baseExeSha256,omitempty"`
-	BootAttempts   int    `json:"bootAttempts"`
-	Healthy        bool   `json:"healthy"`
-	RolledBackNote string `json:"rolledBackNote,omitempty"`
-	UpdatedAt      int64  `json:"updatedAt"`
+	Version           string `json:"version"`
+	SHA256            string `json:"sha256"`
+	BaseExeSHA256     string `json:"baseExeSha256,omitempty"`
+	BootAttempts      int    `json:"bootAttempts"`
+	Healthy           bool   `json:"healthy"`
+	RolledBackNote    string `json:"rolledBackNote,omitempty"`
+	RolledBackVersion string `json:"rolledBackVersion,omitempty"`
+	UpdatedAt         int64  `json:"updatedAt"`
 }
 
 // OverrideBinaryPath 返回数据目录下的持久化自更新二进制路径。
@@ -143,6 +144,7 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	// 连续启动未就绪熔断保护（防止损坏包导致容器/服务无限重启）
 	if !st.Healthy && st.BootAttempts >= maxBootAttempts {
 		_ = os.Remove(overrideBin)
+		st.RolledBackVersion = strings.TrimSpace(st.Version)
 		st.RolledBackNote = fmt.Sprintf("%s failed to start %d times; rolled back to %s", nonEmpty(st.Version, "update"), st.BootAttempts, version.Version)
 		_ = writeOverrideState(dataDir, st)
 		if log != nil {
@@ -156,6 +158,7 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 		actualHash, err := fileSHA256(overrideBin)
 		if err != nil || !strings.EqualFold(actualHash, st.SHA256) {
 			_ = os.Remove(overrideBin)
+			st.RolledBackVersion = strings.TrimSpace(st.Version)
 			st.RolledBackNote = "override binary checksum mismatch; rolled back"
 			_ = writeOverrideState(dataDir, st)
 			return
@@ -163,6 +166,7 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	}
 	if hdrErr := verifyBinaryFileArch(overrideBin, runtime.GOOS, runtime.GOARCH); hdrErr != nil {
 		_ = os.Remove(overrideBin)
+		st.RolledBackVersion = strings.TrimSpace(st.Version)
 		st.RolledBackNote = "override binary architecture invalid; rolled back"
 		_ = writeOverrideState(dataDir, st)
 		return
@@ -299,6 +303,42 @@ func RolledBackNote(dataDir string) string {
 		return ""
 	}
 	return strings.TrimSpace(st.RolledBackNote)
+}
+
+// RolledBackVersion 返回上次熔断回退的版本号（供自动更新跳过该版本及界面展示）。
+func RolledBackVersion(dataDir string) string {
+	if dataDir == "" {
+		return ""
+	}
+	st, err := readOverrideState(dataDir)
+	if err != nil {
+		return ""
+	}
+	if v := strings.TrimSpace(st.RolledBackVersion); v != "" {
+		return ensureVPrefix(v)
+	}
+	if strings.TrimSpace(st.RolledBackNote) != "" && strings.TrimSpace(st.Version) != "" {
+		return ensureVPrefix(st.Version)
+	}
+	return ""
+}
+
+// isVersionSkippedByRollback 判断自动更新是否应跳过目标版本（目标版本 <= 已熔断回退版本时跳过，出现更高版本后恢复）。
+func isVersionSkippedByRollback(latestVer, rolledBackVer string) bool {
+	latestVer = strings.TrimSpace(latestVer)
+	rolledBackVer = strings.TrimSpace(rolledBackVer)
+	if latestVer == "" || rolledBackVer == "" {
+		return false
+	}
+	if strings.EqualFold(ensureVPrefix(latestVer), ensureVPrefix(rolledBackVer)) {
+		return true
+	}
+	pLatest := version.ParseTag(latestVer)
+	pRolled := version.ParseTag(rolledBackVer)
+	if pLatest.Scheme != version.SchemeUnknown && pRolled.Scheme != version.SchemeUnknown {
+		return version.Compare(pLatest, pRolled) <= 0
+	}
+	return false
 }
 
 func withEnv(env []string, key, val string) []string {

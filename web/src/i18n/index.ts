@@ -938,6 +938,8 @@ const zhCN = {
       '检测到仍有容器更新或检查任务正在进行中，立即更新 DKStore 会中断这些任务。建议先等任务完成；若任务已卡死无法结束，可点击左侧「仍要强制更新」。',
     busyTasksNotNowBtn: '暂不更新',
     busyTasksForceBtn: '仍要强制更新',
+    rolledBackSkipMsg:
+      '上次升级 {ver} 失败，已自动回退并跳过该版本的自动更新（仍可点击「立即更新」重试）。',
     safetyLink: '安全性说明',
     safetyTitle: '更新源安全性说明',
     safetyP1: '1. 默认直连 GitHub 官方仓库获取更新，所有产物唯一存放在 GitHub Releases。',
@@ -2376,6 +2378,8 @@ const enUS: Dict = {
       'Container update or check tasks are still in progress. Updating DKStore now will interrupt them. Wait for them to finish, or click "Force Update Anyway" on the left if a task is stuck.',
     busyTasksNotNowBtn: 'Not Now',
     busyTasksForceBtn: 'Force Update Anyway',
+    rolledBackSkipMsg:
+      'The previous upgrade to {ver} failed. Auto-update has rolled back and skipped this version (you can still click "Update Now" to retry).',
     safetyLink: 'Security Info',
     safetyTitle: 'Update Source Security',
     safetyP1: '1. Connects directly to official GitHub Releases by default, where all release artifacts are published.',

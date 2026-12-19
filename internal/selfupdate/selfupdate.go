@@ -93,11 +93,12 @@ type Status struct {
 	Config          Config    `json:"config"`
 	EffectiveURL    string    `json:"effectiveUrl"`
 	DefaultRepo     string    `json:"defaultRepo"`
-	OfficialMirror  string    `json:"officialMirror"`
-	PresetMirrors   []string  `json:"presetMirrors"`
-	RolledBackError string    `json:"rolledBackError,omitempty"`
-	CheckError      string    `json:"checkError,omitempty"`
-	Job             *ApplyJob `json:"job,omitempty"`
+	OfficialMirror    string    `json:"officialMirror"`
+	PresetMirrors     []string  `json:"presetMirrors"`
+	RolledBackError   string    `json:"rolledBackError,omitempty"`
+	RolledBackVersion string    `json:"rolledBackVersion,omitempty"`
+	CheckError        string    `json:"checkError,omitempty"`
+	Job               *ApplyJob `json:"job,omitempty"`
 }
 
 type resolvedRelease struct {
@@ -403,6 +404,12 @@ func (s *Service) runScheduledPolicyCheck(ctx context.Context) time.Duration {
 		return interval
 
 	case PolicyAuto:
+		if rbVer := RolledBackVersion(s.dataDir); isVersionSkippedByRollback(st.LatestVersion, rbVer) {
+			if s.log != nil {
+				s.log.Info("跳过上次熔断回退版本的自动更新，等待更高版本", "latest", st.LatestVersion, "rolledBack", rbVer)
+			}
+			return interval
+		}
 		if s.isBusy != nil && s.isBusy() {
 			// 当前有容器升级或巡检正在执行，延后 2 分钟待空闲后再自动升级
 			return 2 * time.Minute
@@ -638,11 +645,12 @@ func (s *Service) CheckStatus(ctx context.Context, lang i18n.Lang, bypassCache b
 		Config:          cfg,
 		EffectiveURL:    baseURL,
 		DefaultRepo:     DefaultRepoSlug(),
-		OfficialMirror:  ActiveOfficialMirrorHost(),
-		PresetMirrors:   append([]string(nil), PresetMirrors...),
-		RolledBackError: RolledBackNote(s.dataDir),
-		CheckError:      checkErrStr,
-		Job:             jobPtr,
+		OfficialMirror:    ActiveOfficialMirrorHost(),
+		PresetMirrors:     append([]string(nil), PresetMirrors...),
+		RolledBackError:   RolledBackNote(s.dataDir),
+		RolledBackVersion: RolledBackVersion(s.dataDir),
+		CheckError:        checkErrStr,
+		Job:               jobPtr,
 	}
 }
 

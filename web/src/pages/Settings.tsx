@@ -727,11 +727,19 @@ export default function SettingsPage() {
             style={{ '--dk-su-split': token.colorSplit } as CSSProperties}
           >
             <Space orientation="vertical" size={14} style={{ width: '100%' }}>
-              {selfUpdateQuery.data?.rolledBackError && (
+              {(selfUpdateQuery.data?.rolledBackVersion ||
+                selfUpdateQuery.data?.rolledBackError) && (
                 <Alert
                   type="warning"
                   showIcon
-                  title={selfUpdateQuery.data.rolledBackError}
+                  title={
+                    selfUpdateQuery.data.rolledBackVersion
+                      ? t.selfUpdate.rolledBackSkipMsg.replace(
+                          '{ver}',
+                          selfUpdateQuery.data.rolledBackVersion,
+                        )
+                      : selfUpdateQuery.data.rolledBackError
+                  }
                 />
               )}
 

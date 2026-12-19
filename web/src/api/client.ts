@@ -981,6 +981,7 @@ export interface SelfUpdateStatus {
   officialMirror: string
   presetMirrors: string[]
   rolledBackError?: string
+  rolledBackVersion?: string
   checkError?: string
   job?: SelfUpdateJob
 }
