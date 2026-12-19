@@ -47,6 +47,14 @@ type ReleaseManifest struct {
 	Assets      map[string]ManifestAsset `json:"assets,omitempty"`
 }
 
+// ErrTasksBusy 表示当前存在正在进行的容器更新或检查任务，默认拒绝打断（除非用户显式强制更新）。
+var ErrTasksBusy = errors.New("background tasks are running")
+
+var (
+	busyWaitInterval = 1 * time.Second
+	busyWaitMax      = 3 * time.Minute
+)
+
 // ApplyJob 描述正在执行或刚结束的自更新任务实时进度。
 type ApplyJob struct {
 	State           string `json:"state"`           // idle | running | restarting | succeeded | failed
@@ -405,7 +413,7 @@ func (s *Service) runScheduledPolicyCheck(ctx context.Context) time.Duration {
 		if recentlyFailed {
 			return interval
 		}
-		_, _ = s.applyOnlineInternal(ctx, lang, true)
+		_, _ = s.applyOnlineInternal(ctx, lang, true, false)
 		return interval
 	}
 	return interval
@@ -959,10 +967,40 @@ func (s *Service) tryEnrichGitHubReleaseNotes(parentCtx context.Context, repo st
 
 // ApplyOnline 启动后台异步在线下载、SHA-256 校验并执行原地热更新。
 func (s *Service) ApplyOnline(ctx context.Context, lang i18n.Lang) (ApplyJob, error) {
-	return s.applyOnlineInternal(ctx, lang, false)
+	return s.applyOnlineInternal(ctx, lang, false, false)
 }
 
-func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAuto bool) (ApplyJob, error) {
+// ApplyOnlineWithOptions 启动后台在线热更新；force=true 时允许在存在运行中容器任务时强制执行。
+func (s *Service) ApplyOnlineWithOptions(ctx context.Context, lang i18n.Lang, force bool) (ApplyJob, error) {
+	return s.applyOnlineInternal(ctx, lang, false, force)
+}
+
+func (s *Service) waitUntilIdle(ctx context.Context) bool {
+	if s.isBusy == nil || !s.isBusy() {
+		return true
+	}
+	deadline := time.NewTimer(busyWaitMax)
+	defer deadline.Stop()
+	ticker := time.NewTicker(busyWaitInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return s.isBusy == nil || !s.isBusy()
+		case <-ticker.C:
+			if s.isBusy == nil || !s.isBusy() {
+				return true
+			}
+		}
+	}
+}
+
+func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAuto, force bool) (ApplyJob, error) {
+	if !force && s.isBusy != nil && s.isBusy() {
+		return ApplyJob{}, fmt.Errorf("%w: %s", ErrTasksBusy, localizedTasksBusyMsg(lang))
+	}
 	s.jobMu.Lock()
 	if s.job.State == "running" || s.job.State == "restarting" {
 		cp := s.job
@@ -1042,7 +1080,7 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 			s.failJob(localizeApplyError(lang, err))
 			return
 		}
-		if err := s.verifyAndInstallBinary(binBytes, rel.TagName, lang, isAuto); err != nil {
+		if err := s.verifyAndInstallBinary(bgCtx, binBytes, rel.TagName, lang, isAuto, force); err != nil {
 			markAutoFail(rel.TagName)
 			s.failJob(err.Error())
 			return
@@ -1054,6 +1092,14 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 
 // ApplyUpload 从用户上传的本地更新包流中提取二进制、核验架构与可执行性并原地切换。
 func (s *Service) ApplyUpload(r io.Reader, filename string, lang i18n.Lang) (ApplyJob, error) {
+	return s.ApplyUploadWithOptions(r, filename, lang, false)
+}
+
+// ApplyUploadWithOptions 从用户上传的本地更新包执行原地切换；force=true 时允许在存在运行中容器任务时强制执行。
+func (s *Service) ApplyUploadWithOptions(r io.Reader, filename string, lang i18n.Lang, force bool) (ApplyJob, error) {
+	if !force && s.isBusy != nil && s.isBusy() {
+		return ApplyJob{}, fmt.Errorf("%w: %s", ErrTasksBusy, localizedTasksBusyMsg(lang))
+	}
 	s.jobMu.Lock()
 	if s.job.State == "running" || s.job.State == "restarting" {
 		s.jobMu.Unlock()
@@ -1095,7 +1141,7 @@ func (s *Service) ApplyUpload(r io.Reader, filename string, lang i18n.Lang) (App
 		return ApplyJob{}, errors.New(msg)
 	}
 
-	if err := s.verifyAndInstallBinary(binBytes, "", lang, false); err != nil {
+	if err := s.verifyAndInstallBinary(context.Background(), binBytes, "", lang, false, force); err != nil {
 		s.failJob(err.Error())
 		return ApplyJob{}, err
 	}
@@ -1239,7 +1285,7 @@ func (s *Service) downloadWithResume(ctx context.Context, url, destPath, expecte
 	return nil
 }
 
-func (s *Service) verifyAndInstallBinary(binBytes []byte, knownVersion string, lang i18n.Lang, isAuto bool) error {
+func (s *Service) verifyAndInstallBinary(ctx context.Context, binBytes []byte, knownVersion string, lang i18n.Lang, isAuto, force bool) error {
 	if err := verifyBinaryArch(binBytes, runtime.GOOS, runtime.GOARCH); err != nil {
 		return errors.New(localizeApplyError(lang, err))
 	}
@@ -1286,6 +1332,13 @@ func (s *Service) verifyAndInstallBinary(binBytes []byte, knownVersion string, l
 	}
 	if knownVersion == "" && detectedVer != "" {
 		knownVersion = detectedVer
+	}
+
+	// 下载与校验期间若新起了容器更新/检查任务，且非用户显式强制更新，则短暂等待空闲后再落盘切换，避免强杀进行中的任务
+	if !force && s.isBusy != nil && s.isBusy() {
+		if !s.waitUntilIdle(ctx) {
+			return fmt.Errorf("%w: %s", ErrTasksBusy, localizedTasksBusyMsg(lang))
+		}
 	}
 
 	execTarget, err := s.commitBinaryToDisk(binBytes, binHash, knownVersion, noexecFallbackPath)
@@ -1544,6 +1597,13 @@ func localizedBusyMsg(lang i18n.Lang) string {
 		return "Self-update is already in progress"
 	}
 	return "正在执行自更新任务，请稍候"
+}
+
+func localizedTasksBusyMsg(lang i18n.Lang) string {
+	if lang == i18n.EnUS {
+		return "Container update or check tasks are currently running. Wait for them to finish before updating DKStore."
+	}
+	return "当前有容器更新或检查任务正在进行中，建议等待完成后再更新 DKStore"
 }
 
 func ensureVPrefix(v string) string {

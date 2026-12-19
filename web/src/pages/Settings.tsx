@@ -1,6 +1,7 @@
 import { type CSSProperties, useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   Alert,
+  App,
   Button,
   Card,
   Col,
@@ -33,6 +34,7 @@ import {
 } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  ApiError,
   api,
   resolveSelfUpdateChannelUrl,
   showApiError,
@@ -52,6 +54,7 @@ import { useI18n } from '../i18n'
 import { useUIStore, type Locale, type ThemeMode } from '../store/ui'
 
 export default function SettingsPage() {
+  const { modal } = App.useApp()
   const { locale, setLocale, t } = useI18n()
   const { token } = theme.useToken()
   const { themeMode, setThemeMode } = useUIStore()
@@ -407,17 +410,52 @@ export default function SettingsPage() {
     }
   }
 
-  const onApplyOnline = async () => {
+  const confirmForceSelfUpdate = (onForce: () => void) => {
+    const inst = modal.confirm({
+      title: t.selfUpdate.busyTasksConfirmTitle,
+      content: t.selfUpdate.busyTasksConfirmDesc,
+      footer: () => (
+        <Flex justify="space-between" align="center" style={{ marginTop: 18 }}>
+          <Button
+            danger
+            onClick={() => {
+              inst.destroy()
+              onForce()
+            }}
+          >
+            {t.selfUpdate.busyTasksForceBtn}
+          </Button>
+          <Button
+            type="primary"
+            autoFocus
+            onClick={() => {
+              inst.destroy()
+            }}
+          >
+            {t.selfUpdate.busyTasksNotNowBtn}
+          </Button>
+        </Flex>
+      ),
+    })
+  }
+
+  const onApplyOnline = async (force = false) => {
     try {
-      const res = await api.applySelfUpdate()
+      const res = await api.applySelfUpdate(force)
       setLocalSucceeded(false)
       setLocalJob(res.job)
     } catch (e) {
+      if (!force && e instanceof ApiError && e.code === 'busy_tasks') {
+        confirmForceSelfUpdate(() => {
+          void onApplyOnline(true)
+        })
+        return
+      }
       showApiError(e)
     }
   }
 
-  const onUploadPackage = async (file: File) => {
+  const onUploadPackage = async (file: File, force = false) => {
     setUploadingPkg(true)
     setLocalSucceeded(false)
     setLocalJob({
@@ -429,9 +467,16 @@ export default function SettingsPage() {
       updatedAt: Math.floor(Date.now() / 1000),
     })
     try {
-      const res = await api.uploadSelfUpdate(file)
+      const res = await api.uploadSelfUpdate(file, force)
       setLocalJob(res.job)
     } catch (e) {
+      if (!force && e instanceof ApiError && e.code === 'busy_tasks') {
+        setLocalJob(null)
+        confirmForceSelfUpdate(() => {
+          void onUploadPackage(file, true)
+        })
+        return
+      }
       setLocalJob({
         state: 'failed',
         phase: 'verifying',
@@ -576,7 +621,7 @@ export default function SettingsPage() {
 
     if (hasSuUpdate) {
       return (
-        <Button type="primary" onClick={onApplyOnline}>
+        <Button type="primary" onClick={() => void onApplyOnline(false)}>
           {activeJob?.state === 'failed' ? t.selfUpdate.retryUpdateBtn : t.selfUpdate.updateNowBtn}
         </Button>
       )

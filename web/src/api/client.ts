@@ -1469,13 +1469,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(cfg),
     }),
-  applySelfUpdate: () =>
-    request<{ ok: boolean; job: SelfUpdateJob }>('/self-update/apply', { method: 'POST' }),
-  uploadSelfUpdate: async (file: File) => {
+  applySelfUpdate: (force = false) =>
+    request<{ ok: boolean; job: SelfUpdateJob }>(
+      `/self-update/apply${force ? '?force=1' : ''}`,
+      { method: 'POST' },
+    ),
+  uploadSelfUpdate: async (file: File, force = false) => {
     const locale = useUIStore.getState().locale
     const fd = new FormData()
     fd.append('file', file)
-    const res = await fetch(`${apiBase()}/self-update/upload`, {
+    const res = await fetch(`${apiBase()}/self-update/upload${force ? '?force=1' : ''}`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: {

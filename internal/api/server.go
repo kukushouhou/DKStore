@@ -1797,8 +1797,13 @@ func (s *Server) handleTestSelfUpdateSource(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleApplySelfUpdate(w http.ResponseWriter, r *http.Request) {
 	lang := s.langOf(r)
-	job, err := s.d.SelfUpdate.ApplyOnline(r.Context(), lang)
+	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+	job, err := s.d.SelfUpdate.ApplyOnlineWithOptions(r.Context(), lang, force)
 	if err != nil {
+		if errors.Is(err, selfupdate.ErrTasksBusy) {
+			writeError(w, lang, http.StatusConflict, "busy_tasks", strings.TrimPrefix(err.Error(), selfupdate.ErrTasksBusy.Error()+": "))
+			return
+		}
 		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
@@ -1807,6 +1812,7 @@ func (s *Server) handleApplySelfUpdate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUploadSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	lang := s.langOf(r)
+	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
 	r.Body = http.MaxBytesReader(w, r.Body, 160<<20)
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
@@ -1821,8 +1827,12 @@ func (s *Server) handleUploadSelfUpdate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		defer f.Close()
-		job, err := s.d.SelfUpdate.ApplyUpload(f, hdr.Filename, lang)
+		job, err := s.d.SelfUpdate.ApplyUploadWithOptions(f, hdr.Filename, lang, force)
 		if err != nil {
+			if errors.Is(err, selfupdate.ErrTasksBusy) {
+				writeError(w, lang, http.StatusConflict, "busy_tasks", strings.TrimPrefix(err.Error(), selfupdate.ErrTasksBusy.Error()+": "))
+				return
+			}
 			writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
@@ -1831,8 +1841,12 @@ func (s *Server) handleUploadSelfUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	filename := strings.TrimSpace(r.Header.Get("X-File-Name"))
-	job, err := s.d.SelfUpdate.ApplyUpload(r.Body, filename, lang)
+	job, err := s.d.SelfUpdate.ApplyUploadWithOptions(r.Body, filename, lang, force)
 	if err != nil {
+		if errors.Is(err, selfupdate.ErrTasksBusy) {
+			writeError(w, lang, http.StatusConflict, "busy_tasks", strings.TrimPrefix(err.Error(), selfupdate.ErrTasksBusy.Error()+": "))
+			return
+		}
 		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}

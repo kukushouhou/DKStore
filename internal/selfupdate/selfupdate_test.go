@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -658,5 +659,54 @@ func TestSelectLocalizedNotesBilingualFallback(t *testing.T) {
 	relMono := &resolvedRelease{TagName: "v1.0.0", NotesFallback: monoWithHr}
 	if got := selectLocalizedNotes(relMono, i18n.EnUS); got != monoWithHr {
 		t.Fatalf("expected full mono notes preserved, got: %q", got)
+	}
+}
+
+func TestApplyBusyGuardAndForceOverride(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var busy atomic.Bool
+	busy.Store(true)
+	svc := New(nil, st, dataDir, nil)
+	svc.SetAutoUpdateDeps(nil, func() bool { return busy.Load() })
+
+	// 1. 默认在线更新与上传更新在有后台任务时返回 ErrTasksBusy
+	if _, err := svc.ApplyOnline(ctx, i18n.ZhCN); !errors.Is(err, ErrTasksBusy) {
+		t.Fatalf("expected ErrTasksBusy on ApplyOnline when busy, got: %v", err)
+	}
+	if _, err := svc.ApplyUpload(strings.NewReader("bad"), "dkstore.bin", i18n.EnUS); !errors.Is(err, ErrTasksBusy) {
+		t.Fatalf("expected ErrTasksBusy on ApplyUpload when busy, got: %v", err)
+	}
+
+	// 2. force=true 时允许绕过忙碌拦截进入正常校验流程（此处会因无效包内容报 ErrUnsupportedPackage，而非 ErrTasksBusy）
+	if _, err := svc.ApplyUploadWithOptions(strings.NewReader("not-a-binary"), "dkstore.bin", i18n.EnUS, true); err == nil || errors.Is(err, ErrTasksBusy) {
+		t.Fatalf("expected force=true to bypass ErrTasksBusy, got: %v", err)
+	}
+
+	// 3. waitUntilIdle 在超时前变为空闲时返回 true，持续忙碌时超时返回 false
+	origInterval, origMax := busyWaitInterval, busyWaitMax
+	busyWaitInterval = 10 * time.Millisecond
+	busyWaitMax = 60 * time.Millisecond
+	defer func() {
+		busyWaitInterval = origInterval
+		busyWaitMax = origMax
+	}()
+
+	if svc.waitUntilIdle(ctx) {
+		t.Fatal("expected waitUntilIdle to return false when still busy past deadline")
+	}
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		busy.Store(false)
+	}()
+	if !svc.waitUntilIdle(ctx) {
+		t.Fatal("expected waitUntilIdle to return true once tasks finish")
 	}
 }
