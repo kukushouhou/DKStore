@@ -24,6 +24,53 @@ export function useEvents(enabled: boolean) {
     let es: EventSource | null = null
     let retryTimer: ReturnType<typeof setTimeout> | null = null
     let probingAuth = false
+    let reconcilingJobs = false
+
+    const invalidateAfterJobFinish = () => {
+      qc.invalidateQueries({ queryKey: ['overview'] })
+      qc.invalidateQueries({ queryKey: ['containers'] })
+      qc.invalidateQueries({ queryKey: ['containers-fast'] })
+      qc.invalidateQueries({ queryKey: ['containers-cached'] })
+      qc.invalidateQueries({ queryKey: ['updates'] })
+    }
+
+    const reconcileActiveUpdateJobs = async () => {
+      if (disposed || reconcilingJobs) return
+      const pending = Object.values(useUIStore.getState().activeUpdateJobs)
+      if (pending.length === 0) return
+      reconcilingJobs = true
+      try {
+        const res = await api.listUpdates()
+        if (disposed) return
+        const byId = new Map<string, UpdateJobItem>()
+        for (const item of res.items ?? []) {
+          byId.set(item.id, item)
+        }
+        let anyFinished = false
+        for (const cur of pending) {
+          let latest = byId.get(cur.id)
+          if (!latest) {
+            try {
+              latest = await api.getUpdateJob(cur.id)
+            } catch {
+              continue
+            }
+          }
+          if (disposed || !latest) continue
+          useUIStore.getState().upsertUpdateJob(latest)
+          if (latest.status === 'succeeded' || latest.status === 'failed') {
+            anyFinished = true
+          }
+        }
+        if (anyFinished) {
+          invalidateAfterJobFinish()
+        }
+      } catch {
+        // 网络抖动时忽略，下次重连或切回前台再对账
+      } finally {
+        reconcilingJobs = false
+      }
+    }
 
     const clearPendingTimer = () => {
       if (pendingTimerRef.current !== null) {
@@ -93,6 +140,11 @@ export function useEvents(enabled: boolean) {
       const next = new EventSource(`${apiBase()}/events?lang=${encodeURIComponent(locale)}`)
       es = next
 
+      next.onopen = () => {
+        if (disposed) return
+        void reconcileActiveUpdateJobs()
+      }
+
       next.addEventListener('progress', (ev) => {
         try {
           const p = JSON.parse((ev as MessageEvent).data) as CheckProgress
@@ -122,11 +174,7 @@ export function useEvents(enabled: boolean) {
           }
           useUIStore.getState().upsertUpdateJob(job)
           if (job.status === 'succeeded' || job.status === 'failed') {
-            qc.invalidateQueries({ queryKey: ['overview'] })
-            qc.invalidateQueries({ queryKey: ['containers'] })
-            qc.invalidateQueries({ queryKey: ['containers-fast'] })
-            qc.invalidateQueries({ queryKey: ['containers-cached'] })
-            qc.invalidateQueries({ queryKey: ['updates'] })
+            invalidateAfterJobFinish()
           }
         } catch {
           // ignore malformed event
@@ -141,8 +189,16 @@ export function useEvents(enabled: boolean) {
 
     connect()
 
+    const onVisibilityChange = () => {
+      if (!disposed && document.visibilityState === 'visible') {
+        void reconcileActiveUpdateJobs()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
     return () => {
       disposed = true
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       clearPendingTimer()
       clearRetryTimer()
       es?.close()
