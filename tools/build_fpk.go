@@ -131,7 +131,11 @@ func loadOrBuildLinuxBin(rootDir, ver, commit, goarch, binDir string) ([]byte, e
 	tmpBin := filepath.Join(os.TempDir(), fmt.Sprintf("dkstore-fnos-%s-%d", goarch, os.Getpid()))
 	defer os.Remove(tmpBin)
 
-	ldflags := fmt.Sprintf("-s -w -X github.com/kukushouhou/DKStore/internal/version.Version=v%s -X github.com/kukushouhou/DKStore/internal/version.Commit=%s", ver, commit)
+	repoSlug := strings.TrimSpace(os.Getenv("GITHUB_REPOSITORY"))
+	if repoSlug == "" {
+		repoSlug = "kukushouhou/DKStore"
+	}
+	ldflags := fmt.Sprintf("-s -w -X github.com/kukushouhou/DKStore/internal/version.Version=v%s -X github.com/kukushouhou/DKStore/internal/version.Commit=%s -X github.com/kukushouhou/DKStore/internal/version.DefaultRepo=%s", ver, commit, repoSlug)
 	cmd := exec.Command("go", "build", "-trimpath", "-ldflags="+ldflags, "-o", tmpBin, "./cmd/dkstore")
 	cmd.Dir = rootDir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+goarch)

@@ -455,19 +455,17 @@ func (s *Service) loadPersistedSessions() {
 	if s.st == nil || s.st.DB == nil {
 		return
 	}
-	var raw string
-	if err := s.st.DB.QueryRowContext(context.Background(), `SELECT v FROM setting WHERE k=?`, sessionsStoreKey).Scan(&raw); err != nil || raw == "" {
-		return
-	}
-	var saved map[string]int64
-	if json.Unmarshal([]byte(raw), &saved) != nil {
-		return
-	}
 	now := time.Now()
-	for k, unixSec := range saved {
-		exp := time.Unix(unixSec, 0)
-		if now.Before(exp) {
-			s.sessions[k] = exp
+	var raw string
+	if err := s.st.DB.QueryRowContext(context.Background(), `SELECT v FROM setting WHERE k=?`, sessionsStoreKey).Scan(&raw); err == nil && raw != "" {
+		var saved map[string]int64
+		if json.Unmarshal([]byte(raw), &saved) == nil {
+			for k, unixSec := range saved {
+				exp := time.Unix(unixSec, 0)
+				if now.Before(exp) {
+					s.sessions[k] = exp
+				}
+			}
 		}
 	}
 

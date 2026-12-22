@@ -66,14 +66,20 @@ start_app() {
     DKSTORE_LISTEN="${DKSTORE_LISTEN:-:8090}" \
     DKSTORE_UNIX_SOCKET="${SOCKET_PATH}" \
     DKSTORE_DATA_DIR="${DATA_DIR}" \
-    nohup "${APP_BIN}" >> "${LOG_FILE}" 2>&1 &
-    printf "%s" "$!" > "${PID_FILE}"
+    nohup "${APP_BIN}" </dev/null >> "${LOG_FILE}" 2>&1 &
+    local pid="$!"
+    printf "%s" "${pid}" > "${PID_FILE}"
     local wait_ms=0
-    while [ ! -S "${SOCKET_PATH}" ] && [ "${wait_ms}" -lt 30 ]; do
+    while [ ! -S "${SOCKET_PATH}" ] && is_dkstore_pid "${pid}" && [ "${wait_ms}" -lt 80 ]; do
         sleep 0.1
         wait_ms=$((wait_ms + 1))
     done
-    [ -S "${SOCKET_PATH}" ] && chmod 0666 "${SOCKET_PATH}" 2>/dev/null || true
+    if ! is_dkstore_pid "${pid}" || [ ! -S "${SOCKET_PATH}" ]; then
+        log_msg "DKStore failed to start or crashed before socket ready (pid=${pid})"
+        rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
+        return 1
+    fi
+    chmod 0666 "${SOCKET_PATH}" 2>/dev/null || true
     return 0
 }
 
@@ -101,7 +107,8 @@ stop_app() {
 
 case "$1" in
 start)
-    start_app
+    start_app || exit 1
+    exit 0
     ;;
 stop)
     stop_app

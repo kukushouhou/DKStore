@@ -557,7 +557,11 @@ func (s *Service) resolveComparisonHashes(
 	}
 	if imageRef != "" && s.st != nil && s.st.DB != nil {
 		if pr, err := version.ParseImageRef(imageRef); err == nil && !pr.IsPinnedDigest() {
-			mfKey := "manifest:" + pr.Registry + "/" + pr.Repository + ":" + pr.Tag + "@" + svcPlat
+			effRepoKey := pr.Registry + "/" + pr.Repository
+			if s.reg != nil {
+				effRepoKey = s.reg.EffectiveRepoKey(ctx, pr)
+			}
+			mfKey := "manifest:" + effRepoKey + ":" + pr.Tag + "@" + svcPlat
 			cfgDig, seen := mfCfgCache[mfKey]
 			if !seen {
 				var blob []byte
@@ -586,7 +590,7 @@ func (s *Service) lookupTagTimestamps(ctx context.Context, cache map[string]map[
 	if err != nil {
 		return 0, 0
 	}
-	repoKey := pr.Registry + "/" + pr.Repository
+	repoKey := s.reg.EffectiveRepoKey(ctx, pr)
 	tsByTag, ok := cache[repoKey]
 	if !ok {
 		tsByTag = make(map[string]int64)

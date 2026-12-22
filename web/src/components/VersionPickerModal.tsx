@@ -437,8 +437,10 @@ function VersionPickerModalBody({
   const [origEnvText, setOrigEnvText] = useState('')
   const [envText, setEnvText] = useState('')
   const [envPath, setEnvPath] = useState('')
+  const [envPathDirty, setEnvPathDirty] = useState(false)
   const [pendingAuthResume, setPendingAuthResume] = useState<{
     image: string
+    hasSavedCred?: boolean
     resume: () => void
   } | null>(null)
   const [yamlComposePath, setYamlComposePath] = useState('')
@@ -733,6 +735,7 @@ function VersionPickerModalBody({
     setOrigEnvText('')
     setEnvText('')
     setEnvPath(`${nextDir}/.env`)
+    setEnvPathDirty(false)
     setYamlEditable(true)
     setYamlLoaded(true)
     setMigratedToCompose(true)
@@ -1132,6 +1135,7 @@ function VersionPickerModalBody({
     const policyPrefixVal = effectivePolicy === 'prefix' ? lockedPrefix : undefined
     const skipTargetVal = effectiveSkipTargetTag
     const shouldSendEnv =
+      migratedToCompose ||
       envText !== origEnvText ||
       envText.trim() !== '' ||
       scanComposeTemplateVars(yamlText).length > 0
@@ -1188,6 +1192,7 @@ function VersionPickerModalBody({
             setSubmittingConfig(false)
             setPendingAuthResume({
               image: missingAuth.image,
+              hasSavedCred: Boolean(missingAuth.hasSavedCred),
               resume: () => void executeYamlConfigOrPrompt(opts),
             })
             return
@@ -1372,6 +1377,7 @@ function VersionPickerModalBody({
           setSubmittingConfig(false)
           setPendingAuthResume({
             image: missingAuth.image,
+            hasSavedCred: Boolean(missingAuth.hasSavedCred),
             resume: () => void handleSubmitConfig(),
           })
           return
@@ -2153,7 +2159,7 @@ function VersionPickerModalBody({
                           const v = e.target.value
                           setMigratedComposeDir(v)
                           const clean = v.trim().replace(/\/+$/, '')
-                          if (clean.startsWith('/')) {
+                          if (!envPathDirty && clean.startsWith('/')) {
                             setEnvPath(`${clean}/.env`)
                           }
                         }}
@@ -2218,7 +2224,10 @@ function VersionPickerModalBody({
                 composeBaseDir={composeBaseDir}
                 defaultUploadDir={composeBaseDir}
                 envPath={envPath || (composeBaseDir ? `${composeBaseDir}/.env` : '.env')}
-                onChangeEnvPath={setEnvPath}
+                onChangeEnvPath={(nextPath) => {
+                  setEnvPath(nextPath)
+                  setEnvPathDirty(true)
+                }}
                 envText={envText}
                 origEnvText={origEnvText}
                 onChangeEnvText={setEnvText}
@@ -2457,11 +2466,12 @@ function VersionPickerModalBody({
         onCancel={() => setStoppedPending(null)}
       />
 
-      {app?.hostId && migratedFolderPickerOpen && (
+      {app?.key && migratedFolderPickerOpen && (
         <HostFolderPickerModal
           open={migratedFolderPickerOpen}
-          hostId={app.hostId}
+          appKey={app.key}
           pickMode="composeFile"
+          allowCleanResiduals={false}
           hostName={app.hostName}
           projectName={app.name || appName}
           suggestedDirs={hostCreateEnvQuery.data?.suggestedDirs ?? []}
@@ -2472,8 +2482,11 @@ function VersionPickerModalBody({
               filePath
                 .replace(/\/compose\.ya?ml$/i, '')
                 .replace(/\/docker-compose\.ya?ml$/i, '') || '/'
+            const cleanPicked = dir.replace(/\/+$/, '') || '/'
             setMigratedComposeDir(dir)
-            setEnvPath(`${dir.replace(/\/+$/, '')}/.env`)
+            if (!envPathDirty || !envPath.trim()) {
+              setEnvPath(`${cleanPicked === '/' ? '' : cleanPicked}/.env`)
+            }
             setMigratedFolderPickerOpen(false)
           }}
         />
@@ -2483,6 +2496,7 @@ function VersionPickerModalBody({
         open={Boolean(pendingAuthResume)}
         trigger="update"
         pendingImage={pendingAuthResume?.image}
+        authFailedWithSavedCred={Boolean(pendingAuthResume?.hasSavedCred)}
         existingCreds={regCredsQuery.data?.items ?? []}
         onClose={() => setPendingAuthResume(null)}
         onSaved={() => {

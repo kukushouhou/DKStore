@@ -228,16 +228,16 @@ func (s *Service) runStartupBackfillOnce() {
 		return
 	}
 	var done string
-	if err := s.st.DB.QueryRow(`SELECT value FROM setting WHERE key=?`, settingKey).Scan(&done); err == nil && done == "1" {
+	if err := s.st.DB.QueryRow(`SELECT v FROM setting WHERE k=?`, settingKey).Scan(&done); err == nil && done == "1" {
 		return
 	}
 	s.backfillLegacyResolvedTags()
 	s.backfillJobDigestTagCache()
 	s.compactLegacyJobLogs()
 	_, _ = s.st.DB.Exec(`
-		INSERT INTO setting(key, value, updated_at) VALUES (?, '1', ?)
-		ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`,
-		settingKey, time.Now().Unix(),
+		INSERT INTO setting(k, v) VALUES (?, '1')
+		ON CONFLICT(k) DO UPDATE SET v='1'`,
+		settingKey,
 	)
 }
 
@@ -1089,15 +1089,22 @@ func (s *Service) openComposeLocationAdapter(ctx context.Context, appKey string)
 	if err != nil {
 		return nil, "", platform.ProjectInfo{}, err
 	}
-	if source == string(platform.SourceVendorManaged) || source == string(platform.SourceStandalone) {
+	if source == string(platform.SourceVendorManaged) {
 		return nil, "", platform.ProjectInfo{}, i18n.NewEngineError(i18n.MsgComposeNotEditable)
 	}
 	var proj platform.ProjectInfo
-	if projJSON != "" {
-		_ = json.Unmarshal([]byte(projJSON), &proj)
-	}
-	if proj.Name == "" {
-		proj.Name = appName
+	if source == string(platform.SourceStandalone) {
+		proj = platform.ProjectInfo{
+			Name:                appName,
+			MigratingStandalone: true,
+		}
+	} else {
+		if projJSON != "" {
+			_ = json.Unmarshal([]byte(projJSON), &proj)
+		}
+		if proj.Name == "" {
+			proj.Name = appName
+		}
 	}
 	ad, _, err := s.hosts.OpenAdapter(ctx, hostID)
 	if err != nil {
@@ -1397,7 +1404,9 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	rollbackEligible := false
 	rollbackRef := ""
 	rollbackReason := "no_exact_version_tag"
-	if len(svcImages) <= 1 {
+	if source == string(platform.SourceStandalone) {
+		rollbackReason = "standalone_migrated"
+	} else if len(svcImages) <= 1 {
 		rollbackEligible, rollbackRef, rollbackReason = computeTagRollbackEligibility(
 			source, oldImageRef, oldResolvedTag, targetRef, targetResolvedTag,
 		)
@@ -2322,7 +2331,11 @@ func (s *Service) executeComposeJob(j Job, proj platform.ProjectInfo, newYAML st
 	if s.inv != nil {
 		_, _, _ = s.inv.SyncHost(ctx, j.HostID)
 	}
-	if s.st != nil && s.st.DB != nil && proj.SourceReadable && len(proj.ConfigFiles) > 0 {
+	if j.Source == string(platform.SourceStandalone) {
+		mCtx, mCancel := context.WithTimeout(context.Background(), finalizeTimeout)
+		s.migrateStandaloneMetaAndIgnoreRules(mCtx, j.HostID, j.AppName, j.AppKey, j.ServiceKey)
+		mCancel()
+	} else if s.st != nil && s.st.DB != nil && proj.SourceReadable && len(proj.ConfigFiles) > 0 {
 		if pj, mErr := json.Marshal(proj); mErr == nil {
 			pCtx, pCancel := context.WithTimeout(context.Background(), finalizeTimeout)
 			_, _ = s.st.DB.ExecContext(pCtx, `UPDATE app SET project_json=? WHERE key=?`, string(pj), j.AppKey)
@@ -2355,6 +2368,64 @@ func (s *Service) executeComposeJob(j Job, proj platform.ProjectInfo, newYAML st
 
 	if s.onHostUpdated != nil {
 		s.onHostUpdated(j.HostID)
+	}
+}
+
+// migrateStandaloneMetaAndIgnoreRules 在独立单容器成功原地迁移为 Compose / DSM 项目并完成库存同步后，
+// 将原单容器的自定义本地信息（local_meta）及更新忽略规则（ignore_rule）平滑承接至新项目键下，并清理旧键残留。
+func (s *Service) migrateStandaloneMetaAndIgnoreRules(ctx context.Context, hostID, appName, oldAppKey, oldServiceKey string) {
+	if s == nil || s.st == nil || s.st.DB == nil || hostID == "" || appName == "" || oldAppKey == "" {
+		return
+	}
+	normProjName := docker.NormalizeComposeProjectPrefix(appName)
+	if normProjName == "" {
+		normProjName = appName
+	}
+	var newAppKey string
+	if err := s.st.DB.QueryRowContext(ctx, `
+		SELECT key FROM app
+		WHERE host_id=? AND LOWER(name) IN (LOWER(?), LOWER(?)) AND source IN ('compose','dsm_project') AND gone_at IS NULL
+		ORDER BY updated_at DESC LIMIT 1`, hostID, appName, normProjName).Scan(&newAppKey); err != nil || newAppKey == "" || newAppKey == oldAppKey {
+		return
+	}
+
+	var newSvcKeys []string
+	rows, qErr := s.st.DB.QueryContext(ctx, `SELECT key FROM service WHERE app_key=? AND gone_at IS NULL ORDER BY name ASC`, newAppKey)
+	if qErr == nil {
+		for rows.Next() {
+			var sk string
+			if rows.Scan(&sk) == nil && sk != "" {
+				newSvcKeys = append(newSvcKeys, sk)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	_, _ = s.st.DB.ExecContext(ctx, `
+		INSERT OR IGNORE INTO local_meta(target_key, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at)
+		SELECT ?, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at
+		FROM local_meta WHERE target_key=?`, newAppKey, oldAppKey)
+	_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM local_meta WHERE target_key=?`, oldAppKey)
+
+	if oldServiceKey != "" && oldServiceKey != oldAppKey {
+		if len(newSvcKeys) == 1 {
+			_, _ = s.st.DB.ExecContext(ctx, `
+				INSERT OR IGNORE INTO local_meta(target_key, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at)
+				SELECT ?, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at
+				FROM local_meta WHERE target_key=?`, newSvcKeys[0], oldServiceKey)
+		}
+		_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM local_meta WHERE target_key=?`, oldServiceKey)
+	}
+
+	if oldServiceKey != "" {
+		if len(newSvcKeys) == 1 && newSvcKeys[0] != oldServiceKey {
+			_, _ = s.st.DB.ExecContext(ctx, `
+				INSERT OR IGNORE INTO ignore_rule(service_key, mode, target_digest, target_tag, note, created_at, prefix, ignored_tags_json)
+				SELECT ?, mode, target_digest, target_tag, note, created_at, prefix, ignored_tags_json
+				FROM ignore_rule WHERE service_key=?`, newSvcKeys[0], oldServiceKey)
+		}
+		_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM ignore_rule WHERE service_key=?`, oldServiceKey)
+		_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM finding WHERE service_key=?`, oldServiceKey)
 	}
 }
 

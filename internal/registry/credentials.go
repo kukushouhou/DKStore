@@ -73,13 +73,13 @@ func SplitActualRegistryAndRepo(rawImageRef string) (regHost, repoPath string) {
 	}
 	if strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost") {
 		host := NormalizeCredentialRegistryHost(first)
-		rest = strings.Trim(rest, "/")
+		rest = strings.ToLower(strings.Trim(rest, "/"))
 		if host == "docker.io" && !strings.Contains(rest, "/") {
 			rest = "library/" + rest
 		}
 		return host, rest
 	}
-	return "docker.io", strings.Trim(s, "/")
+	return "docker.io", strings.ToLower(strings.Trim(s, "/"))
 }
 
 // NormalizeCredentialScope 将用户输入的仓库域名、命名空间路径、完整镜像引用或 docker pull 命令
@@ -296,6 +296,19 @@ func (c *Client) getCredentialForRepo(ctx context.Context, reg, repo string) (*C
 }
 
 var sqlErrNoRows = errors.New("no matching registry credential")
+
+// ociEndpointForRef 返回针对该镜像引用发起 OCI Distribution v2 请求时应使用的 (registryHost, repoPath)：
+// 当 ref.Raw 带有显式第三方/付费加速镜像域名且用户为该独立域名配置了凭证时，直接走该镜像站域名而非归一化后的官方域名。
+func (c *Client) ociEndpointForRef(ctx context.Context, ref version.ParsedRef) (string, string) {
+	if c != nil && strings.TrimSpace(ref.Raw) != "" {
+		if actualHost, actualRepo := SplitActualRegistryAndRepo(ref.Raw); actualHost != "" && actualRepo != "" && actualHost != ref.Registry {
+			if cr, err := c.getCredentialForRepo(ctx, actualHost, actualRepo); err == nil && cr != nil && cr.Username != "" {
+				return actualHost, actualRepo
+			}
+		}
+	}
+	return ref.Registry, ref.Repository
+}
 
 // CredentialForRef 返回指定镜像引用按最长前缀匹配的仓库凭证（未配置时返回 nil）。
 // 若 ref.Raw 带有显式第三方/付费加速域名（如 docker.1ms.run/...），严格按实际请求域名匹配，不误用 docker.io 官方凭证。
@@ -525,7 +538,8 @@ func (c *Client) probeWithExplicitCred(
 		return resp.StatusCode, nil
 	}
 	www := strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))
-	if strings.HasPrefix(strings.ToLower(www), "basic ") || www == "" {
+	lowerWWW := strings.ToLower(www)
+	if lowerWWW == "basic" || strings.HasPrefix(lowerWWW, "basic ") || www == "" {
 		respBasic, bErr := send("", cred)
 		if bErr != nil {
 			return 0, bErr

@@ -94,12 +94,25 @@ func (a *Adapter) ReconcileBackupContainers(ctx context.Context) error {
 			continue
 		}
 		if live, exists := existingByName[origName]; exists {
-			if strings.EqualFold(live.State, "running") || !wasRunning {
+			// 若断电发生在同名新容器刚 create 但尚未 start 的瞬间，且更新前原容器处于运行态：
+			// 移除未启动的半成品空壳容器，并继续往下将原备份容器改回原名并重新拉起。
+			if wasRunning && strings.EqualFold(strings.TrimSpace(live.State), "created") {
+				delOK := false
+				if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(live.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
+					delOK = resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound
+					_ = resp.Body.Close()
+				}
+				if !delOK {
+					continue
+				}
+				delete(existingByName, origName)
+			} else {
+				// 正式容器已落定（正在运行、更新前本就停止、或已运行后正常退出）：清理遗留的隐藏备份容器（保留全部数据卷）。
 				if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(c.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
 					_ = resp.Body.Close()
 				}
+				continue
 			}
-			continue
 		}
 		renResp, err := execTr.RequestDocker(ctx, http.MethodPost,
 			"/containers/"+url.PathEscape(c.ID)+"/rename?name="+url.QueryEscape(origName), nil, nil)

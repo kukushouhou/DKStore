@@ -52,8 +52,38 @@ start_daemon() {
         ;;
     esac
   fi
-  nohup "${BIN}" --listen ":8090" --data "${VAR_DIR}" >> "${LOG_FILE}" 2>&1 &
-  echo $! > "${PID_FILE}"
+  nohup "${BIN}" --listen ":8090" --data "${VAR_DIR}" </dev/null >> "${LOG_FILE}" 2>&1 &
+  pid="$!"
+  echo "${pid}" > "${PID_FILE}"
+  i=0
+  ready=0
+  while [ "${i}" -lt 80 ] && is_dkstore_pid "${pid}"; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsS --max-time 1 "http://127.0.0.1:8090/api/v1/health" >/dev/null 2>&1; then
+        sleep 0.1
+        if is_dkstore_pid "${pid}"; then
+          ready=1
+        fi
+        break
+      fi
+    elif [ "${i}" -ge 10 ]; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if ! is_dkstore_pid "${pid}"; then
+    rm -f "${PID_FILE}" 2>/dev/null || true
+    return 1
+  fi
+  if [ "${ready}" -ne 1 ] && command -v curl >/dev/null 2>&1; then
+    if ! curl -fsS --max-time 1 "http://127.0.0.1:8090/api/v1/health" >/dev/null 2>&1 || ! is_dkstore_pid "${pid}"; then
+      kill "${pid}" 2>/dev/null || true
+      rm -f "${PID_FILE}" 2>/dev/null || true
+      return 1
+    fi
+  fi
   return 0
 }
 
@@ -79,7 +109,7 @@ stop_daemon() {
 
 case "$1" in
   start)
-    start_daemon
+    start_daemon || exit 1
     exit 0
     ;;
   stop)

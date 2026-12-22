@@ -2,6 +2,7 @@ package synology
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -423,7 +424,10 @@ func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform
 			// SYNO.FileStation 仅能访问群晖共享文件夹范围，对共享文件夹之外的宿主机系统路径（如 /var/run/docker.sock、/etc/localtime）无探测与建目录权限，不返回误报的 Exists=false。
 			continue
 		}
-		exists, isDir, _ := a.dsmCli.statDSMPath(ctx, sp)
+		exists, isDir, sErr := a.dsmCli.statDSMPath(ctx, sp)
+		if sErr != nil {
+			return nil, sErr
+		}
 		out = append(out, platform.DirCheckItem{
 			Path:   p,
 			Exists: exists,
@@ -457,6 +461,7 @@ type dsmDirOccupant struct {
 	id               string
 	label            string
 	running          bool
+	isStandalone     bool
 	workDir          string
 	workDirProtected bool
 	mounts           []string
@@ -662,7 +667,16 @@ func (a *Adapter) collectDSMDirOccupantsFromSnapshot(shares []dsmShareEntry, sna
 
 	for _, sc := range snap.standalone {
 		c := sc.summary
-		cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+		cn := a.lookupContainerRealName(c)
+		if sc.hasDet {
+			if detName := strings.TrimPrefix(strings.TrimSpace(sc.details.Name), "/"); detName != "" {
+				if stripped := stripComposeRecreateHashPrefix(detName); stripped != "" {
+					cn = stripped
+				} else {
+					cn = detName
+				}
+			}
+		}
 		cProj := strings.TrimSpace(c.Label("com.docker.compose.project"))
 		if cProj == "" && sc.hasDet {
 			cProj = strings.TrimSpace(sc.details.Config.Labels["com.docker.compose.project"])
@@ -694,6 +708,7 @@ func (a *Adapter) collectDSMDirOccupantsFromSnapshot(shares []dsmShareEntry, sna
 		out = append(out, dsmDirOccupant{
 			label:            label,
 			running:          running,
+			isStandalone:     cProj == "",
 			workDir:          normWork,
 			workDirProtected: workProt,
 			mounts:           mounts,
@@ -812,6 +827,15 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 		return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	subs, err := a.dsmCli.listSubDirs(ctx, sp)
+	for depth := 0; err != nil && depth < 6 && !isDSMSharedFolderRoot(sp); depth++ {
+		var de *DSMError
+		if !errors.As(err, &de) || (de.Code != 408 && de.Code != 401) {
+			break
+		}
+		sp = path.Dir(sp)
+		rp = path.Dir(rp)
+		subs, err = a.dsmCli.listSubDirs(ctx, sp)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -936,6 +960,9 @@ func (a *Adapter) checkDSMComposeSaveDirViaFileStation(
 	owner, state := matchDSMDirOccupant(rp, occupants, func(oc dsmDirOccupant) bool {
 		if project == nil {
 			return false
+		}
+		if project.MigratingStandalone {
+			return effName != "" && oc.isStandalone && strings.EqualFold(oc.label, effName)
 		}
 		if project.DSMProjectID != "" && oc.id == project.DSMProjectID {
 			if oc.workDir == rp {
@@ -1384,12 +1411,107 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	if a.dsmCli == nil {
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(i18n.NewHostError("dsm.not_configured", nil))}
 	}
+	// 1. 在停止和删除原单容器前，先完成全部 YAML、项目名、共享文件夹路径、同名项目冲突、存放目录占用及镜像预拉取校验
+	svcImgs, err := docker.ValidateComposeYAML(req.Content)
+	if err != nil {
+		return nil, err
+	}
+	projName := strings.TrimSpace(req.ProjectName)
+	if !docker.IsValidCreateEntityName(projName) {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	rawDir := strings.TrimSpace(req.ComposePath)
+	if strings.HasSuffix(strings.ToLower(rawDir), ".yaml") || strings.HasSuffix(strings.ToLower(rawDir), ".yml") {
+		rawDir = path.Dir(strings.ReplaceAll(rawDir, "\\", "/"))
+	}
+	shares, shErr := a.dsmCli.listSharedFolders(ctx)
+	if shErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
+	}
+	sharePath, realPath, ok := resolveDSMSharePathWithShares(shares, rawDir)
+	if !ok || sharePath == "/" {
+		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
+	}
+	envSharePath := path.Join(sharePath, ".env")
+	if strings.TrimSpace(req.EnvPath) != "" {
+		cleanEnv, vErr := transport.ValidateFullWriteFilePath(req.EnvPath)
+		if vErr != nil {
+			return nil, vErr
+		}
+		sp, _, envOk := resolveDSMSharePathWithShares(shares, cleanEnv)
+		if !envOk || sp == "/" || path.Dir(sp) == "/" || path.Dir(sp) == "." {
+			return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+		}
+		envSharePath = sp
+	}
+	if projs, lErr := a.dsmCli.ListProjects(ctx); lErr == nil {
+		for _, p := range projs {
+			if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
+				return nil, &platform.UpdateError{
+					Code:    "external_conflict",
+					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
+				}
+			}
+		}
+	}
+
 	cName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
-	origProfile, wasRunning, err := a.dsmCli.GetContainerProfile(ctx, cName)
+	if chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, cName, &platform.ProjectInfo{Name: cName, MigratingStandalone: true}, realPath, ""); cErr == nil && chk != nil &&
+		(chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
+		return nil, &platform.UpdateError{
+			Code:    "external_conflict",
+			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+		}
+	}
+
+	origProfile, origDet, err := a.dsmCli.GetContainerDetails(ctx, cName)
 	if err != nil {
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(err)}
 	}
+	if origProfile == nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: "empty container profile for " + cName}
+	}
+	wasRunning := origDet.State.Running
 	backupProfile := cloneProfile(origProfile)
+	if hasDSMExtraEngineBindMount(origProfile, origDet) {
+		var shareSupportedVols []platform.VolumeBinding
+		for _, v := range mergeDSMStandaloneVolumes(shares, origProfile, origDet) {
+			if sp, _, vOk := resolveDSMSharePathWithShares(shares, strings.TrimSpace(v.HostPath)); vOk && sp != "" && sp != "/" {
+				shareSupportedVols = append(shareSupportedVols, v)
+			}
+		}
+		if len(shareSupportedVols) > 0 {
+			applyDSMVolumesToProfileWithShares(shares, backupProfile, shareSupportedVols)
+		}
+	}
+
+	// 预先拉取所有已解析的服务镜像，确保网络失败、401/404 等拉取异常不会触碰正在运行的原容器
+	var preEnvMap map[string]string
+	if req.EnvContent != nil {
+		preEnvMap = docker.ParseDotEnv([]byte(*req.EnvContent))
+	} else if eb, dErr := a.dsmCli.downloadDSMFile(ctx, envSharePath); dErr == nil {
+		preEnvMap = docker.ParseDotEnv(eb)
+	}
+	seenPull := make(map[string]bool)
+	for _, rawTpl := range svcImgs {
+		resolved := strings.TrimSpace(docker.ExpandEnv(rawTpl, preEnvMap))
+		if resolved == "" || strings.Contains(resolved, "$") || seenPull[resolved] {
+			continue
+		}
+		seenPull[resolved] = true
+		repo, tag := splitDSMRepoTag(resolved)
+		authUser, authPass := decodeRegistryAuth(strings.TrimSpace(req.RegistryAuths[resolved]))
+		if authUser != "" {
+			regURL, _ := splitDSMRegistryAndRepo(repo)
+			a.dsmCli.ensureRegistryRegistered(ctx, regURL)
+		}
+		if pErr := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); pErr != nil {
+			return nil, &platform.UpdateError{
+				Code:    "pull_failed",
+				Message: fmt.Sprintf("%s:%s — %s", repo, tag, biErr(pErr)),
+			}
+		}
+	}
 
 	if wasRunning {
 		if err := a.dsmCli.StopContainer(ctx, cName); err != nil {
@@ -1406,11 +1528,59 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	res, createErr := a.CreateComposeProject(ctx, req, onProgress)
 	if createErr != nil {
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dsmDefaultTimeout)
-		_ = a.dsmCli.CreateContainer(restoreCtx, backupProfile, wasRunning)
+		rErr := a.dsmCli.CreateContainer(restoreCtx, backupProfile, wasRunning)
 		cancel()
-		return nil, createErr
+		var restoreNote string
+		if rErr != nil {
+			restoreNote = " | " + bi(
+				"恢复原容器失败，请在 Container Manager 中手动检查："+i18n.LocalizeErr(i18n.ZhCN, rErr),
+				"failed to restore original container, please check in Container Manager: "+i18n.LocalizeErr(i18n.EnUS, rErr),
+			)
+		} else {
+			restoreNote = " | " + bi("已自动恢复原容器", "original container restored")
+		}
+		var ue *platform.UpdateError
+		if errors.As(createErr, &ue) {
+			return nil, &platform.UpdateError{Code: ue.Code, Message: ue.Message + restoreNote}
+		}
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(createErr) + restoreNote}
 	}
 	return res, nil
+}
+
+func hasAnyDSMHostBindPath(vols []platform.VolumeBinding) bool {
+	for _, v := range vols {
+		if strings.HasPrefix(strings.TrimSpace(v.HostPath), "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func applyDSMVolumesToProfileWithShares(shares []dsmShareEntry, prof map[string]any, vols []platform.VolumeBinding) {
+	items := make([]map[string]any, 0, len(vols))
+	for _, v := range vols {
+		hp := strings.TrimSpace(v.HostPath)
+		cp := strings.TrimSpace(v.ContainerPath)
+		if hp == "" || cp == "" {
+			continue
+		}
+		if len(shares) > 0 && strings.HasPrefix(hp, "/volume") {
+			if sp, _, ok := resolveDSMSharePathWithShares(shares, hp); ok && sp != "/" {
+				hp = sp
+			}
+		}
+		mode := strings.ToLower(strings.TrimSpace(v.Mode))
+		if mode != "ro" {
+			mode = "rw"
+		}
+		items = append(items, map[string]any{
+			"host_volume_file": hp,
+			"mount_point":      cp,
+			"type":             mode,
+		})
+	}
+	prof["volume_bindings"] = items
 }
 
 func (a *Adapter) applyDSMVolumesToProfile(ctx context.Context, prof map[string]any, vols []platform.VolumeBinding) {
@@ -1482,6 +1652,7 @@ func dsmStandaloneParamUnsupportedErr() *platform.UpdateError {
 
 func validateDSMStandaloneSupported(
 	shares []dsmShareEntry,
+	requireShares bool,
 	vols []platform.VolumeBinding,
 	devs []platform.DeviceBinding,
 	user string,
@@ -1501,7 +1672,10 @@ func validateDSMStandaloneSupported(
 		if !strings.HasPrefix(hp, "/") {
 			return dsmStandaloneParamUnsupportedErr()
 		}
-		if len(shares) > 0 {
+		if requireShares || len(shares) > 0 {
+			if len(shares) == 0 {
+				return dsmStandaloneParamUnsupportedErr()
+			}
 			sp, _, ok := resolveDSMSharePathWithShares(shares, hp)
 			if !ok || sp == "" || sp == "/" {
 				return dsmStandaloneParamUnsupportedErr()
@@ -1531,14 +1705,23 @@ func (a *Adapter) CreateStandaloneContainer(
 	if imgRef == "" {
 		return nil, i18n.NewEngineError(i18n.MsgComposeInvalidYAML, "missing image")
 	}
-	shares, _ := a.dsmCli.listSharedFolders(ctx)
-	if err := validateDSMStandaloneSupported(shares, req.Volumes, req.Devices, req.User, req.CapAdd, req.Hostname, req.ExtraHosts); err != nil {
+	needShares := hasAnyDSMHostBindPath(req.Volumes)
+	var shares []dsmShareEntry
+	if needShares {
+		var shErr error
+		shares, shErr = a.dsmCli.listSharedFolders(ctx)
+		if shErr != nil {
+			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
+		}
+	}
+	if err := validateDSMStandaloneSupported(shares, needShares, req.Volumes, req.Devices, req.User, req.CapAdd, req.Hostname, req.ExtraHosts); err != nil {
 		return nil, err
 	}
 
 	if containers, err := a.dsmCli.ListContainers(ctx); err == nil {
 		for _, c := range containers {
-			if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"), cName) {
+			raw := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+			if strings.EqualFold(raw, cName) || strings.EqualFold(stripComposeRecreateHashPrefix(raw), cName) {
 				return nil, &platform.UpdateError{
 					Code:    "external_conflict",
 					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, cName),
@@ -1594,7 +1777,8 @@ func (a *Adapter) CreateStandaloneContainer(
 	var foundID, foundImgID, foundState string
 	if containers, lErr := a.dsmCli.ListContainers(ctx); lErr == nil {
 		for _, c := range containers {
-			if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"), cName) {
+			raw := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+			if strings.EqualFold(raw, cName) || strings.EqualFold(stripComposeRecreateHashPrefix(raw), cName) {
 				foundID = c.ID
 				foundImgID = c.ImageID
 				foundState = c.State.Status

@@ -269,3 +269,115 @@ func TestNormalizeCredentialScope_LocalhostPortIPv6AndBareImages(t *testing.T) {
 		}
 	}
 }
+
+func TestBearerRealmRejectsHTTPSToHTTPDowngradeOnSameHostname(t *testing.T) {
+	ctx := context.Background()
+	var tokenSrvHits int
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenSrvHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"token":"plain-tok"}`))
+	}))
+	defer tokenSrv.Close()
+
+	cli := New(nil, nil)
+	creds := &Creds{Username: "alice", Secret: "s3cr3t"}
+
+	// 1. HTTPS target receiving plain http:// realm on the SAME hostname must reject downgrade without sending credentials
+	httpsTarget := strings.Replace(tokenSrv.URL, "http://", "https://", 1) + "/v2/team/app/manifests/1.0"
+	wwwHeader := `Bearer realm="` + tokenSrv.URL + `/token",service="harbor-registry"`
+	if _, _, err := cli.acquireBearerTokenForTarget(ctx, httpsTarget, wwwHeader, creds); err == nil {
+		t.Fatal("expected HTTPS-to-HTTP bearer realm downgrade to be rejected")
+	}
+	if tokenSrvHits != 0 {
+		t.Fatalf("expected 0 requests sent to downgraded plain HTTP realm, got %d", tokenSrvHits)
+	}
+
+	// 2. Plain HTTP target (e.g. LAN HTTP registry) with matching plain HTTP realm on same hostname is allowed
+	httpTarget := tokenSrv.URL + "/v2/team/app/manifests/1.0"
+	tok, _, err := cli.acquireBearerTokenForTarget(ctx, httpTarget, wwwHeader, creds)
+	if err != nil || tok != "plain-tok" {
+		t.Fatalf("expected plain-HTTP local registry bearer exchange to succeed, got tok=%q err=%v", tok, err)
+	}
+}
+
+func TestPaidMirrorOCITagsFallbackHitsMirrorDomainNotDockerIO(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	box, err := secret.LoadOrCreate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer hubSrv.Close()
+
+	dockerIOSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected OCI fallback request leaked to official docker.io: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer dockerIOSrv.Close()
+
+	var mirrorAuthedHits int
+	mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok {
+			// Bare "Basic" without trailing space (RFC 7617)
+			w.Header().Set("WWW-Authenticate", "Basic")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if u != "vipuser" || p != "viptoken" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		mirrorAuthedHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"myorg/private-app","tags":["1.0.0","1.1.0"]}`))
+	}))
+	defer mirrorSrv.Close()
+
+	cli := New(st, box)
+	cli.BaseURLOverride = map[string]string{
+		"hub.docker.com":    hubSrv.URL,
+		"docker.io":         dockerIOSrv.URL,
+		"docker.1ms.run":    mirrorSrv.URL,
+	}
+	if err := cli.SaveCredential(ctx, Creds{
+		Registry: "docker.1ms.run",
+		Username: "vipuser",
+		Secret:   "viptoken",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ref, err := version.ParseImageRef("docker.1ms.run/myorg/private-app:1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := cli.FetchRecentTags(ctx, ref, 3, true)
+	if err != nil {
+		t.Fatalf("FetchRecentTags via paid mirror OCI fallback failed: %v", err)
+	}
+	if len(tags) != 2 || mirrorAuthedHits == 0 {
+		t.Fatalf("expected 2 tags from docker.1ms.run with bare Basic challenge, got tags=%+v hits=%d", tags, mirrorAuthedHits)
+	}
+	if gotKey := cli.EffectiveRepoKey(ctx, ref); gotKey != "docker.1ms.run/myorg/private-app" {
+		t.Fatalf("expected EffectiveRepoKey to use authenticated mirror domain, got %q", gotKey)
+	}
+	sampleDig := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	cli.RecordImageTags(ctx, ref, []string{sampleDig}, []string{"1.0.0"})
+	if hits := cli.LookupTagsByDigestOrConfig(ctx, ref, sampleDig, "", "", "linux/amd64", nil); len(hits) != 1 || hits[0] != "1.0.0" {
+		t.Fatalf("expected RecordImageTags & LookupTagsByDigestOrConfig key parity on paid mirror, got %v", hits)
+	}
+	if h, rp := SplitActualRegistryAndRepo("ghcr.io/MyOrg/MyApp:1.0-Alpine"); h != "ghcr.io" || rp != "myorg/myapp" {
+		t.Fatalf("expected SplitActualRegistryAndRepo to lowercase repo path, got host=%q repo=%q", h, rp)
+	}
+}

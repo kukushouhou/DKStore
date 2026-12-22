@@ -787,6 +787,8 @@ const zhCN = {
     credSecretGenericPh: '请输入访问令牌或密码',
     credTestConnBtn: '测试连接',
     credTestOkMsg: '凭证验证通过（{scope}）',
+    credSavedAuthFailedMsg:
+      '已保存的仓库凭证认证未通过（可能已过期或权限不足），请更新访问令牌后重试',
     credSaveContinueInstallBtn: '保存并继续安装',
     credSaveContinueUpdateBtn: '保存并继续',
     credSaveRecheckBtn: '保存并重新检查',
@@ -2242,6 +2244,8 @@ const enUS: Dict = {
     credSecretGenericPh: 'Enter access token or password',
     credTestConnBtn: 'Test Connection',
     credTestOkMsg: 'Credential verified ({scope})',
+    credSavedAuthFailedMsg:
+      'The saved registry credential failed authentication (expired or insufficient permissions). Please update the token and try again.',
     credSaveContinueInstallBtn: 'Save & Continue Install',
     credSaveContinueUpdateBtn: 'Save & Continue',
     credSaveRecheckBtn: 'Save & Recheck',

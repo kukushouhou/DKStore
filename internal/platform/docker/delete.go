@@ -864,7 +864,7 @@ func (a *Adapter) collectOtherContainerMountRefs(
 ) []externalMountRef {
 	var out []externalMountRef
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" || (skip != nil && skip(cs)) {
+		if isDKStoreBackupContainer(cs.Names, "") || (skip != nil && skip(cs)) {
 			continue
 		}
 		raw := make(map[string]any)

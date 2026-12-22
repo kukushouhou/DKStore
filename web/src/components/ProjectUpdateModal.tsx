@@ -165,6 +165,7 @@ function ProjectUpdateModalBody({
   const [envPath, setEnvPath] = useState('')
   const [pendingAuthCtx, setPendingAuthCtx] = useState<{
     image: string
+    hasSavedCred?: boolean
     opts?: {
       confirmRemoveServices?: boolean
       deleteRemovedImages?: boolean
@@ -447,7 +448,11 @@ function ProjectUpdateModalBody({
         const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
         if (missingAuth) {
           setSubmittingYaml(false)
-          setPendingAuthCtx({ image: missingAuth.image, opts })
+          setPendingAuthCtx({
+            image: missingAuth.image,
+            hasSavedCred: Boolean(missingAuth.hasSavedCred),
+            opts,
+          })
           return
         }
       } catch {
@@ -1100,6 +1105,7 @@ function ProjectUpdateModalBody({
         open={Boolean(pendingAuthCtx)}
         trigger="update"
         pendingImage={pendingAuthCtx?.image}
+        authFailedWithSavedCred={Boolean(pendingAuthCtx?.hasSavedCred)}
         existingCreds={regCredsQuery.data?.items ?? []}
         onClose={() => setPendingAuthCtx(null)}
         onSaved={() => {

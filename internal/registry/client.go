@@ -286,6 +286,12 @@ func (c *Client) CheckManifest(ctx context.Context, ref version.ParsedRef, hostP
 	})
 }
 
+// EffectiveRepoKey 返回镜像引用在当前已保存凭证下的实际缓存仓库键（例如为付费加速域名配置了专属凭证时返回 "docker.1ms.run/org/app"，否则返回规范化 "docker.io/org/app"）。
+func (c *Client) EffectiveRepoKey(ctx context.Context, ref version.ParsedRef) string {
+	effReg, effRepo := c.ociEndpointForRef(ctx, ref)
+	return effReg + "/" + effRepo
+}
+
 // CheckManifestEx 执行 0 配额优先的 Manifest 检查（附录 D.1）：
 // 1. Docker Hub 标签优先调用 hub.docker.com/v2/repositories/.../tags/{tag}（0 Registry 拉取配额，同时拿到 RepoDigest 与各架构 PlatformDigest）；
 //    仅当调用方明确需要 ConfigDigest（NeedConfig）或网页端接口不可用/未命中（如私有镜像）时，才回退到 Registry v2。
@@ -295,10 +301,10 @@ func (c *Client) CheckManifestEx(ctx context.Context, ref version.ParsedRef, opt
 	if tag == "" {
 		tag = ref.Digest
 	}
-	repoKey := ref.Registry + "/" + ref.Repository
-	cacheKey := fmt.Sprintf("manifest:%s/%s:%s@%s", ref.Registry, ref.Repository, tag, opts.HostPlatform)
+	repoKey := c.EffectiveRepoKey(ctx, ref)
+	cacheKey := fmt.Sprintf("manifest:%s:%s@%s", repoKey, tag, opts.HostPlatform)
 	localDig := NormalizeDigest(opts.LocalRepoDigest)
-	sessKey := fmt.Sprintf("%s/%s:%s@%s|dig=%s|cfg=%t", ref.Registry, ref.Repository, tag, opts.HostPlatform, localDig, opts.NeedConfig)
+	sessKey := fmt.Sprintf("%s:%s@%s|dig=%s|cfg=%t", repoKey, tag, opts.HostPlatform, localDig, opts.NeedConfig)
 	sess := getCheckSession(ctx)
 	if sess != nil {
 		if cached, ok := sess.getManifest(sessKey); ok && cached.RepoDigest != "" && (!opts.NeedConfig || cached.ConfigDigest != "") {
@@ -355,12 +361,13 @@ func (c *Client) fetchManifestRemote(
 		}
 	}
 
-	baseURL := c.registryAPIBase(ref.Registry)
-	manifestURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ref.Repository, url.PathEscape(tag))
+	ociReg, ociRepo := c.ociEndpointForRef(ctx, ref)
+	baseURL := c.registryAPIBase(ociReg)
+	manifestURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ociRepo, url.PathEscape(tag))
 
 	// 2. 当本地已有 RepoDigest 且无需强制获取 ConfigDigest 时，先发 HEAD 免费核对 Docker-Content-Digest
 	if localDig != "" && !opts.NeedConfig {
-		hResp, _, hErr := c.doRegistryRequest(ctx, ref.Registry, ref.Repository, http.MethodHead, manifestURL, acceptManifestHeaders)
+		hResp, _, hErr := c.doRegistryRequest(ctx, ociReg, ociRepo, http.MethodHead, manifestURL, acceptManifestHeaders)
 		if hErr == nil {
 			headDig := NormalizeDigest(hResp.Header.Get("Docker-Content-Digest"))
 			if headDig != "" && headDig == localDig {
@@ -382,7 +389,7 @@ func (c *Client) fetchManifestRemote(
 	}
 
 	// 3. 发 GET 获取完整 Manifest/Index（必要时进一步解析对应架构的 PlatformDigest 与 ConfigDigest）
-	resp, body, err := c.doRegistryRequest(ctx, ref.Registry, ref.Repository, http.MethodGet, manifestURL, acceptManifestHeaders)
+	resp, body, err := c.doRegistryRequest(ctx, ociReg, ociRepo, http.MethodGet, manifestURL, acceptManifestHeaders)
 	if err != nil {
 		if hubFallback != nil {
 			if b, mErr := json.Marshal(hubFallback); mErr == nil {
@@ -437,8 +444,8 @@ func (c *Client) fetchManifestRemote(
 		// 多架构 Index：仅在平台摘要与本地摘要不同或明确需要 ConfigDigest 时拉取平台子 Manifest
 		samePlat := localDig != "" && res.PlatformDigest != "" && res.PlatformDigest == localDig
 		if res.PlatformDigest != "" && (!samePlat || opts.NeedConfig) {
-			pURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ref.Repository, res.PlatformDigest)
-			if _, pBody, pErr := c.doRegistryRequest(ctx, ref.Registry, ref.Repository, http.MethodGet, pURL, acceptManifestHeaders); pErr == nil {
+			pURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ociRepo, res.PlatformDigest)
+			if _, pBody, pErr := c.doRegistryRequest(ctx, ociReg, ociRepo, http.MethodGet, pURL, acceptManifestHeaders); pErr == nil {
 				res.ConfigDigest = parseConfigDigest(pBody)
 				if res.VersionLabel == "" {
 					res.VersionLabel = parseAnnotationVersion(pBody)
@@ -675,8 +682,9 @@ func (c *Client) FetchRecentTags(ctx context.Context, ref version.ParsedRef, max
 	if maxPages > 5 {
 		maxPages = 5
 	}
-	cacheKey := fmt.Sprintf("tags:%s/%s", ref.Registry, ref.Repository)
-	sessKey := fmt.Sprintf("%s/%s:p=%d", ref.Registry, ref.Repository, maxPages)
+	effReg, effRepo := c.ociEndpointForRef(ctx, ref)
+	cacheKey := fmt.Sprintf("tags:%s/%s", effReg, effRepo)
+	sessKey := fmt.Sprintf("%s/%s:p=%d", effReg, effRepo, maxPages)
 	sess := getCheckSession(ctx)
 	if sess != nil {
 		if cached, ok := sess.getTags(sessKey); ok {
@@ -695,26 +703,27 @@ func (c *Client) FetchRecentTags(ctx context.Context, ref version.ParsedRef, max
 		}
 	}
 
-	val, err := c.flight.do("tags:"+sessKey, func() (any, error) {
+	val, err := c.flight.doCtx(ctx, "tags:"+sessKey, func(fCtx context.Context) (any, error) {
 		var (
 			entries []TagDigestEntry
 			fErr    error
 		)
+		ociReg, ociRepo := c.ociEndpointForRef(fCtx, ref)
 		if ref.Registry == "docker.io" {
-			entries, fErr = c.fetchDockerHubTags(ctx, ref.Repository, maxPages)
-			if fErr != nil && c.CredentialForRef(ctx, ref) != nil {
-				if ociEntries, ociErr := c.fetchOCITagsList(ctx, "docker.io", ref.Repository, 5); ociErr == nil {
+			entries, fErr = c.fetchDockerHubTags(fCtx, ref.Repository, maxPages)
+			if fErr != nil && c.CredentialForRef(fCtx, ref) != nil {
+				if ociEntries, ociErr := c.fetchOCITagsList(fCtx, ociReg, ociRepo, 5); ociErr == nil {
 					entries, fErr = ociEntries, nil
 				}
 			}
 		} else {
-			entries, fErr = c.fetchOCITagsList(ctx, ref.Registry, ref.Repository, 5)
+			entries, fErr = c.fetchOCITagsList(fCtx, ociReg, ociRepo, 5)
 		}
 		if fErr != nil {
 			return nil, fErr
 		}
 		if b, mErr := json.Marshal(entries); mErr == nil {
-			c.putCache(ctx, cacheKey, b, 6*time.Hour)
+			c.putCache(fCtx, cacheKey, b, 6*time.Hour)
 		}
 		return entries, nil
 	})
@@ -857,7 +866,8 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 			if opts.Remote {
 				remoteHits, rErr := c.searchDockerHubTagsByNameWithSize(ctx, ref.Repository, q, 100)
 				if rErr != nil && c.CredentialForRef(ctx, ref) != nil {
-					if ociEntries, ociErr := c.fetchOCITagsList(ctx, "docker.io", ref.Repository, maxModalOCIPages); ociErr == nil {
+					ociReg, ociRepo := c.ociEndpointForRef(ctx, ref)
+					if ociEntries, ociErr := c.fetchOCITagsList(ctx, ociReg, ociRepo, maxModalOCIPages); ociErr == nil {
 						for _, e := range ociEntries {
 							if strings.Contains(strings.ToLower(e.Name), qLower) {
 								remoteHits = append(remoteHits, e)
@@ -1001,8 +1011,9 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 }
 
 func (c *Client) fetchFullTagsForModal(ctx context.Context, ref version.ParsedRef, bypassCache bool) ([]TagDigestEntry, error) {
-	fullCacheKey := fmt.Sprintf("tags_full:%s/%s", ref.Registry, ref.Repository)
-	recentCacheKey := fmt.Sprintf("tags:%s/%s", ref.Registry, ref.Repository)
+	effReg, effRepo := c.ociEndpointForRef(ctx, ref)
+	fullCacheKey := fmt.Sprintf("tags_full:%s/%s", effReg, effRepo)
+	recentCacheKey := fmt.Sprintf("tags:%s/%s", effReg, effRepo)
 
 	readCached := func() ([]TagDigestEntry, bool) {
 		if b, ok := c.getCache(ctx, fullCacheKey); ok {
@@ -1026,27 +1037,28 @@ func (c *Client) fetchFullTagsForModal(ctx context.Context, ref version.ParsedRe
 		}
 	}
 
-	val, err := c.flight.do("tags_full:"+ref.Registry+"/"+ref.Repository, func() (any, error) {
+	val, err := c.flight.doCtx(ctx, "tags_full:"+effReg+"/"+effRepo, func(fCtx context.Context) (any, error) {
 		var (
 			entries []TagDigestEntry
 			fErr    error
 		)
+		ociReg, ociRepo := c.ociEndpointForRef(fCtx, ref)
 		if ref.Registry == "docker.io" {
-			entries, fErr = c.fetchDockerHubAllTags(ctx, ref.Repository, maxModalHubPages)
-			if fErr != nil && c.CredentialForRef(ctx, ref) != nil {
-				if ociEntries, ociErr := c.fetchOCITagsList(ctx, "docker.io", ref.Repository, maxModalOCIPages); ociErr == nil {
+			entries, fErr = c.fetchDockerHubAllTags(fCtx, ref.Repository, maxModalHubPages)
+			if fErr != nil && c.CredentialForRef(fCtx, ref) != nil {
+				if ociEntries, ociErr := c.fetchOCITagsList(fCtx, ociReg, ociRepo, maxModalOCIPages); ociErr == nil {
 					entries, fErr = ociEntries, nil
 				}
 			}
 		} else {
-			entries, fErr = c.fetchOCITagsList(ctx, ref.Registry, ref.Repository, maxModalOCIPages)
+			entries, fErr = c.fetchOCITagsList(fCtx, ociReg, ociRepo, maxModalOCIPages)
 		}
 		if fErr != nil {
 			return nil, fErr
 		}
 		if b, mErr := json.Marshal(entries); mErr == nil {
-			c.putCache(ctx, fullCacheKey, b, 6*time.Hour)
-			c.putCache(ctx, recentCacheKey, b, 6*time.Hour)
+			c.putCache(fCtx, fullCacheKey, b, 6*time.Hour)
+			c.putCache(fCtx, recentCacheKey, b, 6*time.Hour)
 		}
 		return entries, nil
 	})
@@ -1949,7 +1961,7 @@ func (c *Client) RecordImageTags(ctx context.Context, ref version.ParsedRef, dig
 	if c == nil || c.st == nil || len(digests) == 0 || len(tags) == 0 || ref.Registry == "" || ref.Repository == "" {
 		return
 	}
-	repoKey := ref.Registry + "/" + ref.Repository
+	repoKey := c.EffectiveRepoKey(ctx, ref)
 	var cleanedTags []string
 	seenTag := make(map[string]bool, len(tags))
 	for _, raw := range tags {
@@ -1988,7 +2000,9 @@ func (c *Client) LookupTagsByDigestOrConfig(
 	if targetDigest == "" && targetPlatformDigest == "" && targetConfigDigest == "" {
 		return nil
 	}
-	repoKey := ref.Registry + "/" + ref.Repository
+	ociReg, ociRepo := c.ociEndpointForRef(ctx, ref)
+	repoKey := ociReg + "/" + ociRepo
+	normRepoKey := ref.Registry + "/" + ref.Repository
 
 	var matched []string
 	seen := make(map[string]bool)
@@ -2000,12 +2014,22 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		}
 	}
 
+	readDigestCache := func(d string) []string {
+		if cached := c.getDigestTagCache(ctx, repoKey, d); len(cached) > 0 {
+			return cached
+		}
+		if normRepoKey != "" && normRepoKey != repoKey {
+			return c.getDigestTagCache(ctx, normRepoKey, d)
+		}
+		return nil
+	}
+
 	hadRemoteProbeCache := false
 	for _, d := range []string{targetDigest, targetPlatformDigest} {
 		if d == "" {
 			continue
 		}
-		if cached := c.getDigestTagCache(ctx, repoKey, d); len(cached) > 0 {
+		if cached := readDigestCache(d); len(cached) > 0 {
 			hadRemoteProbeCache = true
 			for _, t := range cached {
 				add(t)
@@ -2013,7 +2037,7 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		}
 	}
 	if targetConfigDigest != "" {
-		if cached := c.getDigestTagCache(ctx, repoKey, targetConfigDigest); len(cached) > 0 {
+		if cached := readDigestCache(targetConfigDigest); len(cached) > 0 {
 			for _, t := range cached {
 				add(t)
 			}
@@ -2040,15 +2064,15 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		}
 	}
 
-	// 对非 Docker Hub 的 OCI 仓库（recent 只有名字没有 digest），仅在尚未缓存过该远端摘要时挑选最多 12 个候选标签做免费并发 HEAD 比对
-	if !hadRemoteProbeCache && len(matched) == 0 && (targetDigest != "" || targetPlatformDigest != "") && ref.Registry != "docker.io" && len(recent) > 0 {
+	// 对非 Docker Hub 的 OCI 仓库（或配置了第三方加速源凭证的 OCI 端点，recent 只有名字没有 digest），仅在尚未缓存过该远端摘要时挑选最多 12 个候选标签做免费并发 HEAD 比对
+	if !hadRemoteProbeCache && len(matched) == 0 && (targetDigest != "" || targetPlatformDigest != "") && ociReg != "docker.io" && len(recent) > 0 {
 		candidates := pickCandidateTagsForLookup(recent, 12)
 		if len(candidates) > 0 {
-			baseURL := c.registryAPIBase(ref.Registry)
+			baseURL := c.registryAPIBase(ociReg)
 			hits := make([]bool, len(candidates))
 			probeHead := func(i int) {
-				u := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ref.Repository, url.PathEscape(candidates[i]))
-				resp, _, err := c.doRegistryRequest(ctx, ref.Registry, ref.Repository, http.MethodHead, u, acceptManifestHeaders)
+				u := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ociRepo, url.PathEscape(candidates[i]))
+				resp, _, err := c.doRegistryRequest(ctx, ociReg, ociRepo, http.MethodHead, u, acceptManifestHeaders)
 				if err != nil {
 					return
 				}
@@ -2059,7 +2083,7 @@ func (c *Client) LookupTagsByDigestOrConfig(
 			}
 
 			startIdx := 0
-			if len(candidates) > 1 && c.getCachedToken(ref.Registry+"/"+ref.Repository) == "" {
+			if len(candidates) > 1 && c.getCachedToken(ociReg+"/"+ociRepo) == "" {
 				probeHead(0)
 				startIdx = 1
 			}
@@ -2098,7 +2122,7 @@ func (c *Client) LookupTagsByDigestOrConfig(
 
 	// 若提供 targetConfigDigest（本地无 RepoDigest），同步在已缓存的 manifest:* 记录中补充匹配 ConfigDigest
 	if targetConfigDigest != "" {
-		for _, t := range c.lookupCachedManifestTagsByConfig(ctx, ref.Registry, ref.Repository, targetConfigDigest) {
+		for _, t := range c.lookupCachedManifestTagsByConfig(ctx, ociReg, ociRepo, targetConfigDigest) {
 			add(t)
 		}
 	}
@@ -2611,12 +2635,13 @@ func (c *Client) doRegistryRequest(ctx context.Context, reg, repo, method, targe
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		www := strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))
-		if strings.HasPrefix(strings.ToLower(www), "basic ") && creds != nil && creds.Username != "" {
+		lowerWWW := strings.ToLower(www)
+		if (lowerWWW == "basic" || strings.HasPrefix(lowerWWW, "basic ")) && creds != nil && creds.Username != "" {
 			resp, body, err = send("", creds)
 			if err != nil {
 				return nil, nil, err
 			}
-		} else if strings.HasPrefix(strings.ToLower(www), "bearer ") {
+		} else if strings.HasPrefix(lowerWWW, "bearer ") {
 			flightKey := "tok:" + tokenKey + "|" + www
 			val, authErr := c.flight.doCtx(ctx, flightKey, func(fCtx context.Context) (any, error) {
 				if cur := c.getCachedToken(tokenKey); cur != "" && cur != tok {
@@ -2663,7 +2688,7 @@ func (c *Client) acquireBearerTokenForTarget(ctx context.Context, targetURL, hea
 	if err != nil || u.Host == "" {
 		return "", 0, errors.New("invalid realm url")
 	}
-	// 安全校验：携带凭据换票时，realm 必须使用 https://；仅当 realm 与原仓库同主机（如局域网无证书自建 HTTP 仓库或本地测试）时允许 http://。
+	// 安全校验：携带凭据换票时，realm 必须使用 https://；仅当原请求本身即为 http:// 且与 realm 同主机名（如局域网无证书自建 HTTP 仓库或本地测试）时才允许 http://，防止 HTTPS 仓库被降级至明文 HTTP 泄露 Basic 凭据。
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" {
 		allowPlainHTTP := false
@@ -2671,7 +2696,7 @@ func (c *Client) acquireBearerTokenForTarget(ctx context.Context, targetURL, hea
 			if creds == nil || creds.Username == "" {
 				allowPlainHTTP = true
 			} else if targetURL != "" {
-				if tu, tErr := url.Parse(targetURL); tErr == nil && strings.EqualFold(tu.Hostname(), u.Hostname()) {
+				if tu, tErr := url.Parse(targetURL); tErr == nil && strings.EqualFold(tu.Scheme, "http") && strings.EqualFold(tu.Hostname(), u.Hostname()) {
 					allowPlainHTTP = true
 				}
 			}
@@ -2799,7 +2824,7 @@ func (c *Client) refineAuthErrorIfUpstreamRemoved(
 		return origErr
 	}
 	regLower := strings.ToLower(strings.TrimSpace(ref.Registry))
-	if creds, _ := c.getCredentialForRepo(ctx, regLower, ref.Repository); creds != nil && creds.Username != "" {
+	if c.CredentialForRef(ctx, ref) != nil {
 		return origErr
 	}
 
@@ -2897,7 +2922,7 @@ func (c *Client) isGitHubUpstreamNotFound(ctx context.Context, regLower, reposit
 		for _, target := range urls {
 			nf, reached := c.probeURLNotFound(fCtx, target)
 			if nf {
-				c.putCache(ctx, cacheKey, []byte("1"), 30*time.Minute)
+				c.putCache(fCtx, cacheKey, []byte("1"), 30*time.Minute)
 				return true, nil
 			}
 			if !reached {
@@ -2905,7 +2930,7 @@ func (c *Client) isGitHubUpstreamNotFound(ctx context.Context, regLower, reposit
 			}
 		}
 		if allProbedOK {
-			c.putCache(ctx, cacheKey, []byte("0"), 30*time.Minute)
+			c.putCache(fCtx, cacheKey, []byte("0"), 30*time.Minute)
 		}
 		return false, nil
 	})
@@ -2936,11 +2961,11 @@ func (c *Client) isDockerHubNamespaceNotFound(ctx context.Context, repository st
 	val, _ := c.flight.doCtx(ctx, "up404:"+cacheKey, func(fCtx context.Context) (any, error) {
 		nf, reached := c.probeURLNotFound(fCtx, target)
 		if nf {
-			c.putCache(ctx, cacheKey, []byte("1"), 30*time.Minute)
+			c.putCache(fCtx, cacheKey, []byte("1"), 30*time.Minute)
 			return true, nil
 		}
 		if reached {
-			c.putCache(ctx, cacheKey, []byte("0"), 30*time.Minute)
+			c.putCache(fCtx, cacheKey, []byte("0"), 30*time.Minute)
 		}
 		return false, nil
 	})

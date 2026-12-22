@@ -452,6 +452,14 @@ func (a *Adapter) CreateComposeProject(
 	if !IsValidCreateEntityName(projName) {
 		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
 	}
+	composeProjName := NormalizeComposeProjectPrefix(projName)
+	if composeProjName == "" {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	matchesProjLabel := func(lbl string) bool {
+		clean := strings.TrimSpace(lbl)
+		return clean != "" && (strings.EqualFold(clean, projName) || strings.EqualFold(clean, composeProjName))
+	}
 	rawPath := strings.TrimSpace(req.ComposePath)
 	if rawPath == "" {
 		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
@@ -494,7 +502,7 @@ func (a *Adapter) CreateComposeProject(
 	var existingList []containerSummary
 	if a.getJSON(ctx, "/containers/json?all=1", &existingList) == nil {
 		for _, cs := range existingList {
-			if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
+			if matchesProjLabel(cs.Labels["com.docker.compose.project"]) {
 				return nil, &platform.UpdateError{
 					Code:    "external_conflict",
 					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
@@ -722,7 +730,7 @@ func (a *Adapter) CreateComposeProject(
 	if runErr == nil {
 		if !req.StartAfter {
 			if lcTr, ok := execTr.(transport.ComposeLifecycleTransport); ok {
-				_, runErr = lcTr.ExecComposeProjectNoStart(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose, false, nil, func(chunk string) {
+				_, runErr = lcTr.ExecComposeProjectNoStart(ctx, workDir, cfgFiles, envFiles, composeProjName, pullViaCompose, false, nil, func(chunk string) {
 					emit(parser.Feed(chunk))
 				})
 				if runErr == nil {
@@ -731,10 +739,10 @@ func (a *Adapter) CreateComposeProject(
 					parser.Flush()
 				}
 			} else {
-				_, runErr = execTr.ExecComposeProject(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose)
+				_, runErr = execTr.ExecComposeProject(ctx, workDir, cfgFiles, envFiles, composeProjName, pullViaCompose)
 			}
 		} else if optsTr, ok := execTr.(transport.ComposeProjectOptionsTransport); ok {
-			_, runErr = optsTr.ExecComposeProjectWithOptions(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose, false, func(chunk string) {
+			_, runErr = optsTr.ExecComposeProjectWithOptions(ctx, workDir, cfgFiles, envFiles, composeProjName, pullViaCompose, false, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
 			if runErr == nil {
@@ -743,7 +751,7 @@ func (a *Adapter) CreateComposeProject(
 				parser.Flush()
 			}
 		} else if streamTr, ok := execTr.(transport.StreamingComposeTransport); ok {
-			_, runErr = streamTr.ExecComposeProjectStream(ctx, workDir, cfgFiles, envFiles, projName, false, func(chunk string) {
+			_, runErr = streamTr.ExecComposeProjectStream(ctx, workDir, cfgFiles, envFiles, composeProjName, false, func(chunk string) {
 				emit(parser.Feed(chunk))
 			})
 			if runErr == nil {
@@ -752,7 +760,7 @@ func (a *Adapter) CreateComposeProject(
 				parser.Flush()
 			}
 		} else {
-			out, cErr := execTr.ExecComposeProject(ctx, workDir, cfgFiles, envFiles, projName, pullViaCompose)
+			out, cErr := execTr.ExecComposeProject(ctx, workDir, cfgFiles, envFiles, composeProjName, pullViaCompose)
 			runErr = cErr
 			if out != "" {
 				emit(parser.Feed(out + "\r\n"))
@@ -769,7 +777,7 @@ func (a *Adapter) CreateComposeProject(
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
 		if !fileExistedBefore {
 			if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
-				_, _ = cleanTr.ExecComposeDown(rctx, workDir, cfgFiles, envFiles, projName, false)
+				_, _ = cleanTr.ExecComposeDown(rctx, workDir, cfgFiles, envFiles, composeProjName, false)
 			}
 		}
 		rollbackEnv(rctx)
@@ -800,7 +808,7 @@ func (a *Adapter) CreateComposeProject(
 	var firstCID, firstImgID, firstState string
 	if a.getJSON(ctx, "/containers/json?all=1", &afterList) == nil {
 		for _, cs := range afterList {
-			if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
+			if matchesProjLabel(cs.Labels["com.docker.compose.project"]) {
 				firstCID = cs.ID
 				firstState = cs.State
 				var raw map[string]any
@@ -1038,6 +1046,47 @@ func (a *Adapter) MigrateStandaloneToCompose(
 			Message: i18n.EngineDetail(i18n.MsgDockerNoExec),
 		}
 	}
+	// 1. 在停止或重命名原单容器之前，先完成全部 YAML、项目名、写入路径、同名项目冲突与存放目录占用预检
+	if _, err := ValidateComposeYAML(req.Content); err != nil {
+		return nil, err
+	}
+	if _, err := ParseComposeServiceNames(req.Content); err != nil {
+		return nil, err
+	}
+	projName := strings.TrimSpace(req.ProjectName)
+	if !IsValidCreateEntityName(projName) {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	composeProjName := NormalizeComposeProjectPrefix(projName)
+	if composeProjName == "" {
+		return nil, i18n.NewEngineError(i18n.MsgCreateInvalidName)
+	}
+	matchesProjLabel := func(lbl string) bool {
+		clean := strings.TrimSpace(lbl)
+		return clean != "" && (strings.EqualFold(clean, projName) || strings.EqualFold(clean, composeProjName))
+	}
+	rawPath := strings.TrimSpace(req.ComposePath)
+	if rawPath == "" {
+		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
+	}
+	composePath := normalizeComposePosixPath(rawPath)
+	if !strings.HasSuffix(strings.ToLower(composePath), ".yml") && !strings.HasSuffix(strings.ToLower(composePath), ".yaml") {
+		composePath = path.Join(composePath, "compose.yaml")
+	}
+	cleanComposePath, pathErr := transport.ValidateFullWriteFilePath(composePath)
+	if pathErr != nil {
+		return nil, pathErr
+	}
+	workDir := posixDirOf(cleanComposePath)
+	if workDir == "" || workDir == "/" {
+		return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+	}
+	if strings.TrimSpace(req.EnvPath) != "" {
+		if _, vErr := transport.ValidateFullWriteFilePath(req.EnvPath); vErr != nil {
+			return nil, vErr
+		}
+	}
+
 	cName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
 	oldID, _, wasRunning, err := a.findTargetContainer(ctx, platform.UpdateRequest{
 		AppName:     cName,
@@ -1046,6 +1095,25 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	})
 	if err != nil {
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: i18n.DetailOf(err)}
+	}
+
+	var preList []containerSummary
+	if a.getJSON(ctx, "/containers/json?all=1", &preList) == nil {
+		for _, cs := range preList {
+			if matchesProjLabel(cs.Labels["com.docker.compose.project"]) {
+				return nil, &platform.UpdateError{
+					Code:    "external_conflict",
+					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
+				}
+			}
+		}
+	}
+	if chk, cErr := a.CheckComposeSaveDir(ctx, cName, &platform.ProjectInfo{Name: cName, MigratingStandalone: true}, workDir, ""); cErr == nil && chk != nil &&
+		(chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
+		return nil, &platform.UpdateError{
+			Code:    "external_conflict",
+			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+		}
 	}
 
 	cleanupCtx := func() (context.Context, context.CancelFunc) {
@@ -1099,17 +1167,60 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	res, createErr := a.CreateComposeProject(ctx, req, onProgress)
 	if createErr != nil {
 		rctx, cancel := cleanupCtx()
-		if r, e := execTr.RequestDocker(rctx, http.MethodPost,
-			"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(cName), nil, nil); e == nil && r != nil {
-			_ = r.Body.Close()
-		}
-		if wasRunning {
-			if r, e := execTr.RequestDocker(rctx, http.MethodPost,
-				"/containers/"+url.PathEscape(oldID)+"/start", nil, nil); e == nil && r != nil {
-				_ = r.Body.Close()
+		defer cancel()
+		// 若 CreateComposeProject 在已有草稿 compose.yaml 的目录下半途创建出同名或同项目的半成品容器，先清理半成品再把备份容器改回原名
+		var afterFailList []containerSummary
+		if a.getJSON(rctx, "/containers/json?all=1", &afterFailList) == nil {
+			for _, cs := range afterFailList {
+				if cs.ID == oldID {
+					continue
+				}
+				conflict := matchesProjLabel(cs.Labels["com.docker.compose.project"])
+				if !conflict {
+					for _, rawN := range cs.Names {
+						if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(rawN), "/"), cName) {
+							conflict = true
+							break
+						}
+					}
+				}
+				if conflict {
+					if delR, delE := execTr.RequestDocker(rctx, http.MethodDelete, "/containers/"+url.PathEscape(cs.ID)+"?force=1&v=0", nil, nil); delE == nil && delR != nil {
+						_ = delR.Body.Close()
+					}
+				}
 			}
 		}
-		cancel()
+
+		var rbErrs []string
+		rbRenResp, rbRenErr := execTr.RequestDocker(rctx, http.MethodPost,
+			"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(cName), nil, nil)
+		if rbRenErr != nil {
+			rbErrs = append(rbErrs, rbRenErr.Error())
+		} else if rbRenResp != nil {
+			if rbRenResp.StatusCode >= 300 {
+				rbErrs = append(rbErrs, dockerHTTPErr(rbRenResp.StatusCode, readBodyString(rbRenResp.Body)))
+			}
+			_ = rbRenResp.Body.Close()
+		}
+		if len(rbErrs) == 0 && wasRunning {
+			rbStResp, rbStErr := execTr.RequestDocker(rctx, http.MethodPost,
+				"/containers/"+url.PathEscape(oldID)+"/start", nil, nil)
+			if rbStErr != nil {
+				rbErrs = append(rbErrs, rbStErr.Error())
+			} else if rbStResp != nil {
+				if rbStResp.StatusCode >= 300 && rbStResp.StatusCode != http.StatusNotModified {
+					rbErrs = append(rbErrs, dockerHTTPErr(rbStResp.StatusCode, readBodyString(rbStResp.Body)))
+				}
+				_ = rbStResp.Body.Close()
+			}
+		}
+		if len(rbErrs) > 0 {
+			return nil, &platform.UpdateError{
+				Code:    "rollback_failed",
+				Message: fmt.Sprintf("%s (rollback failed: %s)", i18n.DetailOf(createErr), strings.Join(rbErrs, "; ")),
+			}
+		}
 		return nil, createErr
 	}
 

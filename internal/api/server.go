@@ -353,11 +353,32 @@ func (s *Server) handleLoginChallenge(w http.ResponseWriter, r *http.Request) {
 	chal := hex.EncodeToString(buf[:])
 
 	s.loginLimitMu.Lock()
-	// 同一客户端 IP 重新申请挑战时清理其旧挑战与已过期记录，防止单 IP 刷挑战挤占全局容量
+	// 先清理已过期挑战；同一客户端 IP 最多保留最近 4 个活跃挑战（兼顾多标签页或共享反代网桥 IP 并发计算，同时防止单 IP 刷挑战挤占全局容量）
+	const maxChallengesPerClient = 4
+	var clientKeys []string
 	for k, v := range s.loginChallenges {
-		if now.After(v.expiresAt) || v.clientKey == key {
+		if now.After(v.expiresAt) {
 			delete(s.loginChallenges, k)
+			continue
 		}
+		if v.clientKey == key {
+			clientKeys = append(clientKeys, k)
+		}
+	}
+	for len(clientKeys) >= maxChallengesPerClient {
+		oldestIdx := 0
+		oldestKey := clientKeys[0]
+		oldestExp := s.loginChallenges[oldestKey].expiresAt
+		for i := 1; i < len(clientKeys); i++ {
+			ck := clientKeys[i]
+			if exp := s.loginChallenges[ck].expiresAt; exp.Before(oldestExp) {
+				oldestIdx = i
+				oldestKey = ck
+				oldestExp = exp
+			}
+		}
+		delete(s.loginChallenges, oldestKey)
+		clientKeys = append(clientKeys[:oldestIdx], clientKeys[oldestIdx+1:]...)
 	}
 	if len(s.loginChallenges) >= 1024 {
 		var oldestKey string
@@ -1272,7 +1293,12 @@ func (s *Server) handleTestRegCred(w http.ResponseWriter, r *http.Request) {
 		Secret:           body.Secret,
 	}, body.SampleImage)
 	if err != nil {
-		writeError(w, lang, http.StatusBadRequest, "auth_failed", i18n.LocalizeError(lang, err))
+		errCode := "auth_failed"
+		var regErr *registry.RegistryError
+		if errors.As(err, &regErr) && regErr.Kind == registry.ErrNetwork {
+			errCode = "network_error"
+		}
+		writeError(w, lang, http.StatusBadRequest, errCode, i18n.LocalizeError(lang, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "registry": normScope})
@@ -2173,7 +2199,8 @@ func isSameOriginMutation(r *http.Request) bool {
 			return true
 		}
 	}
-	if isTrustedLocalReverseProxy(r) && (strings.EqualFold(rHost, "localhost") || strings.HasPrefix(strings.ToLower(rHost), "127.0.0.1")) {
+	rh := extractHostnameOnly(rHost)
+	if isTrustedLocalReverseProxy(r) && (strings.EqualFold(rh, "localhost") || rh == "127.0.0.1" || rh == "::1") {
 		return true
 	}
 	return false

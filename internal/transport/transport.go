@@ -1290,6 +1290,7 @@ func IsNotExistError(err error) bool {
 	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "no such file or directory") ||
+		strings.Contains(s, "can't cd to") ||
 		strings.Contains(s, "cannot find the file") ||
 		strings.Contains(s, "没有那个文件或目录")
 }
@@ -1320,14 +1321,29 @@ func (t *SSHTransport) runReadOnlyCmd(ctx context.Context, baseCmd string, limit
 	if err == nil {
 		return out, nil
 	}
-	if ctx.Err() != nil || errors.Is(err, ErrTransportClosed) {
+	if ctx.Err() != nil || errors.Is(err, ErrTransportClosed) ||
+		IsNotExistError(err) || strings.Contains(strings.ToLower(string(out)), "no such file or directory") {
 		return nil, err
 	}
 	switch {
 	case t.mode == ModeSudoStdio:
-		return t.runSession(ctx, "sudo -n "+baseCmd, nil, limit, false)
+		sOut, sErr := t.runSession(ctx, "sudo -n "+baseCmd, nil, limit, false)
+		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
+			return sOut, sErr
+		}
+		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+			pOut, pErr := t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
+			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
+				return pOut, pErr
+			}
+		}
+		return nil, err
 	case t.mode == ModeSudoPassStdio && t.cfg.Secret != "":
-		return t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
+		pOut, pErr := t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
+		if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
+			return pOut, pErr
+		}
+		return nil, err
 	case isShellPermissionDenied(err, out):
 		sOut, sErr := t.runSession(ctx, "sudo -n "+baseCmd, nil, limit, false)
 		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
@@ -1385,16 +1401,33 @@ func (t *SSHTransport) runPrivilegedCmdStream(ctx context.Context, baseCmd strin
 		return bytes.NewReader(payload)
 	}
 	if t.mode == ModeSudoStdio {
-		return t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, onChunk)
+		sOut, sErr := t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, onChunk)
+		if sErr == nil || ctx.Err() != nil || errors.Is(sErr, ErrTransportClosed) || !isSudoEscalationFailure(sErr, sOut) {
+			return sOut, sErr
+		}
+		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+			pOut, pErr := t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, onChunk)
+			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
+				return pOut, pErr
+			}
+		}
+		return t.runSessionStream(ctx, baseCmd, newPlain(), 0, true, onChunk)
 	}
 	if t.mode == ModeSudoPassStdio && t.cfg.Secret != "" {
 		if len(payload) > 0 {
 			sOut, sErr := t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, onChunk)
-			if sErr == nil || !isSudoPasswordRequired(sErr, sOut) {
+			if sErr == nil {
+				return sOut, nil
+			}
+			if !isSudoPasswordRequired(sErr, sOut) && !isSudoEscalationFailure(sErr, sOut) {
 				return sOut, sErr
 			}
 		}
-		return t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, onChunk)
+		pOut, pErr := t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, onChunk)
+		if pErr == nil || ctx.Err() != nil || errors.Is(pErr, ErrTransportClosed) || !isSudoEscalationFailure(pErr, pOut) {
+			return pOut, pErr
+		}
+		return t.runSessionStream(ctx, baseCmd, newPlain(), 0, true, onChunk)
 	}
 	out, err := t.runSessionStream(ctx, baseCmd, newPlain(), 0, true, onChunk)
 	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrTransportClosed) && isShellPermissionDenied(err, out) {

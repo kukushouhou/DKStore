@@ -893,6 +893,8 @@ func FormatRollbackReason(lang Lang, code string) string {
 			return "Original Compose configuration file is missing or unreadable; cannot safely roll back."
 		case "vendor_managed":
 			return "Managed by platform Package Center; rollback is not supported."
+		case "standalone_migrated":
+			return "Migrated from a standalone container to a Compose project; cannot roll back to standalone mode."
 		default:
 			return ""
 		}
@@ -908,6 +910,8 @@ func FormatRollbackReason(lang Lang, code string) string {
 		return "未找到或无法读写原始 Compose 配置文件，暂不可回退。"
 	case "vendor_managed":
 		return "由系统套件中心管理，不支持回退。"
+	case "standalone_migrated":
+		return "已从独立单容器迁移为 Compose 项目，不支持直接回退为原单容器。"
 	default:
 		return ""
 	}

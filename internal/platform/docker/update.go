@@ -1228,7 +1228,8 @@ func ParseComposeServiceMounts(yamlBytes []byte, workDir, projectName string, en
 	}
 
 	out := make(map[string]ComposeServiceMountSet, len(doc.Services))
-	projPrefix := strings.TrimSpace(projectName)
+	rawProjPrefix := strings.TrimSpace(projectName)
+	normProjPrefix := NormalizeComposeProjectPrefix(projectName)
 	for svcName, svcBody := range doc.Services {
 		var paths []string
 		var vols []string
@@ -1246,8 +1247,13 @@ func ParseComposeServiceMounts(yamlBytes []byte, workDir, projectName string, en
 				return
 			}
 			for _, cand := range []string{v, topVolNames[v], func() string {
-				if projPrefix != "" {
-					return projPrefix + "_" + v
+				if normProjPrefix != "" {
+					return normProjPrefix + "_" + v
+				}
+				return ""
+			}(), func() string {
+				if rawProjPrefix != "" {
+					return rawProjPrefix + "_" + v
 				}
 				return ""
 			}()} {

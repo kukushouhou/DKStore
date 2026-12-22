@@ -39,6 +39,7 @@ import {
   diffConfigLists,
   expandComposeValue,
   extractSingleVarBinding,
+  formatVolumeModeSuffix,
   generateRandomHexSecret,
   getVolumeAccessMode,
   isBindMountPath,
@@ -859,7 +860,7 @@ export default function ConfigVisualEditor({
                 delete copy[`${targetCur.name}:${idx}`]
                 return copy
               })
-              return { ...cv, hostPath: ov.hostPath, mode: ov.mode ?? cv.mode }
+              return { ...cv, hostPath: ov.hostPath, mode: ov.mode || 'rw' }
             }
             return cv
           })
@@ -2993,7 +2994,12 @@ export default function ConfigVisualEditor({
                           v.containerPath.trim() !== '' &&
                           x.containerPath.trim() === v.containerPath.trim(),
                       )
-                      const isChanged = Boolean(origVol && origVol.hostPath.trim() !== hpTrim)
+                      const origModeSuffix = origVol ? formatVolumeModeSuffix(origVol.mode) : ''
+                      const curModeSuffix = formatVolumeModeSuffix(v.mode)
+                      const isModeChanged = Boolean(origVol && origModeSuffix !== curModeSuffix)
+                      const isChanged = Boolean(
+                        origVol && (origVol.hostPath.trim() !== hpTrim || isModeChanged),
+                      )
                       const origIsBind = origVol ? isBindMountPath(origVol.hostPath) : true
 
                       return (
@@ -3240,7 +3246,9 @@ export default function ConfigVisualEditor({
                               origIsBind
                                 ? t.configEditor.oldPathLabel
                                 : t.configEditor.oldVolumeLabel,
-                              origVol.hostPath.trim(),
+                              isModeChanged
+                                ? `${origVol.hostPath.trim()}${origModeSuffix || ':rw'}`
+                                : origVol.hostPath.trim(),
                               () => {
                                 setVolKindOverrides((prev) => {
                                   const copy = { ...prev }
@@ -3249,7 +3257,7 @@ export default function ConfigVisualEditor({
                                 })
                                 updateActiveSvc((d) => {
                                   d.volumes[idx].hostPath = origVol.hostPath
-                                  d.volumes[idx].mode = origVol.mode ?? d.volumes[idx].mode
+                                  d.volumes[idx].mode = origVol.mode || 'rw'
                                 })
                               },
                             )}

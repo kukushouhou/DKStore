@@ -1204,3 +1204,63 @@ func TestStartStandaloneConfigUpdate_NewRepoCheckAndRetryPayloadPreserved(t *tes
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestStartupBackfillPersistsDoneInSettingAndStandaloneMigrationCarriesMetaAndIgnore(t *testing.T) {
+	up, st := newTestUpdater(t, nil)
+	ctx := context.Background()
+
+	// 1. Verify runStartupBackfillOnce wrote job_backfill_v1_done='1' into real SQLite setting(k, v) table
+	var backfillDone string
+	if err := st.DB.QueryRowContext(ctx, `SELECT v FROM setting WHERE k='job_backfill_v1_done'`).Scan(&backfillDone); err != nil || backfillDone != "1" {
+		t.Fatalf("expected job_backfill_v1_done='1' in real SQLite setting(k, v) table, got val=%q err=%v", backfillDone, err)
+	}
+
+	// 2. Verify standalone -> Compose migration carries over local_meta and ignore_rule on real SQLite tables
+	now := time.Now().Unix()
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, updated_at) VALUES ('h-mig', 'NAS', 'synology', 'dsm_api', ?)`, now); err != nil {
+		// 0001_init.sql host table has created_at, not updated_at
+		if _, err2 := st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport) VALUES ('h-mig', 'NAS', 'synology', 'dsm_api')`); err2 != nil {
+			t.Fatalf("insert host: %v", err2)
+		}
+	}
+	oldAppKey := "h-mig/container/cd2"
+	oldSvcKey := "h-mig/container/cd2/main"
+	newAppKey := "h-mig/dsm_project/cd2"
+	newSvcKey := "h-mig/dsm_project/cd2/cd2"
+
+	for _, q := range []string{
+		`INSERT INTO app(key, host_id, name, source, gone_at, updated_at) VALUES ('` + oldAppKey + `', 'h-mig', 'cd2', 'standalone', 1700000100, 1700000100)`,
+		`INSERT INTO service(key, app_key, name, image_ref, gone_at, updated_at) VALUES ('` + oldSvcKey + `', '` + oldAppKey + `', 'main', 'cloudnas/clouddrive2:0.7.0', 1700000100, 1700000100)`,
+		`INSERT INTO app(key, host_id, name, source, gone_at, updated_at) VALUES ('` + newAppKey + `', 'h-mig', 'cd2', 'dsm_project', NULL, 1700000200)`,
+		`INSERT INTO service(key, app_key, name, image_ref, gone_at, updated_at) VALUES ('` + newSvcKey + `', '` + newAppKey + `', 'cd2', 'cloudnas/clouddrive2:0.7.0', NULL, 1700000200)`,
+		`INSERT INTO local_meta(target_key, host_id, alias, tags_json, access_mode, custom_url, note, updated_at) VALUES ('` + oldAppKey + `', 'h-mig', '我的网盘', '["存储"]', 'custom', 'http://192.168.31.8:19798', '重要', 1700000050)`,
+		`INSERT INTO ignore_rule(service_key, mode, prefix, ignored_tags_json) VALUES ('` + oldSvcKey + `', 'prefix', '0.7', '["0.8.0-beta"]')`,
+	} {
+		if _, err := st.DB.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed query failed (%s): %v", q, err)
+		}
+	}
+
+	up.migrateStandaloneMetaAndIgnoreRules(ctx, "h-mig", "cd2", oldAppKey, oldSvcKey)
+
+	var gotAlias, gotURL string
+	if err := st.DB.QueryRowContext(ctx, `SELECT alias, custom_url FROM local_meta WHERE target_key=?`, newAppKey).Scan(&gotAlias, &gotURL); err != nil {
+		t.Fatalf("expected local_meta migrated to %s: %v", newAppKey, err)
+	}
+	if gotAlias != "我的网盘" || gotURL != "http://192.168.31.8:19798" {
+		t.Fatalf("unexpected migrated local_meta: alias=%q url=%q", gotAlias, gotURL)
+	}
+	var oldMetaCount int
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM local_meta WHERE target_key=?`, oldAppKey).Scan(&oldMetaCount)
+	if oldMetaCount != 0 {
+		t.Fatalf("expected old standalone local_meta cleaned up, count=%d", oldMetaCount)
+	}
+
+	var gotMode, gotPrefix string
+	if err := st.DB.QueryRowContext(ctx, `SELECT mode, COALESCE(prefix,'') FROM ignore_rule WHERE service_key=?`, newSvcKey).Scan(&gotMode, &gotPrefix); err != nil {
+		t.Fatalf("expected ignore_rule migrated to %s: %v", newSvcKey, err)
+	}
+	if gotMode != "prefix" || gotPrefix != "0.7" {
+		t.Fatalf("unexpected migrated ignore_rule: mode=%q prefix=%q", gotMode, gotPrefix)
+	}
+}

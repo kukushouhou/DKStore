@@ -1963,15 +1963,25 @@ export function diffServiceConfig(
     const ov = origSvc.volumes.find((x) => x.containerPath.trim() === target)
     if (!ov) {
       out.volumes.added.push(`${labels.diffVolPrefix}${cv.hostPath}→${target}`)
-    } else if (ov.hostPath.trim() !== cv.hostPath.trim()) {
-      out.volumes.changed.push({
-        serviceName: svcName,
-        kind: 'vol',
-        itemKey: target,
-        label: `${labels.diffVolPrefix}${target}`,
-        from: cv.hostPath.trim() || labels.emptyVal,
-        to: ov.hostPath.trim(),
-      })
+    } else {
+      const ovModeSuffix = formatVolumeModeSuffix(ov.mode)
+      const cvModeSuffix = formatVolumeModeSuffix(cv.mode)
+      const modeChanged = ovModeSuffix !== cvModeSuffix
+      if (ov.hostPath.trim() !== cv.hostPath.trim() || modeChanged) {
+        const fmtVolVal = (hp: string, suffix: string) => {
+          const cleanHp = hp.trim()
+          if (!modeChanged) return cleanHp || labels.emptyVal
+          return `${cleanHp || labels.emptyVal}${suffix || ':rw'}`
+        }
+        out.volumes.changed.push({
+          serviceName: svcName,
+          kind: 'vol',
+          itemKey: target,
+          label: `${labels.diffVolPrefix}${target}`,
+          from: fmtVolVal(cv.hostPath, cvModeSuffix),
+          to: fmtVolVal(ov.hostPath, ovModeSuffix),
+        })
+      }
     }
   }
   for (const ov of origSvc.volumes) {
@@ -2093,8 +2103,10 @@ export function restoreServiceChangedValues(
       const target = cv.containerPath.trim()
       if (!target) return cv
       const ov = origSvc.volumes.find((x) => x.containerPath.trim() === target)
-      return ov && ov.hostPath.trim() !== cv.hostPath.trim()
-        ? { ...cv, hostPath: ov.hostPath, mode: ov.mode ?? cv.mode }
+      return ov &&
+        (ov.hostPath.trim() !== cv.hostPath.trim() ||
+          formatVolumeModeSuffix(ov.mode) !== formatVolumeModeSuffix(cv.mode))
+        ? { ...cv, hostPath: ov.hostPath, mode: ov.mode || 'rw' }
         : cv
     })
   }
@@ -2696,8 +2708,20 @@ export function parseRegistryInputRef(raw: string): {
   s = s.replace(/^(?:sudo\s+)?docker\s+pull\s+/i, '').trim()
   s = s.replace(/^["']|["']$/g, '').trim()
   s = s.replace(/^https?:\/\//i, '').trim()
-  const hadTagOrDigest = s.includes('@') || /\/[^/]+:[^/]+$/.test(s)
   const sampleCand = s.replace(/\/+\*?$/, '')
+  let refSuffix = ':latest'
+  const candAtIdx = sampleCand.indexOf('@')
+  if (candAtIdx >= 0) {
+    const dig = sampleCand.slice(candAtIdx).trim()
+    if (dig.length > 1) refSuffix = dig
+  } else {
+    const lastSlashCand = sampleCand.lastIndexOf('/')
+    const lastColonCand = sampleCand.lastIndexOf(':')
+    if (lastColonCand > lastSlashCand && lastColonCand >= 0) {
+      const tag = sampleCand.slice(lastColonCand + 1).trim()
+      if (tag && tag !== '*') refSuffix = `:${tag}`
+    }
+  }
 
   const atIdx = s.indexOf('@')
   if (atIdx >= 0) s = s.slice(0, atIdx)
@@ -2774,11 +2798,7 @@ export function parseRegistryInputRef(raw: string): {
   }
 
   const sampleImage =
-    segments.length >= 2
-      ? hadTagOrDigest
-        ? sampleCand
-        : `${domain}/${segments.join('/')}:latest`
-      : ''
+    segments.length >= 2 ? `${domain}/${segments.join('/')}${refSuffix}` : ''
 
   return { domain, segments, sampleImage }
 }

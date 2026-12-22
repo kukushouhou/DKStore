@@ -193,7 +193,7 @@ type dirOccupant struct {
 func (a *Adapter) collectContainerDirOccupants(ctx context.Context, list []containerSummary) []dirOccupant {
 	out := make([]dirOccupant, 0, len(list))
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" {
+		if isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
 		cProj := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
@@ -302,7 +302,17 @@ func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*pla
 	if !ok {
 		return nil, i18n.NewEngineError(i18n.MsgComposeNotEditable)
 	}
-	res, err := fsTr.ListDirectories(ctx, dirPath)
+	cur := strings.TrimSpace(dirPath)
+	res, err := fsTr.ListDirectories(ctx, cur)
+	for depth := 0; err != nil && transport.IsNotExistError(err) && depth < 6; depth++ {
+		norm := path.Clean("/" + strings.ReplaceAll(cur, "\\", "/"))
+		parent := path.Dir(norm)
+		if parent == norm || parent == "." {
+			break
+		}
+		cur = parent
+		res, err = fsTr.ListDirectories(ctx, cur)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +515,7 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 	sameByWorkDir := false
 
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" {
+		if isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
 		cProj := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
@@ -531,7 +541,11 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 			}
 		}
 
-		if project != nil && cProj != "" && cProj == curProj {
+		if project != nil && project.MigratingStandalone && cProj == "" && curProj != "" && strings.EqualFold(dispName, curProj) {
+			continue
+		}
+
+		if project != nil && !project.MigratingStandalone && cProj != "" && cProj == curProj {
 			if cSvc != "" {
 				curProjServices[cSvc] = true
 			}

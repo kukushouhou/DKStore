@@ -319,6 +319,7 @@ export interface HostFolderPickerModalProps {
   appKey?: string
   hostId?: string
   pickMode?: 'composeFile' | 'directory'
+  allowCleanResiduals?: boolean
   hostName?: string
   projectName?: string
   suggestedDirs: SuggestedComposeDir[]
@@ -332,6 +333,7 @@ export function HostFolderPickerModal({
   appKey,
   hostId,
   pickMode = 'composeFile',
+  allowCleanResiduals = true,
   hostName,
   projectName,
   suggestedDirs,
@@ -356,6 +358,7 @@ export function HostFolderPickerModal({
           appKey={appKey}
           hostId={hostId}
           pickMode={pickMode}
+          allowCleanResiduals={allowCleanResiduals}
           hostName={hostName}
           projectName={projectName}
           suggestedDirs={suggestedDirs}
@@ -372,6 +375,7 @@ function HostFolderPickerBody({
   appKey,
   hostId,
   pickMode = 'composeFile',
+  allowCleanResiduals = true,
   hostName,
   projectName,
   suggestedDirs,
@@ -382,6 +386,7 @@ function HostFolderPickerBody({
   const { token } = theme.useToken()
   const { t, locale } = useI18n()
   const listJoiner = locale === 'zh-CN' ? '、' : ', '
+  const useAppApi = Boolean(appKey)
 
   const safeProjFolder = useMemo(() => {
     const clean = (projectName || '').trim()
@@ -442,9 +447,9 @@ function HostFolderPickerBody({
       setOverwritePrompt(null)
       setCleanTarget(null)
       try {
-        const res = hostId
-          ? await api.listHostDirs(hostId, targetPath)
-          : await api.listAppComposeDirs(appKey || '', targetPath)
+        const res = useAppApi
+          ? await api.listAppComposeDirs(appKey!, targetPath)
+          : await api.listHostDirs(hostId || '', targetPath)
         if (seq !== loadSeqRef.current) return
         setCurDir(normalizePosixDirClient(res.path))
         setDirs(res.dirs ?? [])
@@ -460,7 +465,8 @@ function HostFolderPickerBody({
       } catch (e) {
         if (seq !== loadSeqRef.current) return
         if (fallbackToRoot && targetPath !== '/') {
-          await fetchDir('/', false)
+          const parent = parentPosixDir(targetPath)
+          await fetchDir(parent, parent !== '/')
           return
         }
         setErrorNotice((e as Error).message)
@@ -503,9 +509,9 @@ function HostFolderPickerBody({
       selectedVolumes: [],
     })
     try {
-      const res = hostId
-        ? await api.checkHostComposeDir(hostId, subName, targetSubDir, '')
-        : await api.checkAppComposeDir(appKey || '', targetSubDir, '')
+      const res = useAppApi
+        ? await api.checkAppComposeDir(appKey!, targetSubDir, '')
+        : await api.checkHostComposeDir(hostId || '', subName, targetSubDir, '')
       const vols = res.orphanVolumes ?? []
       const defaults = vols.filter((v) => !v.protected && v.defaultSelect).map((v) => v.path)
       setCleanTarget((prev) =>
@@ -531,9 +537,9 @@ function HostFolderPickerBody({
     setCleanTarget((prev) => (prev ? { ...prev, submitting: true } : prev))
     setErrorNotice('')
     try {
-      const res = hostId
-        ? await api.cleanHostComposeDir(hostId, dirPath, selectedVolumes)
-        : await api.cleanAppComposeDir(appKey || '', dirPath, selectedVolumes)
+      const res = useAppApi
+        ? await api.cleanAppComposeDir(appKey!, dirPath, selectedVolumes)
+        : await api.cleanHostComposeDir(hostId || '', dirPath, selectedVolumes)
       const failed = res.result?.failedFiles ?? []
       if (failed.length > 0) {
         message.warning(
@@ -607,9 +613,9 @@ function HostFolderPickerBody({
     setMkdirSubmitting(true)
     setErrorNotice('')
     try {
-      const res = hostId
-        ? await api.createHostSubDir(hostId, curDir, raw)
-        : await api.createAppComposeDir(appKey || '', curDir, raw)
+      const res = useAppApi
+        ? await api.createAppComposeDir(appKey!, curDir, raw)
+        : await api.createHostSubDir(hostId || '', curDir, raw)
       setMkdirOpen(false)
       setMkdirName('')
       setUseProjSubfolder(false)
@@ -634,9 +640,9 @@ function HostFolderPickerBody({
     setErrorNotice('')
     setOverwritePrompt(null)
     try {
-      const res = hostId
-        ? await api.checkHostComposeDir(hostId, projectName || '', curDir, effectiveSubFolder)
-        : await api.checkAppComposeDir(appKey || '', curDir, effectiveSubFolder)
+      const res = useAppApi
+        ? await api.checkAppComposeDir(appKey!, curDir, effectiveSubFolder)
+        : await api.checkHostComposeDir(hostId || '', projectName || '', curDir, effectiveSubFolder)
       if (!res.writable) {
         setErrorNotice(t.composeSaveLocation.errDirNotWritable)
         return
@@ -981,7 +987,8 @@ function HostFolderPickerBody({
                           : t.composeSaveLocation.inUseRunningPrefix) + entry.inUseBy}
                       </Typography.Text>
                     ) : (
-                      entry?.canDelete && (
+                      entry?.canDelete &&
+                      allowCleanResiduals && (
                         <Button
                           type="link"
                           danger
@@ -1174,6 +1181,8 @@ function HostFolderPickerBody({
             </Flex>
           ) : overwritePrompt ? (
             Boolean(hostId) &&
+            !useAppApi &&
+            allowCleanResiduals &&
             (overwritePrompt.kind === 'same' || overwritePrompt.kind === 'other_untracked') ? (
               <Flex
                 vertical

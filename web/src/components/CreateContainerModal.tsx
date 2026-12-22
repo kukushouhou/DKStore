@@ -425,6 +425,7 @@ function CreateContainerModalBody({
   const [composeDir, setComposeDir] = useState('')
   const [folderPickerOpen, setFolderPickerOpen] = useState(false)
   const [suggestedDirs, setSuggestedDirs] = useState<SuggestedComposeDir[]>([])
+  const [hostVolumes, setHostVolumes] = useState<string[]>([])
   const [loadingStep4, setLoadingStep4] = useState(false)
   const [residualCleanChoice, setResidualCleanChoice] = useState<{
     forDir: string
@@ -438,15 +439,18 @@ function CreateContainerModalBody({
   } | null>(null)
   const listJoiner = locale === 'zh-CN' ? '、' : ', '
 
-  // 预取目标机器快捷目录供第 3 步文件夹浏览器使用
+  // 预取目标机器快捷目录与已有数据卷列表供第 3/4 步使用
   useEffect(() => {
+    setSuggestedDirs([])
+    setHostVolumes([])
     if (!selectedHostId) return
     let cancelled = false
     ;(async () => {
       try {
         const env = await api.getHostCreateEnv(selectedHostId)
-        if (!cancelled && env.suggestedDirs) {
-          setSuggestedDirs(env.suggestedDirs)
+        if (!cancelled) {
+          setSuggestedDirs(env.suggestedDirs ?? [])
+          setHostVolumes(env.volumes ?? [])
         }
       } catch {
         // ignore
@@ -466,6 +470,7 @@ function CreateContainerModalBody({
   const [envPathDirty, setEnvPathDirty] = useState(false)
   const lastPreparedRawRef = useRef<string>('')
   const [pendingAuthImage, setPendingAuthImage] = useState('')
+  const [pendingAuthHasSavedCred, setPendingAuthHasSavedCred] = useState(false)
   const [cmdCfg, setCmdCfg] = useState<EditableServiceConfig | null>(null)
   const [origCmdCfg, setOrigCmdCfg] = useState<EditableServiceConfig | null>(null)
   const [cmdText, setCmdText] = useState('')
@@ -693,7 +698,9 @@ function CreateContainerModalBody({
         parsed.name = cleanName
         if (!parsed.restartPolicy) parsed.restartPolicy = 'unless-stopped'
         if (effectiveMode === 'compose') {
-          const genYaml = buildComposeYamlFromConfig(cleanName, parsed)
+          const genYaml = buildComposeYamlFromConfig(cleanName, parsed, {
+            externalVolumes: new Set(hostVolumes),
+          })
           setYamlText(genYaml)
           setOrigYamlText(genYaml)
         } else {
@@ -798,6 +805,7 @@ function CreateContainerModalBody({
           const authCheck = await api.checkImagesAuth(selectedHostId, targetImages)
           const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
           if (missingAuth) {
+            setPendingAuthHasSavedCred(Boolean(missingAuth.hasSavedCred))
             setPendingAuthImage(missingAuth.image)
             return
           }
@@ -1302,7 +1310,9 @@ function CreateContainerModalBody({
     if (!envPathDirty || !envPath.trim()) {
       setEnvPath(`${targetDir}/.env`)
     }
-    const genYaml = buildComposeYamlFromConfig(cleanName, cmdCfg)
+    const genYaml = buildComposeYamlFromConfig(cleanName, cmdCfg, {
+      externalVolumes: new Set(hostVolumes),
+    })
     setYamlText(genYaml)
     setOrigYamlText(genYaml)
     setRunMode('compose')
@@ -2128,6 +2138,9 @@ function CreateContainerModalBody({
                           if (!envPathDirty && nextClean.startsWith('/')) {
                             setEnvPath(`${nextClean}/.env`)
                           }
+                          if (residualCleanChoice && residualCleanChoice.forDir !== nextClean) {
+                            setResidualCleanChoice(null)
+                          }
                         }}
                         status={
                           !cleanComposeDir || !cleanComposeDir.startsWith('/') ? 'error' : undefined
@@ -2289,7 +2302,11 @@ function CreateContainerModalBody({
           const dir =
             filePath.replace(/\/compose\.ya?ml$/i, '').replace(/\/docker-compose\.ya?ml$/i, '') ||
             '/'
+          const cleanPicked = dir.replace(/\/+$/, '') || '/'
           setComposeDir(dir)
+          if ((!envPathDirty || !envPath.trim()) && cleanPicked.startsWith('/')) {
+            setEnvPath(`${cleanPicked === '/' ? '' : cleanPicked}/.env`)
+          }
           if (step <= 3) {
             setMaxReachedStep((m) => Math.min(m, 3))
           }
@@ -2433,10 +2450,15 @@ function CreateContainerModalBody({
         open={Boolean(pendingAuthImage)}
         trigger="install"
         pendingImage={pendingAuthImage || undefined}
+        authFailedWithSavedCred={pendingAuthHasSavedCred}
         existingCreds={regCredsQuery.data?.items ?? []}
-        onClose={() => setPendingAuthImage('')}
+        onClose={() => {
+          setPendingAuthImage('')
+          setPendingAuthHasSavedCred(false)
+        }}
         onSaved={() => {
           setPendingAuthImage('')
+          setPendingAuthHasSavedCred(false)
           void qc.invalidateQueries({ queryKey: ['regCreds'] })
           void handleInstallSubmit()
         }}

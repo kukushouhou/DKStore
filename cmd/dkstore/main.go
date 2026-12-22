@@ -204,6 +204,7 @@ func run() error {
 		selfupdate.MarkBootHealthy(cfg.DataDir)
 		wCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
+		invSvc.ReconcileAllHosts(wCtx)
 		_, _ = hostReg.ListRuntimeContainers(wCtx, "", false)
 	}()
 

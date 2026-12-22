@@ -1152,3 +1152,214 @@ func TestDSMCheckHostPorts_ProjectContainerIDsHashPrefixDBUDPAndStoppedConflict(
 		t.Fatalf("expected stopped container's externally occupied port %s to report conflict, got %+v", takenPort, resStopped.Occupied)
 	}
 }
+
+func TestStandaloneCLIBindMountsPreservedOnUpgradeRollbackAndFailClosedWithoutShares(t *testing.T) {
+	oldTimeout, oldInterval, oldPoll := verifyTimeout, verifyInterval, taskPollInterval
+	verifyTimeout, verifyInterval, taskPollInterval = 200*time.Millisecond, 20*time.Millisecond, 10*time.Millisecond
+	defer func() { verifyTimeout, verifyInterval, taskPollInterval = oldTimeout, oldInterval, oldPoll }()
+
+	var (
+		mu             sync.Mutex
+		failShareQuery = true
+		failNewCreate  = true
+		createdProfs   []map[string]any
+		curImg         = "nginx:1.26"
+		curImgID       = "sha256:old"
+	)
+
+	f := &fakeDSM{handler: func(api, method string, form map[string]string, sid string) (any, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch api + "." + method {
+		case "SYNO.FileStation.List.list_share":
+			if failShareQuery {
+				return nil, 408
+			}
+			return map[string]any{
+				"shares": []any{
+					map[string]any{
+						"name": "docker",
+						"path": "/docker",
+						"additional": map[string]any{"real_path": "/volume1/docker"},
+					},
+				},
+			}, 0
+		case "SYNO.Docker.Container.list":
+			return map[string]any{"containers": []any{map[string]any{
+				"id": "c1", "name": "4db1da2f4cf4_cli-web", "Image": curImg, "ImageID": curImgID,
+				"State": map[string]any{"Running": true, "Status": "running"},
+			}}}, 0
+		case "SYNO.Docker.Container.get":
+			return map[string]any{
+				"profile": map[string]any{"name": "cli-web", "image": "nginx:1.26"},
+				"details": map[string]any{
+					"Name":  "/cli-web",
+					"State": map[string]any{"Running": true},
+					"Mounts": []any{
+						map[string]any{"Type": "bind", "Source": "/volume1/docker/cli-web/html", "Destination": "/usr/share/nginx/html", "RW": true},
+					},
+				},
+			}, 0
+		case "SYNO.Docker.Image.pull_start":
+			return map[string]any{}, 0
+		case "SYNO.Docker.Image.list":
+			return map[string]any{"images": []any{map[string]any{"id": "sha256:new", "repository": "nginx", "tags": []string{"1.27"}}}}, 0
+		case "SYNO.Docker.Container.stop", "SYNO.Docker.Container.delete":
+			return map[string]any{}, 0
+		case "SYNO.Docker.Container.create":
+			var prof map[string]any
+			_ = json.Unmarshal([]byte(form["profile"]), &prof)
+			createdProfs = append(createdProfs, prof)
+			if img, _ := prof["image"].(string); img == "nginx:1.27" && failNewCreate {
+				return nil, 1300
+			}
+			curImg, _ = prof["image"].(string)
+			if curImg == "nginx:1.27" {
+				curImgID = "sha256:new"
+			}
+			return map[string]any{}, 0
+		}
+		return map[string]any{}, 0
+	}}
+
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	ad := New("h1", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "x"})
+	defer ad.Close()
+
+	req := platform.UpdateRequest{
+		AppName: "cli-web", ServiceName: "cli-web", Source: platform.SourceStandalone,
+		OldImageRef: "nginx:1.26", TargetImageRef: "nginx:1.27",
+	}
+
+	// 1. list_share fails -> fail closed before deleting container
+	if _, err := ad.UpdateService(context.Background(), req, nil); err == nil {
+		t.Fatal("expected precheck failure when listSharedFolders fails for container with CLI bind mounts")
+	}
+
+	// 2. New container creation fails -> rollback backupProfile MUST preserve CLI shared-folder bind mount
+	failShareQuery = false
+	createdProfs = nil
+	if _, err := ad.UpdateService(context.Background(), req, nil); err == nil {
+		t.Fatal("expected recreate_failed when new container create fails")
+	}
+	if len(createdProfs) != 2 {
+		t.Fatalf("expected 2 CreateContainer calls (new + backup), got %d", len(createdProfs))
+	}
+	for idx, prof := range createdProfs {
+		vbs, _ := prof["volume_bindings"].([]any)
+		if len(vbs) != 1 {
+			t.Fatalf("profile[%d] lost CLI bind mount: %+v", idx, prof)
+		}
+		vb0, _ := vbs[0].(map[string]any)
+		if vb0["host_volume_file"] != "/docker/cli-web/html" || vb0["mount_point"] != "/usr/share/nginx/html" {
+			t.Fatalf("profile[%d] unexpected volume_binding: %+v", idx, vb0)
+		}
+	}
+
+	// 3. Upgrade succeeds + hash-prefixed container name in listAppsViaDSMAPI & findStandaloneContainer
+	failNewCreate = false
+	createdProfs = nil
+	if _, err := ad.UpdateService(context.Background(), req, nil); err != nil {
+		t.Fatalf("expected upgrade success with CLI bind mount preserved, got %v", err)
+	}
+}
+
+func TestDSMMigrateStandaloneToCompose_PrePullAbortsBeforeDeleteAndSelfFiltered(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		failPull   = true
+		stopCalled = false
+		delCalled  = false
+		restored   map[string]any
+	)
+	f := &fakeDSM{handler: func(api, method string, form map[string]string, sid string) (any, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch api + "." + method {
+		case "SYNO.FileStation.List.list_share":
+			return map[string]any{"shares": []any{map[string]any{
+				"name": "docker", "path": "/docker",
+				"additional": map[string]any{"real_path": "/volume1/docker"},
+			}}}, 0
+		case "SYNO.Docker.Project.list":
+			return map[string]any{}, 0
+		case "SYNO.Docker.Container.list":
+			items := []any{
+				map[string]any{"id": "c-self", "name": "dkstore", "Image": "ghcr.io/kukushouhou/dkstore:latest", "labels": map[string]any{"dkstore.self": "true"}},
+			}
+			if !delCalled || restored != nil {
+				items = append(items, map[string]any{"id": "c-cd2", "name": "4db1da2f4cf4_cd2", "Image": "cloudnas/clouddrive2:latest", "State": map[string]any{"Running": true, "Status": "running"}})
+			}
+			return map[string]any{"containers": items}, 0
+		case "SYNO.Docker.Container.get":
+			return map[string]any{
+				"profile": map[string]any{"name": "cd2", "image": "cloudnas/clouddrive2:latest"},
+				"details": map[string]any{
+					"Name":  "/cd2",
+					"State": map[string]any{"Running": true},
+					"Mounts": []any{
+						map[string]any{"Type": "bind", "Source": "/volume1/docker/cd2/config", "Destination": "/Config", "RW": true},
+					},
+				},
+			}, 0
+		case "SYNO.Docker.Image.pull_start":
+			if failPull {
+				return nil, 1300
+			}
+			return map[string]any{}, 0
+		case "SYNO.Docker.Container.stop":
+			stopCalled = true
+			return map[string]any{}, 0
+		case "SYNO.Docker.Container.delete":
+			delCalled = true
+			return map[string]any{}, 0
+		case "SYNO.Docker.Project.create":
+			return nil, 1300 // simulate project create failure after delete
+		case "SYNO.Docker.Container.create":
+			_ = json.Unmarshal([]byte(form["profile"]), &restored)
+			return map[string]any{}, 0
+		}
+		return map[string]any{}, 0
+	}}
+
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	ad := New("h1", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "x"})
+	defer ad.Close()
+
+	// Verify listAppsViaDSMAPI hides dkstore.self and strips recreate hash prefix 4db1da2f4cf4_cd2 -> cd2
+	apps, err := ad.ListApps(context.Background())
+	if err != nil {
+		t.Fatalf("ListApps: %v", err)
+	}
+	if len(apps) != 1 || apps[0].Name != "cd2" {
+		t.Fatalf("expected only normalized 'cd2' app (hiding dkstore.self), got %+v", apps)
+	}
+
+	migReq := platform.CreateProjectRequest{
+		ProjectName: "cd2",
+		ComposePath: "/volume1/docker/cd2/compose.yaml",
+		Content:     "services:\n  cd2:\n    image: cloudnas/clouddrive2:latest\n    volumes:\n      - /volume1/docker/cd2/config:/Config\n",
+		StartAfter:  true,
+	}
+
+	// 1. Pre-pull fails -> must NOT stop or delete original container (even though /volume1/docker/cd2 overlaps own mount!)
+	if _, err := ad.MigrateStandaloneToCompose(context.Background(), "cd2", migReq, nil); err == nil {
+		t.Fatal("expected pull_failed on pre-pull failure")
+	}
+	if stopCalled || delCalled {
+		t.Fatalf("expected original container untouched on pre-pull failure, stop=%v del=%v", stopCalled, delCalled)
+	}
+
+	// 2. Pre-pull succeeds, Project.create fails -> restores backupProfile WITH CLI bind mount preserved
+	failPull = false
+	_, err = ad.MigrateStandaloneToCompose(context.Background(), "cd2", migReq, nil)
+	if err == nil || !strings.Contains(err.Error(), "已自动恢复原容器") {
+		t.Fatalf("expected project failure with restore confirmation, got %v", err)
+	}
+	vbs, _ := restored["volume_bindings"].([]any)
+	if len(vbs) != 1 {
+		t.Fatalf("expected restored backupProfile to preserve CLI volume_bindings, got %+v", restored)
+	}
+}

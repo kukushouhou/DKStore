@@ -41,7 +41,7 @@ func ParseImageRef(raw string) (ParsedRef, error) {
 		rest = "library/" + s
 	} else {
 		first := s[:firstSlash]
-		if strings.ContainsAny(first, ".:") || first == "localhost" {
+		if strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost") {
 			reg = normalizeRegistry(first)
 			rest = s[firstSlash+1:]
 		} else {
@@ -63,6 +63,7 @@ func ParseImageRef(raw string) (ParsedRef, error) {
 	if reg == "docker.io" && !strings.Contains(rest, "/") {
 		rest = "library/" + rest
 	}
+	rest = strings.ToLower(strings.Trim(rest, "/"))
 	if rest == "" {
 		return ParsedRef{}, fmt.Errorf("镜像仓库名为空: %s", raw)
 	}

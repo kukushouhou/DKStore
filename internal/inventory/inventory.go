@@ -31,6 +31,30 @@ func (s *Service) SetBusyChecker(fn func(hostID string) bool) {
 	s.isHostBusy = fn
 }
 
+// ReconcileAllHosts 在服务启动预热阶段对全部当前无活跃任务的主机执行一次残留备份容器对账（恢复断电中断的容器并清理已完成的备份容器）。
+func (s *Service) ReconcileAllHosts(ctx context.Context) {
+	if s == nil || s.hosts == nil {
+		return
+	}
+	hosts, err := s.hosts.List(ctx)
+	if err != nil {
+		return
+	}
+	for _, h := range hosts {
+		if s.isHostBusy != nil && s.isHostBusy(h.ID) {
+			continue
+		}
+		ad, _, oErr := s.hosts.OpenAdapter(ctx, h.ID)
+		if oErr != nil {
+			continue
+		}
+		if rec, ok := ad.(platform.BackupContainerReconciler); ok {
+			_ = rec.ReconcileBackupContainers(ctx)
+		}
+		_ = ad.Close()
+	}
+}
+
 // SyncHost 连接单台主机，执行发现并将结果 upsert 到 app / service 表。
 func (s *Service) SyncHost(ctx context.Context, hostID string) ([]platform.App, *platform.HostInfo, error) {
 	markFail := func(err error) {

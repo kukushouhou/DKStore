@@ -584,12 +584,13 @@ type Capabilities struct {
 
 // ProjectInfo 描述 Compose / DSM 项目来源。
 type ProjectInfo struct {
-	Name           string   `json:"name"`
-	DSMProjectID   string   `json:"dsmProjectId,omitempty"`
-	WorkingDir     string   `json:"workingDir,omitempty"`
-	ConfigFiles    []string `json:"configFiles,omitempty"`
-	EnvFiles       []string `json:"envFiles,omitempty"`
-	SourceReadable bool     `json:"sourceReadable"`
+	Name                string   `json:"name"`
+	DSMProjectID        string   `json:"dsmProjectId,omitempty"`
+	WorkingDir          string   `json:"workingDir,omitempty"`
+	ConfigFiles         []string `json:"configFiles,omitempty"`
+	EnvFiles            []string `json:"envFiles,omitempty"`
+	SourceReadable      bool     `json:"sourceReadable"`
+	MigratingStandalone bool     `json:"-"`
 }
 
 // App 是首页卡片单位：一个 Compose 项目或一个独立容器。

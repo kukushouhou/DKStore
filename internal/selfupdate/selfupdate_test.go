@@ -737,3 +737,76 @@ func TestRolledBackVersionSkipsAutoUpdateUntilNewerRelease(t *testing.T) {
 		t.Fatal("expected newer version v1.0.2 to resume auto-update")
 	}
 }
+
+func TestOverrideRollbackPrevRestoreAndCleanupParity(t *testing.T) {
+	oldVer := version.Version
+	defer func() { version.Version = oldVer }()
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	validBin, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read test executable: %v", err)
+	}
+	validSum := sha256.Sum256(validBin)
+	validHash := hex.EncodeToString(validSum[:])
+
+	// 1. Chained override rollback: broken v1.0.2 restores healthy .prev v1.0.1 and records RolledBackVersion=v1.0.2
+	dir1 := t.TempDir()
+	overBin1 := OverrideBinaryPath(dir1)
+	if err := os.MkdirAll(filepath.Dir(overBin1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(overBin1, []byte("corrupt-v102"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(overBin1+".prev", validBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st1 := OverrideState{
+		Version:      "v1.0.2",
+		SHA256:       strings.Repeat("f", 64),
+		PrevVersion:  "v1.0.1",
+		PrevSHA256:   validHash,
+		BootAttempts: 3,
+		Healthy:      false,
+	}
+	if err := writeOverrideState(dir1, st1); err != nil {
+		t.Fatal(err)
+	}
+	version.Version = "v1.0.0"
+	restored := rollbackOverrideBinary(dir1, overBin1, &st1, func(failedVer, targetVer string) string {
+		return fmt.Sprintf("%s failed; rolled back to %s", failedVer, targetVer)
+	})
+	if !restored {
+		t.Fatal("expected rollbackOverrideBinary to restore valid .prev binary")
+	}
+	if st1.Version != "v1.0.1" || st1.RolledBackVersion != "v1.0.2" || !strings.Contains(st1.RolledBackNote, "v1.0.1") {
+		t.Fatalf("unexpected state after .prev restore: %+v", st1)
+	}
+	if gotHash, hErr := fileSHA256(overBin1); hErr != nil || !strings.EqualFold(gotHash, validHash) {
+		t.Fatalf("expected overrideBin to match restored .prev hash, got %q err=%v", gotHash, hErr)
+	}
+
+	// 2. When no .prev exists and outer package manually catches up to RolledBackVersion (Compare == 0), stale rollback banner clears
+	dir2 := t.TempDir()
+	if err := writeOverrideState(dir2, OverrideState{
+		Version:           "v1.0.1",
+		RolledBackVersion: "v1.0.1",
+		RolledBackNote:    "exec override failed; rolled back",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	version.Version = "v1.0.0"
+	cleanupStaleOverrideStateIfUpgraded(dir2, "")
+	if RolledBackNote(dir2) == "" || RolledBackVersion(dir2) != "v1.0.1" {
+		t.Fatalf("expected rollback state to stay visible while outer v1.0.0 < v1.0.1, note=%q ver=%q", RolledBackNote(dir2), RolledBackVersion(dir2))
+	}
+	version.Version = "v1.0.1"
+	cleanupStaleOverrideStateIfUpgraded(dir2, "")
+	if RolledBackNote(dir2) != "" || RolledBackVersion(dir2) != "" {
+		t.Fatalf("expected rollback state to clear once outer upgraded to v1.0.1 (Compare == 0), note=%q ver=%q", RolledBackNote(dir2), RolledBackVersion(dir2))
+	}
+}

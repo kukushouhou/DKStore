@@ -322,3 +322,117 @@ func TestSSHTransport_RequestDockerCancelsBlockedStreamImmediately(t *testing.T)
 		t.Fatal("expected underlying SSH channel to close promptly on ctx cancellation")
 	}
 }
+
+func TestSSHTransport_RunPrivilegedCmdStreamFallsBackWhenSudoRestrictedToDocker(t *testing.T) {
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if c.User() == "deployer" && string(pass) == "pw123" {
+				return nil, nil
+			}
+			return nil, errors.New("rejected")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			rawConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				_, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+				if err != nil {
+					_ = nc.Close()
+					return
+				}
+				go ssh.DiscardRequests(reqs)
+				for newCh := range chans {
+					if newCh.ChannelType() != "session" {
+						_ = newCh.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					ch, chReqs, err := newCh.Accept()
+					if err != nil {
+						continue
+					}
+					go func(c ssh.Channel, in <-chan *ssh.Request) {
+						defer c.Close()
+						for req := range in {
+							if req.Type != "exec" || len(req.Payload) < 4 {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							cmdStr := string(req.Payload[4:])
+							if req.WantReply {
+								_ = req.Reply(true, nil)
+							}
+							_, _ = io.Copy(io.Discard, c)
+							if strings.HasPrefix(cmdStr, "sudo ") {
+								_, _ = io.WriteString(c.Stderr(), "Sorry, user deployer is not allowed to execute '/bin/sh' as root on nas.\n")
+								_, _ = c.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 1}))
+								return
+							}
+							if strings.Contains(cmdStr, "/missing-compose.yaml") {
+								_, _ = io.WriteString(c.Stderr(), "cat: /home/deployer/missing-compose.yaml: No such file or directory\n")
+								_, _ = c.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 1}))
+								return
+							}
+							_, _ = io.WriteString(c, "plain-user-write-ok")
+							_, _ = c.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{Status: 0}))
+							return
+						}
+					}(ch, chReqs)
+				}
+			}(rawConn)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	_, _ = fmt.Sscanf(portStr, "%d", &port)
+
+	sshCfg := ssh.ClientConfig{
+		User:            "deployer",
+		Auth:            []ssh.AuthMethod{ssh.Password("pw123")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	}
+	rawCli, err := ssh.Dial("tcp", fmt.Sprintf("%s:%d", host, port), &sshCfg)
+	if err != nil {
+		t.Fatalf("ssh.Dial: %v", err)
+	}
+	defer rawCli.Close()
+
+	for _, mode := range []Mode{ModeSudoStdio, ModeSudoPassStdio} {
+		tr := &SSHTransport{
+			cfg:    SSHConfig{Address: host, Port: port, User: "deployer", AuthType: "password", Secret: "pw123"},
+			mode:   mode,
+			client: rawCli,
+		}
+		out, err := tr.runPrivilegedCmdStream(context.Background(), "sh -c 'echo ok'", []byte("payload"), nil)
+		if err != nil || string(out) != "plain-user-write-ok" {
+			t.Fatalf("mode=%s expected fallback to plain user command when sudo restricted, got out=%q err=%v", mode, string(out), err)
+		}
+		_, rErr := tr.ReadFile(context.Background(), "/home/deployer/missing-compose.yaml")
+		if !IsNotExistError(rErr) {
+			t.Fatalf("mode=%s expected ReadFile missing path to preserve IsNotExistError instead of sudo escalation error, got %v", mode, rErr)
+		}
+	}
+}

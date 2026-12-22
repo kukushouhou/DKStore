@@ -827,16 +827,22 @@ func (a *Adapter) recreateStandalone(
 	if strings.TrimSpace(profileLabelValue(origProfile, "com.docker.compose.project")) != "" {
 		return nil, dsmCLIComposeUnsupportedErr()
 	}
-	if fullReq != nil {
-		var shares []dsmShareEntry
-		if fullReq.Volumes != nil || hasDSMExtraEngineBindMount(origProfile, origDet) {
-			shares, _ = a.dsmCli.listSharedFolders(ctx)
+	hasExtraMounts := hasDSMExtraEngineBindMount(origProfile, origDet)
+	needShares := hasExtraMounts || (fullReq != nil && fullReq.Volumes != nil && hasAnyDSMHostBindPath(*fullReq.Volumes))
+	var shares []dsmShareEntry
+	if needShares {
+		var shErr error
+		shares, shErr = a.dsmCli.listSharedFolders(ctx)
+		if shErr != nil {
+			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
 		}
-		var checkVols []platform.VolumeBinding
+	}
+	existingVols := mergeDSMStandaloneVolumes(shares, origProfile, origDet)
+
+	if fullReq != nil {
+		checkVols := existingVols
 		if fullReq.Volumes != nil {
 			checkVols = *fullReq.Volumes
-		} else {
-			checkVols = mergeDSMStandaloneVolumes(shares, origProfile, origDet)
 		}
 		var checkDevs []platform.DeviceBinding
 		if fullReq.Devices != nil {
@@ -866,20 +872,15 @@ func (a *Adapter) recreateStandalone(
 		} else {
 			checkExtraHosts = extractDSMDetStringSlice(origDet.HostConfig, "ExtraHosts")
 		}
-		if vErr := validateDSMStandaloneSupported(shares, checkVols, checkDevs, checkUser, checkCaps, checkHostname, checkExtraHosts); vErr != nil {
+		if vErr := validateDSMStandaloneSupported(shares, needShares, checkVols, checkDevs, checkUser, checkCaps, checkHostname, checkExtraHosts); vErr != nil {
 			return nil, vErr
 		}
 	} else {
-		var shares []dsmShareEntry
-		if hasDSMExtraEngineBindMount(origProfile, origDet) {
-			shares, _ = a.dsmCli.listSharedFolders(ctx)
-		}
-		existingVols := mergeDSMStandaloneVolumes(shares, origProfile, origDet)
 		existingDevs := extractDSMDetDevices(origDet.HostConfig)
 		existingCaps := extractDSMDetNonDefaultCapAdd(origDet.HostConfig)
 		existingHostname := extractDSMDetCustomHostname(origDet)
 		existingExtraHosts := extractDSMDetStringSlice(origDet.HostConfig, "ExtraHosts")
-		if vErr := validateDSMStandaloneSupported(shares, existingVols, existingDevs, "", existingCaps, existingHostname, existingExtraHosts); vErr != nil {
+		if vErr := validateDSMStandaloneSupported(shares, needShares, existingVols, existingDevs, "", existingCaps, existingHostname, existingExtraHosts); vErr != nil {
 			return nil, vErr
 		}
 	}
@@ -888,6 +889,9 @@ func (a *Adapter) recreateStandalone(
 		wantRunning = *req.StartAfter
 	}
 	backupProfile := cloneProfile(origProfile)
+	if hasExtraMounts && len(existingVols) > 0 {
+		applyDSMVolumesToProfileWithShares(shares, backupProfile, existingVols)
+	}
 
 	oldImageID := ""
 	beforeID := ""
@@ -931,12 +935,20 @@ func (a *Adapter) recreateStandalone(
 	}
 	if fullReq != nil {
 		if fullReq.Volumes != nil {
-			a.applyDSMVolumesToProfile(ctx, newProfile, *fullReq.Volumes)
+			if needShares {
+				applyDSMVolumesToProfileWithShares(shares, newProfile, *fullReq.Volumes)
+			} else {
+				a.applyDSMVolumesToProfile(ctx, newProfile, *fullReq.Volumes)
+			}
+		} else if hasExtraMounts && len(existingVols) > 0 {
+			applyDSMVolumesToProfileWithShares(shares, newProfile, existingVols)
 		}
 		applyDSMRuntimeFieldsToProfile(newProfile, fullReq.NetworkMode, fullReq.RestartPolicy, fullReq.Privileged)
 		if fullReq.Cmd != nil {
 			newProfile["cmd"] = strings.Join(*fullReq.Cmd, " ")
 		}
+	} else if hasExtraMounts && len(existingVols) > 0 {
+		applyDSMVolumesToProfileWithShares(shares, newProfile, existingVols)
 	}
 
 	emit(platform.PullProgress{
@@ -1598,7 +1610,11 @@ func (a *Adapter) lookupContainerRealName(c dsmContainerListItem) string {
 			return rn
 		}
 	}
-	return strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+	raw := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+	if stripped := stripComposeRecreateHashPrefix(raw); stripped != "" {
+		return stripped
+	}
+	return raw
 }
 
 func (a *Adapter) lookupContainerAllPorts(c dsmContainerListItem) []platform.PortBinding {
@@ -1796,7 +1812,8 @@ func findStandaloneContainer(list []dsmContainerListItem, req platform.UpdateReq
 			continue
 		}
 		for i := range list {
-			if strings.TrimPrefix(list[i].Name, "/") == want {
+			raw := strings.TrimPrefix(strings.TrimSpace(list[i].Name), "/")
+			if raw == want || stripComposeRecreateHashPrefix(raw) == want {
 				return &list[i]
 			}
 		}
@@ -2547,8 +2564,12 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 
 		svcMap := make(map[string]*platform.Service)
 		var svcOrder []string
+		isSelfProject := false
 		for _, c := range detail.Containers {
 			claimedContainers[c.ID] = true
+			if c.Config.Labels["dkstore.self"] == "true" {
+				isSelfProject = true
+			}
 			svcName := c.Config.Labels["com.docker.compose.service"]
 			if svcName == "" {
 				svcName = strings.TrimPrefix(c.Name, "/")
@@ -2614,6 +2635,9 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 			sort.Strings(svcOrder)
 		}
 
+		if isSelfProject {
+			continue
+		}
 		services := make([]platform.Service, 0, len(svcOrder))
 		for _, name := range svcOrder {
 			services = append(services, *svcMap[name])
@@ -2640,7 +2664,10 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 		if claimedContainers[c.ID] {
 			continue
 		}
-		name := strings.TrimPrefix(c.Name, "/")
+		if c.Label("dkstore.self") == "true" {
+			continue
+		}
+		name := a.lookupContainerRealName(c)
 		if name == "" {
 			name = c.ID
 		}
@@ -3180,6 +3207,7 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 			StatsReady: withStats,
 		}
 
+		isSelfProject := false
 		if detail != nil && len(detail.Containers) > 0 {
 			for _, c := range detail.Containers {
 				claimed[c.ID] = true
@@ -3191,6 +3219,9 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 					cName = shortID(c.ID)
 				}
 				claimed[cName] = true
+				if c.Config.Labels["dkstore.self"] == "true" {
+					isSelfProject = true
+				}
 
 				listItem, hasList := byID[c.ID]
 				if !hasList {
@@ -3303,6 +3334,9 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 				if cName != "" {
 					claimed[cName] = true
 				}
+				if item.Label("dkstore.self") == "true" {
+					isSelfProject = true
+				}
 				cStat, state, cpu, memU := buildStatFromListItem(item)
 				tree.TotalCount++
 				if state == "running" {
@@ -3314,7 +3348,7 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 			}
 		}
 
-		if len(tree.Containers) == 0 {
+		if isSelfProject || len(tree.Containers) == 0 {
 			continue
 		}
 		sort.Slice(tree.Containers, func(i, j int) bool {
@@ -3325,16 +3359,17 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 
 	composeGroups := make(map[string]*platform.AppRuntimeTree)
 	for _, c := range containers {
-		cName := strings.TrimPrefix(c.Name, "/")
-		if claimed[c.ID] || claimed[shortID(c.ID)] || (cName != "" && claimed[cName]) {
+		rawName := strings.TrimPrefix(c.Name, "/")
+		if claimed[c.ID] || claimed[shortID(c.ID)] || (rawName != "" && claimed[rawName]) {
 			continue
 		}
 		if c.Label("dkstore.self") == "true" {
 			continue
 		}
 		cStat, state, cpu, memU := buildStatFromListItem(c)
+		cName := cStat.Name
 		if cName == "" {
-			cName = cStat.Name
+			cName = rawName
 		}
 
 		projName := strings.TrimSpace(c.Label("com.docker.compose.project"))

@@ -14,7 +14,7 @@ define Package/luci-app-dkstore
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI support for DKStore Docker App Update Center
-  DEPENDS:=+(aarch64||x86_64||arm) +ca-bundle
+  DEPENDS:=@(aarch64||x86_64||arm) +ca-bundle
   PROVIDES:=dkstore
 endef
 
@@ -60,7 +60,7 @@ endef
 
 define Package/luci-app-dkstore/prerm
 #!/bin/sh
-if [ -z "$${IPKG_INSTROOT}" ] && [ "$$1" = "remove" ]; then
+if [ -z "$${IPKG_INSTROOT}" ] && [ "$$1" != "upgrade" ]; then
 	/etc/init.d/dkstore stop >/dev/null 2>&1 || true
 	/etc/init.d/dkstore disable >/dev/null 2>&1 || true
 fi

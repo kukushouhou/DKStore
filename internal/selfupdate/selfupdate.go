@@ -1504,6 +1504,28 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 	if err := os.MkdirAll(filepath.Dir(overrideBin), 0o755); err != nil {
 		return "", err
 	}
+
+	prevSt, prevErr := readOverrideState(baseDir)
+	var savedPrevVer, savedPrevHash string
+	if prevErr == nil && prevSt.Healthy && strings.TrimSpace(prevSt.SHA256) != "" {
+		if curBytes, rErr := os.ReadFile(overrideBin); rErr == nil && len(curBytes) > 0 {
+			curSum := sha256.Sum256(curBytes)
+			if strings.EqualFold(hex.EncodeToString(curSum[:]), strings.TrimSpace(prevSt.SHA256)) {
+				tmpPrev := overrideBin + ".prev.tmp"
+				if os.WriteFile(tmpPrev, curBytes, 0o755) == nil {
+					if os.Rename(tmpPrev, overrideBin+".prev") == nil {
+						savedPrevVer = strings.TrimSpace(prevSt.Version)
+						savedPrevHash = strings.TrimSpace(prevSt.SHA256)
+					} else {
+						_ = os.Remove(tmpPrev)
+					}
+				} else {
+					_ = os.Remove(tmpPrev)
+				}
+			}
+		}
+	}
+
 	tmpOverride := overrideBin + ".new"
 	if err := os.WriteFile(tmpOverride, binBytes, 0o755); err != nil {
 		_ = os.Remove(tmpOverride)
@@ -1521,18 +1543,22 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 	var baseHash string
 	if outerExe != "" && !sameFilePath(outerExe, overrideBin) {
 		baseHash, _ = fileSHA256(outerExe)
-	} else if prev, err := readOverrideState(baseDir); err == nil {
-		baseHash = prev.BaseExeSHA256
+	} else if prevErr == nil {
+		baseHash = prevSt.BaseExeSHA256
 	}
 
-	_ = writeOverrideState(baseDir, OverrideState{
+	if err := writeOverrideState(baseDir, OverrideState{
 		Version:       targetVersion,
 		SHA256:        binHash,
+		PrevVersion:   savedPrevVer,
+		PrevSHA256:    savedPrevHash,
 		BaseExeSHA256: baseHash,
 		BootAttempts:  0,
 		Healthy:       false,
 		UpdatedAt:     time.Now().Unix(),
-	})
+	}); err != nil {
+		return "", err
+	}
 	if noexecFallbackPath != "" {
 		return noexecFallbackPath, nil
 	}

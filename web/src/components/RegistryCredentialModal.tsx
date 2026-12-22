@@ -15,7 +15,7 @@ import {
   theme,
 } from 'antd'
 import { CheckCircleFilled, CloseOutlined, KeyOutlined } from '@ant-design/icons'
-import { api, showApiError, type RegistryCred } from '../api/client'
+import { ApiError, api, showApiError, type RegistryCred } from '../api/client'
 import { useI18n } from '../i18n'
 import {
   classifyCredentialScopeKind,
@@ -47,6 +47,8 @@ export interface RegistryCredentialModalProps {
   trigger?: CredentialModalTrigger
   /** 安装/更新/检查时触发弹窗的待拉取私有镜像（如 ghcr.io/kukushouhou/lvyou-device-manager:0.1.1） */
   pendingImage?: string
+  /** 当前镜像原本已有匹配的保存凭证，但本次鉴权探针未通过（过期或权限不足） */
+  authFailedWithSavedCred?: boolean
   /** 设置页点击「编辑」已有凭证时传入 */
   editingCred?: RegistryCred | null
   existingCreds?: RegistryCred[]
@@ -88,6 +90,7 @@ export default function RegistryCredentialModal({
   open,
   trigger = 'settings',
   pendingImage,
+  authFailedWithSavedCred,
   editingCred,
   existingCreds = [],
   onClose,
@@ -115,7 +118,6 @@ export default function RegistryCredentialModal({
 
   useEffect(() => {
     if (!open) return
-    setTestResult(null)
     if (pendingImage) {
       setRawAddress(pendingImage)
       const parsed = parseRegistryInputRef(pendingImage)
@@ -132,8 +134,14 @@ export default function RegistryCredentialModal({
           (parsed.domain === 'ghcr.io' && parsed.segments[0] ? parsed.segments[0] : ''),
       )
       setSecret('')
+      setTestResult(
+        authFailedWithSavedCred || Boolean(matched)
+          ? { ok: false, text: t.settings.credSavedAuthFailedMsg }
+          : null,
+      )
       return
     }
+    setTestResult(null)
     if (editingCred) {
       setRawAddress(formatCredentialScopeDisplay(editingCred.registry))
       setSelectedScope(editingCred.registry)
@@ -145,7 +153,7 @@ export default function RegistryCredentialModal({
     setSelectedScope('')
     setUsername('')
     setSecret('')
-  }, [editingCred, open, pendingImage])
+  }, [authFailedWithSavedCred, editingCred, open, pendingImage, t.settings.credSavedAuthFailedMsg])
 
   useEffect(() => {
     if (!open || !pendingImage || existingCreds.length === 0) return
@@ -319,7 +327,10 @@ export default function RegistryCredentialModal({
     setTesting(true)
     setTestResult(null)
     try {
-      const sample = pendingImage || parsedRef.sampleImage || undefined
+      const sample =
+        (pendingImage
+          ? parseRegistryInputRef(pendingImage).sampleImage || pendingImage
+          : parsedRef.sampleImage) || undefined
       const res = await api.testRegCred({
         registry: cleanScope,
         originalRegistry: isEditing ? editingCred?.registry : undefined,
@@ -352,6 +363,27 @@ export default function RegistryCredentialModal({
     }
     setSaving(true)
     try {
+      if (pendingImage) {
+        try {
+          const normalizedSample = parseRegistryInputRef(pendingImage).sampleImage || pendingImage
+          await api.testRegCred({
+            registry: cleanScope,
+            originalRegistry: isEditing ? editingCred?.registry : undefined,
+            username: cleanUser,
+            secret: cleanSec,
+            sampleImage: normalizedSample,
+          })
+        } catch (err) {
+          if (err instanceof ApiError && (err.code === 'auth_failed' || err.code === 'bad_request')) {
+            setTestResult({
+              ok: false,
+              text: err.message || 'Authentication failed',
+            })
+            return
+          }
+          // 若仅因服务端无法直连外网仓库（network_error 等瞬时网络隔离），放行保存交由目标机器拉取兜底
+        }
+      }
       const res = await api.saveRegCred({
         registry: cleanScope,
         originalRegistry: isEditing ? editingCred?.registry : undefined,

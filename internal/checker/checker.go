@@ -649,22 +649,47 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 
 	if len(newNotifyItems) > 0 && s.ntf != nil {
 		s.notifyMu.Lock()
-		now := s.now()
-		if err := s.ntf.SendUpdates(ctx, newNotifyItems); err != nil {
-			if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) {
-				s.recordNotifyFailureLocked(notifiedServiceKeys, notifiedFPs, now)
-				if s.log != nil {
-					s.log.Warn("发送更新推送失败", "err", err)
+		// 若免打扰时段结束的后台补发（FlushPendingNotifications）刚在锁内完成推送并写入 notified_at，过滤掉已推送项以防并发重复通知
+		if s.st != nil && s.st.DB != nil {
+			filteredItems := make([]i18n.NotifyItem, 0, len(newNotifyItems))
+			filteredKeys := make([]string, 0, len(notifiedServiceKeys))
+			filteredFPs := make([]string, 0, len(notifiedFPs))
+			qCtx, qCancel := context.WithTimeout(context.Background(), finalizeTimeout)
+			for idx, sk := range notifiedServiceKeys {
+				var pending int
+				if err := s.st.DB.QueryRowContext(qCtx, `SELECT 1 FROM finding WHERE service_key=? AND notified_at IS NULL`, sk).Scan(&pending); err == nil && pending == 1 {
+					if idx < len(newNotifyItems) {
+						filteredItems = append(filteredItems, newNotifyItems[idx])
+					}
+					filteredKeys = append(filteredKeys, sk)
+					if idx < len(notifiedFPs) {
+						filteredFPs = append(filteredFPs, notifiedFPs[idx])
+					}
 				}
 			}
-		} else {
-			s.clearNotifyBackoffLocked(notifiedServiceKeys)
-			nowUnix := now.Unix()
-			fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
-			for _, sk := range notifiedServiceKeys {
-				_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, nowUnix, sk)
+			qCancel()
+			newNotifyItems = filteredItems
+			notifiedServiceKeys = filteredKeys
+			notifiedFPs = filteredFPs
+		}
+		if len(newNotifyItems) > 0 {
+			now := s.now()
+			if err := s.ntf.SendUpdates(ctx, newNotifyItems); err != nil {
+				if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) {
+					s.recordNotifyFailureLocked(notifiedServiceKeys, notifiedFPs, now)
+					if s.log != nil {
+						s.log.Warn("发送更新推送失败", "err", err)
+					}
+				}
+			} else {
+				s.clearNotifyBackoffLocked(notifiedServiceKeys)
+				nowUnix := now.Unix()
+				fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
+				for _, sk := range notifiedServiceKeys {
+					_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, nowUnix, sk)
+				}
+				cancel()
 			}
-			cancel()
 		}
 		s.notifyMu.Unlock()
 	}
@@ -925,7 +950,11 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 		}
 
 		nowUnix := now
-		cacheKey := "tags:" + ref.Registry + "/" + ref.Repository
+		effRepoKey := ref.Registry + "/" + ref.Repository
+		if s.reg != nil {
+			effRepoKey = s.reg.EffectiveRepoKey(ctx, ref)
+		}
+		cacheKey := "tags:" + effRepoKey
 		var cachedBlob []byte
 		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=? AND expires_at > ?`, cacheKey, nowUnix).Scan(&cachedBlob); err != nil || len(cachedBlob) == 0 {
 			continue
@@ -939,7 +968,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 		var mf *registry.ManifestResult
 		var remMatched []string
 
-		mfCacheKey := "manifest:" + ref.Registry + "/" + ref.Repository + ":" + ref.Tag + "@" + svcPlat
+		mfCacheKey := "manifest:" + effRepoKey + ":" + ref.Tag + "@" + svcPlat
 		var mfBlob []byte
 		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=? AND expires_at > ?`, mfCacheKey, nowUnix).Scan(&mfBlob); err == nil && len(mfBlob) > 0 {
 			var cachedMf registry.ManifestResult

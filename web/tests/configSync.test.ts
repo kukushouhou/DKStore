@@ -4,6 +4,7 @@ import {
   buildComposeYamlFromConfig,
   buildDockerRunCommand,
   classifyCredentialScopeKind,
+  diffServiceConfig,
   formatCredentialScopeDisplay,
   isBindMountPath,
   isDsmStandaloneUnsupportedBindPath,
@@ -14,6 +15,7 @@ import {
   parseRegistryInputRef,
   patchComposeServiceInYaml,
   resolveComposeServiceImages,
+  restoreServiceChangedValues,
   scanComposeTemplateVars,
   stripYamlInlineComment,
   unquoteYamlScalar,
@@ -423,4 +425,57 @@ test('isDsmStandaloneUnsupportedBindPath and parseRegistryInputRef mirror domain
     parseRegistryInputRef('docker.1ms.run/library/nginx:alpine').domain,
     'docker.1ms.run',
   )
+
+  // Uppercase repo paths with :tag or @digest normalize repository to lowercase while preserving tag case
+  assert.deepEqual(parseRegistryInputRef('ghcr.io/MyOrg/MyApp:1.0-Alpine'), {
+    domain: 'ghcr.io',
+    segments: ['myorg', 'myapp'],
+    sampleImage: 'ghcr.io/myorg/myapp:1.0-Alpine',
+  })
+  assert.deepEqual(parseRegistryInputRef('MyOrg/MyApp:v2'), {
+    domain: 'docker.io',
+    segments: ['myorg', 'myapp'],
+    sampleImage: 'docker.io/myorg/myapp:v2',
+  })
+  assert.deepEqual(parseRegistryInputRef('registry.local:5000/TeamA/ServiceB'), {
+    domain: 'registry.local:5000',
+    segments: ['teama', 'serviceb'],
+    sampleImage: 'registry.local:5000/teama/serviceb:latest',
+  })
+})
+
+test('diffServiceConfig and restoreServiceChangedValues track and restore volume rw/ro mode changes', () => {
+  const labels = {
+    diffNetLabel: 'Net',
+    diffRestartLabel: 'Restart',
+    diffUserLabel: 'User',
+    diffUserDefault: 'default',
+    diffPrivLabel: 'Priv',
+    diffPrivOn: 'on',
+    diffPrivOff: 'off',
+    diffEnvPrefix: 'Env ',
+    diffPortPrefix: 'Port ',
+    diffVolPrefix: 'Vol ',
+    diffDevPrefix: 'Dev ',
+    emptyVal: '(empty)',
+  }
+  const orig = parseDockerRunCommand(
+    'docker run -d --name app -v /volume1/docker/app:/config nginx:latest',
+    'app',
+  )
+  // Simulate legacy empty mode string meaning default rw
+  orig.volumes[0]!.mode = ''
+  const cur = {
+    ...orig,
+    volumes: [{ hostPath: '/volume1/docker/app', containerPath: '/config', mode: 'ro' }],
+  }
+
+  const diff = diffServiceConfig(orig, cur, labels)
+  assert.equal(diff.volumes.changed.length, 1)
+  assert.equal(diff.volumes.changed[0]?.from, '/volume1/docker/app:ro')
+  assert.equal(diff.volumes.changed[0]?.to, '/volume1/docker/app:rw')
+
+  const restored = restoreServiceChangedValues(orig, cur, 'volumes')
+  assert.equal(restored.volumes[0]?.mode, 'rw')
+  assert.equal(diffServiceConfig(orig, restored, labels).volumes.changed.length, 0)
 })

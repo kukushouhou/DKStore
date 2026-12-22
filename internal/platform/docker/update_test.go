@@ -1505,3 +1505,266 @@ func TestRecreateContainerViaEngineDeferred_ReportsRollbackError(t *testing.T) {
 		t.Fatalf("expected rollback to report both remove and rename errors, got: %v", rbErr)
 	}
 }
+
+type fakeMigrateDirTransport struct {
+	*fakeExecTransport
+}
+
+func (f *fakeMigrateDirTransport) ProbeFileAccess(_ context.Context, p string) (transport.FileAccessState, error) {
+	_, exists := f.files[p]
+	return transport.FileAccessState{Exists: exists, Readable: exists, Writable: true}, nil
+}
+func (f *fakeMigrateDirTransport) ListDirectories(_ context.Context, p string) (*transport.DirListing, error) {
+	return &transport.DirListing{Path: p, Writable: true}, nil
+}
+func (f *fakeMigrateDirTransport) CreateDirectory(_ context.Context, _ string) error { return nil }
+func (f *fakeMigrateDirTransport) CheckDirectories(_ context.Context, paths []string) ([]transport.DirExistState, error) {
+	out := make([]transport.DirExistState, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, transport.DirExistState{Path: p, Exists: true})
+	}
+	return out, nil
+}
+func (f *fakeMigrateDirTransport) EnsureDirectoryPath(_ context.Context, _ string) error { return nil }
+
+func TestReconcileBackupContainers_CreatedCrashRestoresAndExitedCleansBackup(t *testing.T) {
+	var actions []string
+	tr := &fakeExecTransport{
+		doHandler: func(path string) (*http.Response, error) {
+			if strings.HasPrefix(path, "/containers/json") {
+				return jsonHTTPResp(200, []map[string]any{
+					{
+						"Id":    "live-created-id",
+						"Names": []string{"/jellyfin"},
+						"State": "created",
+					},
+					{
+						"Id":    "bak-jellyfin-id",
+						"Names": []string{"/jellyfin-dkstore-bak-r-2001"},
+						"State": "exited",
+					},
+					{
+						"Id":    "live-exited-id",
+						"Names": []string{"/oneshot"},
+						"State": "exited",
+					},
+					{
+						"Id":    "bak-oneshot-id",
+						"Names": []string{"/oneshot-dkstore-bak-r-2002"},
+						"State": "exited",
+					},
+				}), nil
+			}
+			return jsonHTTPResp(404, map[string]string{"message": "not found"}), nil
+		},
+		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+			actions = append(actions, method+" "+path)
+			return jsonHTTPResp(204, nil), nil
+		},
+	}
+
+	ad := New("h1", tr)
+	if err := ad.ReconcileBackupContainers(context.Background()); err != nil {
+		t.Fatalf("ReconcileBackupContainers failed: %v", err)
+	}
+	got := strings.Join(actions, "\n")
+	if !strings.Contains(got, "DELETE /containers/live-created-id?force=1&v=0") ||
+		!strings.Contains(got, "POST /containers/bak-jellyfin-id/rename?name=jellyfin") ||
+		!strings.Contains(got, "POST /containers/bak-jellyfin-id/start") {
+		t.Fatalf("expected unstarted 'created' live container to be removed and backup restored+started, got:\n%s", got)
+	}
+	if !strings.Contains(got, "DELETE /containers/bak-oneshot-id?force=1&v=0") {
+		t.Fatalf("expected backup next to settled 'exited' live container to be cleaned up, got:\n%s", got)
+	}
+}
+
+func TestMigrateStandaloneToCompose_PrechecksAndRollbackOnPartialComposeFailure(t *testing.T) {
+	ctx := context.Background()
+	validYAML := "services:\n  clouddrive:\n    image: cloudnas/clouddrive2:latest\n    container_name: clouddrive\n"
+
+	// 1. Precheck failure (existing Compose project with same name) must abort BEFORE stopping or renaming old standalone container
+	var precheckActions []string
+	preTr := &fakeMigrateDirTransport{
+		fakeExecTransport: &fakeExecTransport{
+			doHandler: func(path string) (*http.Response, error) {
+				if strings.HasPrefix(path, "/containers/json") {
+					return jsonHTTPResp(200, []map[string]any{
+						{"Id": "old-cd2", "Names": []string{"/clouddrive"}, "State": "running"},
+						{"Id": "existing-proj", "Names": []string{"/clouddrive-1"}, "State": "running", "Labels": map[string]string{"com.docker.compose.project": "clouddrive"}},
+					}), nil
+				}
+				if strings.HasPrefix(path, "/containers/old-cd2/json") {
+					return jsonHTTPResp(200, map[string]any{
+						"Id":    "old-cd2",
+						"Name":  "/clouddrive",
+						"State": map[string]any{"Running": true, "Status": "running"},
+					}), nil
+				}
+				return jsonHTTPResp(404, nil), nil
+			},
+			reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+				precheckActions = append(precheckActions, method+" "+path)
+				return jsonHTTPResp(204, nil), nil
+			},
+		},
+	}
+	adPre := New("h1", preTr)
+	_, err := adPre.MigrateStandaloneToCompose(ctx, "clouddrive", platform.CreateProjectRequest{
+		ProjectName: "clouddrive",
+		ComposePath: "/opt/clouddrive/compose.yaml",
+		Content:     validYAML,
+		StartAfter:  true,
+	}, nil)
+	if err == nil || len(precheckActions) != 0 {
+		t.Fatalf("expected duplicate project precheck to abort with 0 stop/rename mutations, err=%v actions=%v", err, precheckActions)
+	}
+
+	// 2. Partial compose up failure when a draft compose.yaml already existed on disk:
+	//    Compose creates half-new-id occupying /clouddrive then fails -> rollback must delete half-new-id, rename old-cd2 back, and start old-cd2.
+	var actions []string
+	halfCreated := false
+	oldCurrentName := "/clouddrive"
+	failTr := &fakeMigrateDirTransport{
+		fakeExecTransport: &fakeExecTransport{
+			files: map[string][]byte{
+				"/opt/clouddrive/compose.yaml": []byte("services:\n  draft:\n    image: alpine\n"),
+			},
+			doHandler: func(path string) (*http.Response, error) {
+				if strings.HasPrefix(path, "/containers/json") {
+					items := []map[string]any{
+						{
+							"Id":    "old-cd2",
+							"Names": []string{oldCurrentName},
+							"State": "running",
+							"Mounts": []map[string]any{
+								{"Type": "bind", "Source": "/opt/clouddrive/config", "Destination": "/Config"},
+							},
+						},
+					}
+					if halfCreated {
+						items = append(items, map[string]any{
+							"Id":     "half-new-id",
+							"Names":  []string{"/clouddrive"},
+							"State":  "created",
+							"Labels": map[string]string{"com.docker.compose.project": "clouddrive"},
+						})
+					}
+					return jsonHTTPResp(200, items), nil
+				}
+				if strings.HasPrefix(path, "/containers/old-cd2/json") {
+					return jsonHTTPResp(200, map[string]any{
+						"Id":    "old-cd2",
+						"Name":  oldCurrentName,
+						"State": map[string]any{"Running": true, "Status": "running"},
+					}), nil
+				}
+				return jsonHTTPResp(404, nil), nil
+			},
+			reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+				actions = append(actions, method+" "+path)
+				if method == http.MethodPost && strings.Contains(path, "/containers/old-cd2/rename?name=clouddrive-dkstore-bak-") {
+					oldCurrentName = "/clouddrive-dkstore-bak-r-1234"
+					return jsonHTTPResp(204, nil), nil
+				}
+				if method == http.MethodDelete && strings.HasPrefix(path, "/containers/half-new-id") {
+					halfCreated = false
+					return jsonHTTPResp(204, nil), nil
+				}
+				if method == http.MethodPost && path == "/containers/old-cd2/rename?name=clouddrive" {
+					if halfCreated {
+						return jsonHTTPResp(409, map[string]string{"message": "name conflict"}), nil
+					}
+					oldCurrentName = "/clouddrive"
+					return jsonHTTPResp(204, nil), nil
+				}
+				return jsonHTTPResp(204, nil), nil
+			},
+			composeProjHandler: func(_ string, _ bool) (string, error) {
+				halfCreated = true
+				return "port already allocated", errors.New("compose up failed: port conflict")
+			},
+		},
+	}
+	adFail := New("h1", failTr)
+	_, migErr := adFail.MigrateStandaloneToCompose(ctx, "clouddrive", platform.CreateProjectRequest{
+		ProjectName: "clouddrive",
+		ComposePath: "/opt/clouddrive/compose.yaml",
+		Content:     validYAML,
+		StartAfter:  true,
+	}, nil)
+	if migErr == nil {
+		t.Fatal("expected migration error when compose up fails")
+	}
+	if oldCurrentName != "/clouddrive" || halfCreated {
+		t.Fatalf("expected conflict container removed and original container renamed back to /clouddrive, oldName=%q halfCreated=%v actions=%v", oldCurrentName, halfCreated, actions)
+	}
+	got := strings.Join(actions, "\n")
+	if !strings.Contains(got, "DELETE /containers/half-new-id?force=1&v=0") ||
+		!strings.Contains(got, "POST /containers/old-cd2/rename?name=clouddrive") ||
+		!strings.Contains(got, "POST /containers/old-cd2/start") {
+		t.Fatalf("incomplete rollback sequence:\n%s", got)
+	}
+}
+
+func TestDKStoreSelfProtectedInOccupantsAndNormalizedComposeMountPrefix(t *testing.T) {
+	ctx := context.Background()
+	tr := &fakeMigrateDirTransport{
+		fakeExecTransport: &fakeExecTransport{
+			doHandler: func(path string) (*http.Response, error) {
+				if strings.HasPrefix(path, "/containers/json") {
+					return jsonHTTPResp(200, []map[string]any{
+						{
+							"Id":    "self-cid",
+							"Names": []string{"/dkstore"},
+							"State": "running",
+							"Labels": map[string]string{
+								"dkstore.self":                       "true",
+								"com.docker.compose.project":         "dkstore",
+								"com.docker.compose.project.working_dir": "/opt/dkstore",
+							},
+							"Mounts": []map[string]any{
+								{"Type": "bind", "Source": "/opt/dkstore/data", "Destination": "/data"},
+							},
+						},
+					}), nil
+				}
+				if strings.HasPrefix(path, "/containers/self-cid/json") {
+					return jsonHTTPResp(200, map[string]any{
+						"Id":   "self-cid",
+						"Name": "/dkstore",
+						"Mounts": []map[string]any{
+							{"Type": "bind", "Source": "/opt/dkstore/data", "Destination": "/data"},
+							{"Type": "volume", "Name": "shared_certs", "Destination": "/certs"},
+						},
+					}), nil
+				}
+				return jsonHTTPResp(404, nil), nil
+			},
+		},
+	}
+	ad := New("h1", tr)
+	chk, err := ad.CheckComposeSaveDir(ctx, "other-app", nil, "/opt/dkstore", "")
+	if err != nil {
+		t.Fatalf("CheckComposeSaveDir error: %v", err)
+	}
+	if chk.ExistKind != "other_running" {
+		t.Fatalf("expected dkstore.self live directory to be protected as other_running, got %+v", chk)
+	}
+	refs := ad.collectOtherContainerMountRefs(ctx, []containerSummary{
+		{ID: "self-cid", Names: []string{"/dkstore"}, Labels: map[string]string{"dkstore.self": "true"}},
+	}, nil)
+	if len(refs) == 0 {
+		t.Fatal("expected dkstore.self mounts to be collected for cross-container delete protection")
+	}
+
+	mounts := ParseComposeServiceMounts([]byte("services:\n  db:\n    image: postgres:17\n    volumes:\n      - pgdata:/var/lib/postgresql/data\nvolumes:\n  pgdata:\n"), "/opt/app", "MyApp.Prod", nil)
+	foundNorm := false
+	for _, v := range mounts["db"].Volumes {
+		if v == "myappprod_pgdata" {
+			foundNorm = true
+		}
+	}
+	if !foundNorm {
+		t.Fatalf("expected normalized volume name myappprod_pgdata in %+v", mounts["db"].Volumes)
+	}
+}

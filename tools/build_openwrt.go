@@ -296,7 +296,11 @@ func loadOrCompileLinuxBinary(rootDir, ver, commit, binDir string, t targetArch)
 	tmpBin := filepath.Join(os.TempDir(), fmt.Sprintf("dkstore-owrt-%s-%d", t.label, os.Getpid()))
 	defer os.Remove(tmpBin)
 
-	ldflags := fmt.Sprintf("-s -w -X github.com/kukushouhou/DKStore/internal/version.Version=v%s -X github.com/kukushouhou/DKStore/internal/version.Commit=%s", ver, commit)
+	repoSlug := strings.TrimSpace(os.Getenv("GITHUB_REPOSITORY"))
+	if repoSlug == "" {
+		repoSlug = "kukushouhou/DKStore"
+	}
+	ldflags := fmt.Sprintf("-s -w -X github.com/kukushouhou/DKStore/internal/version.Version=v%s -X github.com/kukushouhou/DKStore/internal/version.Commit=%s -X github.com/kukushouhou/DKStore/internal/version.DefaultRepo=%s", ver, commit, repoSlug)
 	cmd := exec.Command("go", "build", "-trimpath", "-ldflags="+ldflags, "-o", tmpBin, "./cmd/dkstore")
 	cmd.Dir = rootDir
 	env := append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+t.goarch)
@@ -527,7 +531,8 @@ else
 	if [ -f /etc/config/dkstore ]; then
 		cp -f /etc/config/dkstore "$TMP_DIR/dkstore.config.bak"
 	fi
-	tar -xzOf "$IPK_FILE" ./data.tar.gz | tar -xzf - -C /
+	tar -xzf "$IPK_FILE" -C "$TMP_DIR"
+	tar -xzf "$TMP_DIR/data.tar.gz" -C /
 	if [ -f "$TMP_DIR/dkstore.config.bak" ]; then
 		cp -f "$TMP_DIR/dkstore.config.bak" /etc/config/dkstore
 	fi

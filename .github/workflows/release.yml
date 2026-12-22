@@ -210,8 +210,34 @@ jobs:
           files: |
             dist/latest.json
 
-      - name: Clean up rolling prerelease pointer on stable release
+      - name: Check whether stable release graduates active prerelease channel
+        id: pre_check
         if: needs.detect.outputs.is_prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLEAN_VER: ${{ needs.detect.outputs.clean_version }}
+        run: |
+          GRADUATE="true"
+          EXTRA_CHAN=""
+          if gh release download prerelease -p latest.json -O /tmp/active_pre.json 2>/dev/null; then
+            read -r GRADUATE EXTRA_CHAN < <(python3 -c '
+          import json, re, sys
+          cur = tuple(int(x) for x in sys.argv[1].split("-")[0].split(".")[:3])
+          pre_raw = json.load(open("/tmp/active_pre.json")).get("version", "").lstrip("vV").strip()
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(rc|beta|alpha))?", pre_raw, re.I)
+          if not m:
+              print("true ")
+          else:
+              pre_base = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+              chan = (m.group(4) or "").lower()
+              print(("true" if cur >= pre_base else "false") + " " + chan)
+          ' "${CLEAN_VER}")
+          fi
+          echo "graduate=${GRADUATE}" >> "$GITHUB_OUTPUT"
+          echo "graduated_chan=${EXTRA_CHAN}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up rolling prerelease pointer on stable release
+        if: needs.detect.outputs.is_prerelease != 'true' && steps.pre_check.outputs.graduate == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -225,6 +251,8 @@ jobs:
           CLEAN_VER: ${{ needs.detect.outputs.clean_version }}
           IS_PRE: ${{ needs.detect.outputs.is_prerelease }}
           PRE_CHAN: ${{ needs.detect.outputs.pre_channel }}
+          GRADUATE_PRE: ${{ steps.pre_check.outputs.graduate }}
+          GRAD_CHAN: ${{ steps.pre_check.outputs.graduated_chan }}
         run: |
           echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           {
@@ -237,7 +265,12 @@ jobs:
               fi
             else
               echo "ghcr.io/${REPO_LOWER}:latest"
-              echo "ghcr.io/${REPO_LOWER}:beta"
+              if [[ "${GRADUATE_PRE}" == "true" ]]; then
+                echo "ghcr.io/${REPO_LOWER}:beta"
+                if [[ -n "${GRAD_CHAN}" && "${GRAD_CHAN}" != "beta" ]]; then
+                  echo "ghcr.io/${REPO_LOWER}:${GRAD_CHAN}"
+                fi
+              fi
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"

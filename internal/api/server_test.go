@@ -627,4 +627,47 @@ func TestCSRFAndSecurityHeadersAndRateLimiting(t *testing.T) {
 	if proxyNoSFSRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for port mismatch when Sec-Fetch-Site is absent, got %d", proxyNoSFSRec.Code)
 	}
+
+	// 9. Trusted loopback reverse proxy passing Host: localhost:8090 or Host: [::1]:8090
+	for _, loopHost := range []string{"localhost:8090", "[::1]:8090"} {
+		loopProxy := httptest.NewRequest(http.MethodPost, "http://"+loopHost+"/api/v1/hosts/keygen", strings.NewReader(`{}`))
+		loopProxy.Host = loopHost
+		loopProxy.RemoteAddr = "127.0.0.1:52345"
+		loopProxy.Header.Set("Origin", "https://nas.example.com:8443")
+		loopProxy.Header.Set("Sec-Fetch-Site", "same-origin")
+		for _, ck := range cookies {
+			loopProxy.AddCookie(ck)
+		}
+		loopRec := httptest.NewRecorder()
+		srv.ServeHTTP(loopRec, loopProxy)
+		if loopRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for trusted loopback proxy with Host=%s, got %d", loopHost, loopRec.Code)
+		}
+	}
+
+	// 10. Multi-tab / shared reverse-proxy IP concurrent PoW challenges do not clobber each other (up to 4 active per IP)
+	c1, _ := fetchChallenge("192.168.31.77:60001", "")
+	c2, _ := fetchChallenge("192.168.31.77:60002", "")
+	if c1 == "" || c2 == "" || c1 == c2 {
+		t.Fatalf("expected distinct challenges for concurrent requests, c1=%q c2=%q", c1, c2)
+	}
+	// First trigger 1 failure so PoW challenge consumption is required (reqDiff > 0)
+	fail77 := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login", strings.NewReader(`{"password":"wrong"}`))
+	fail77.RemoteAddr = "192.168.31.77:60000"
+	srv.ServeHTTP(httptest.NewRecorder(), fail77)
+
+	chalA, diffA := fetchChallenge("192.168.31.77:60003", "")
+	chalB, _ := fetchChallenge("192.168.31.77:60004", "")
+	if chalA == "" || chalB == "" || diffA <= 0 {
+		t.Fatalf("expected non-zero difficulty challenges, chalA=%q chalB=%q diffA=%d", chalA, chalB, diffA)
+	}
+	nonceA := solveTestPow(chalA, diffA)
+	loginWithFirstChal := httptest.NewRequest(http.MethodPost, "http://192.168.31.8:8090/api/v1/auth/login",
+		strings.NewReader(`{"password":"password123","challenge":"`+chalA+`","nonce":"`+nonceA+`"}`))
+	loginWithFirstChal.RemoteAddr = "192.168.31.77:60003"
+	recFirstChal := httptest.NewRecorder()
+	srv.ServeHTTP(recFirstChal, loginWithFirstChal)
+	if recFirstChal.Code != http.StatusOK {
+		t.Fatalf("expected earlier concurrent challenge chalA to remain valid after chalB was issued, got %d: %s", recFirstChal.Code, recFirstChal.Body.String())
+	}
 }

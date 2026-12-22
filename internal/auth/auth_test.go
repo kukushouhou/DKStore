@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/kukushouhou/DKStore/internal/hostauth"
+	"github.com/kukushouhou/DKStore/internal/store"
 )
 
 type fakeHost struct {
@@ -188,5 +189,47 @@ func TestOpenWrtDeviceTicketSingleUseHandoff(t *testing.T) {
 	}
 	if ok, _ := s.Authorize(ctx, req); !ok {
 		t.Fatal("expected Authorize=true with device session cookie")
+	}
+}
+
+func TestDeviceSessionPersistsAcrossRestartWithoutPasswordSet(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open real sqlite store: %v", err)
+	}
+	defer st.Close()
+
+	hv := fakeHost{mode: hostauth.ModeOpenWrt, res: hostauth.Result{Reason: hostauth.ReasonNoCookie}}
+	s1 := New(st, hv)
+	if s1.PasswordSet(ctx) {
+		t.Fatal("expected zero-setup initial state without standalone password")
+	}
+
+	ticket := s1.IssueDeviceTicket()
+	rec := httptest.NewRecorder()
+	if !s1.ConsumeDeviceTicket(rec, ticket) {
+		t.Fatal("expected ConsumeDeviceTicket to succeed")
+	}
+	var devCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == deviceCookieName && c.Value != "" {
+			devCookie = c
+		}
+	}
+	if devCookie == nil {
+		t.Fatal("expected persisted device session cookie")
+	}
+
+	// Simulate process restart / self-update reload with empty auth_sessions in SQLite setting table
+	s2 := New(st, hv)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	req.AddCookie(devCookie)
+	st2 := s2.Status(ctx, req)
+	if st2.Mode != ModeDevice || !st2.Authenticated {
+		t.Fatalf("expected ModeDevice authenticated=true after restart, got %+v", st2)
+	}
+	if ok, _ := s2.Authorize(ctx, req); !ok {
+		t.Fatal("expected Authorize=true after restart when auth_sessions is absent")
 	}
 }
