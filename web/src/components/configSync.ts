@@ -68,6 +68,88 @@ export function isNamedComposeVolume(raw?: string): boolean {
   return /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(s)
 }
 
+const KNOWN_VOL_MODIFIERS = new Set([
+  'ro',
+  'rw',
+  'z',
+  'Z',
+  'nocopy',
+  'rslave',
+  'slave',
+  'rshared',
+  'shared',
+  'rprivate',
+  'private',
+  'cached',
+  'delegated',
+  'consistent',
+])
+
+export function getVolumeAccessMode(mode?: string): 'rw' | 'ro' {
+  const tokens = (mode ?? '')
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean)
+  return tokens.includes('ro') ? 'ro' : 'rw'
+}
+
+export function setVolumeAccessModePreservingFlags(
+  prevMode: string | undefined,
+  nextAccess: 'rw' | 'ro',
+): string {
+  const extras = (prevMode ?? '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter((x) => x !== '' && x.toLowerCase() !== 'rw' && x.toLowerCase() !== 'ro')
+  if (extras.length === 0) return nextAccess
+  return [nextAccess, ...extras].join(',')
+}
+
+export function formatVolumeModeSuffix(mode?: string): string {
+  const rawTokens = (mode ?? '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean)
+  if (rawTokens.length === 0) return ''
+  const isRo = rawTokens.some((x) => x.toLowerCase() === 'ro')
+  const extras = rawTokens.filter(
+    (x) => x.toLowerCase() !== 'rw' && x.toLowerCase() !== 'ro' && KNOWN_VOL_MODIFIERS.has(x),
+  )
+  const out: string[] = []
+  if (isRo) out.push('ro')
+  out.push(...extras)
+  return out.length > 0 ? `:${out.join(',')}` : ''
+}
+
+export function isDsmStandaloneUnsupportedBindPath(
+  rawHostPath: string,
+  suggestedRoots?: string[],
+): boolean {
+  const clean = rawHostPath.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!clean || !clean.startsWith('/')) return false
+  if (clean === '/') return true
+  if (/^\/volume\d+\/[^/@][^/]*(?:\/.*)?$/.test(clean)) return false
+  if (/^\/(?:usbshare|satashare|esatashare)\d*(?:\/.*)?$/i.test(clean)) return false
+  if (suggestedRoots && suggestedRoots.length > 0) {
+    for (const root of suggestedRoots) {
+      const r = root.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+      if (r && r !== '/' && (clean === r || clean.startsWith(`${r}/`))) {
+        return false
+      }
+    }
+  }
+  // 常见 Linux 系统路径（如 /var/run/docker.sock、/etc/...、/dev/...、/opt/... 等）均不属于群晖共享文件夹
+  if (
+    /^\/(?:var|etc|dev|proc|sys|run|usr|bin|sbin|lib|lib64|root|tmp|opt|srv|mnt|boot)(?:\/|$)/.test(
+      clean,
+    ) ||
+    /^\/volume\d+(?:\/@.*)?$/.test(clean)
+  ) {
+    return true
+  }
+  return false
+}
+
 export function resolveCheckBindPath(rawPath: string, composeBaseDir?: string): string {
   const s = rawPath.trim().replace(/\\/g, '/')
   if (!s) return ''
@@ -412,8 +494,8 @@ export function buildDockerRunCommand(cfg: EditableServiceConfig): string {
     const hp = v.hostPath.trim()
     const cp = v.containerPath.trim()
     if (!hp && !cp) continue
-    const roPart = v.mode?.toLowerCase() === 'ro' ? ':ro' : ''
-    const spec = hp ? `${hp}:${cp}${roPart}` : cp
+    const modeSuffix = formatVolumeModeSuffix(v.mode)
+    const spec = hp ? `${hp}:${cp}${modeSuffix}` : cp
     parts.push(`-v ${shellQuote(spec)}`)
   }
   for (const d of cfg.devices) {
@@ -562,12 +644,20 @@ export function parseVolumeSpec(raw: string): ServiceVolumeItem {
   const parts = splitComposeColonFields(s)
   if (parts.length >= 3) {
     const last = parts[parts.length - 1].trim()
-    const flags = last.toLowerCase().split(',')
-    if (flags.some((f) => f === 'ro' || f === 'rw' || f === 'z' || f === 'nocopy')) {
+    const rawFlags = last.split(',').map((f) => f.trim()).filter(Boolean)
+    if (
+      rawFlags.length > 0 &&
+      rawFlags.every((f) => KNOWN_VOL_MODIFIERS.has(f) || KNOWN_VOL_MODIFIERS.has(f.toLowerCase()))
+    ) {
+      const hasRo = rawFlags.some((f) => f.toLowerCase() === 'ro')
+      const extras = rawFlags
+        .map((f) => (f === 'Z' ? 'Z' : f.toLowerCase()))
+        .filter((f) => f !== 'ro' && f !== 'rw')
+      const mode = extras.length > 0 ? [hasRo ? 'ro' : 'rw', ...extras].join(',') : hasRo ? 'ro' : 'rw'
       return {
         hostPath: parts.slice(0, -2).join(':').trim(),
         containerPath: parts[parts.length - 2].trim(),
-        mode: flags.includes('ro') ? 'ro' : 'rw',
+        mode,
       }
     }
   }
@@ -579,6 +669,41 @@ export function parseVolumeSpec(raw: string): ServiceVolumeItem {
     }
   }
   return { hostPath: '', containerPath: s, mode: 'rw' }
+}
+
+function parseDockerMountFlag(
+  raw: string,
+): { kind: 'volume_item'; item: ServiceVolumeItem } | { kind: 'extra_flag' } {
+  const fields = raw.split(',').map((x) => x.trim()).filter(Boolean)
+  let mountType = 'volume'
+  let src = ''
+  let dst = ''
+  let ro = false
+  let propagation = ''
+  for (const f of fields) {
+    const eq = f.indexOf('=')
+    const k = (eq >= 0 ? f.slice(0, eq) : f).trim().toLowerCase()
+    const v = (eq >= 0 ? f.slice(eq + 1) : '').trim().replace(/^["']|["']$/g, '')
+    if (k === 'type') mountType = v.toLowerCase()
+    else if (k === 'source' || k === 'src') src = v
+    else if (k === 'target' || k === 'destination' || k === 'dst') dst = v
+    else if (k === 'readonly' || k === 'ro') ro = v === '' || v.toLowerCase() !== 'false'
+    else if (k === 'bind-propagation') propagation = v.toLowerCase()
+  }
+  if ((mountType !== 'bind' && mountType !== 'volume') || !dst) {
+    return { kind: 'extra_flag' }
+  }
+  const access = ro ? 'ro' : 'rw'
+  const mode =
+    propagation && KNOWN_VOL_MODIFIERS.has(propagation) ? `${access},${propagation}` : access
+  return {
+    kind: 'volume_item',
+    item: {
+      hostPath: src,
+      containerPath: dst,
+      mode,
+    },
+  }
 }
 
 export function parseDeviceSpec(raw: string): ServiceDeviceItem {
@@ -598,20 +723,35 @@ export function parseDeviceSpec(raw: string): ServiceDeviceItem {
 }
 
 const VALUE_FLAGS = new Set([
+  '--platform',
+  '--pull',
+  '--tmpfs',
   '--entrypoint',
   '--workdir',
   '-w',
   '--memory',
   '-m',
+  '--memory-swap',
+  '--memory-reservation',
   '--cpus',
+  '--cpu-shares',
+  '-c',
+  '--cpuset-cpus',
+  '--pids-limit',
   '--shm-size',
   '--dns',
+  '--dns-search',
+  '--dns-opt',
+  '--domainname',
+  '--network-alias',
+  '--link',
   '--ip',
   '--ip6',
   '--mac-address',
   '--pid',
   '--ipc',
   '--uts',
+  '--cgroupns',
   '--log-driver',
   '--log-opt',
   '--label',
@@ -624,6 +764,14 @@ const VALUE_FLAGS = new Set([
   '--group-add',
   '--runtime',
   '--gpus',
+  '--health-cmd',
+  '--health-interval',
+  '--health-timeout',
+  '--health-retries',
+  '--health-start-period',
+  '--health-start-interval',
+  '--stop-signal',
+  '--stop-timeout',
 ])
 
 /** 解析 docker run 命令字符串为结构化配置 */
@@ -734,6 +882,15 @@ export function parseDockerRunCommand(
     }
     if ((val = readOptVal('-v')) !== null || (val = readOptVal('--volume')) !== null) {
       out.volumes.push(parseVolumeSpec(val))
+      continue
+    }
+    if ((val = readOptVal('--mount')) !== null) {
+      const parsedMount = parseDockerMountFlag(val)
+      if (parsedMount.kind === 'volume_item') {
+        out.volumes.push(parsedMount.item)
+      } else {
+        out.extraFlags.push(`--mount ${shellQuote(val)}`)
+      }
       continue
     }
     if ((val = readOptVal('--device')) !== null) {
@@ -1435,8 +1592,8 @@ export function patchComposeServiceInYaml(
       for (const v of validVols) {
         const hp = v.hostPath.trim()
         const cp = v.containerPath.trim()
-        const roPart = v.mode?.toLowerCase() === 'ro' ? ':ro' : ''
-      const spec = hp ? `${hp}:${cp}${roPart}` : cp
+        const modeSuffix = formatVolumeModeSuffix(v.mode)
+      const spec = hp ? `${hp}:${cp}${modeSuffix}` : cp
       vLines.push(
         `${itemPad}- ${
           /[#{}[\]\s\\\r\n\t'"]/.test(spec) || (hp.includes('${') && hp.includes(':'))
@@ -1470,7 +1627,10 @@ export function patchComposeServiceInYaml(
   return work.join(eol)
 }
 
-function syncTopLevelComposeNamedVolumes(work: string[]): void {
+function syncTopLevelComposeNamedVolumes(
+  work: string[],
+  externalVolumes?: ReadonlySet<string>,
+): void {
   const allSvcs = parseComposeServices(work.join('\n'))
   const usedNamedVols: string[] = []
   const seen = new Set<string>()
@@ -1510,13 +1670,16 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
     }
   }
 
+  const formatVolDeclLines = (pad: string, nv: string): string[] =>
+    externalVolumes?.has(nv) ? [`${pad}${nv}:`, `${pad}  external: true`] : [`${pad}${nv}:`]
+
   if (topVolLine < 0) {
     while (work.length > 0 && work[work.length - 1].trim() === '') {
       work.pop()
     }
     work.push('', 'volumes:')
     for (const nv of usedNamedVols) {
-      work.push(`  ${nv}:`)
+      work.push(...formatVolDeclLines('  ', nv))
     }
     return
   }
@@ -1553,7 +1716,7 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
   while (insertPos > topVolLine + 1 && work[insertPos - 1].trim() === '') {
     insertPos--
   }
-  const toInsert = missing.map((nv) => `${childPad}${nv}:`)
+  const toInsert = missing.flatMap((nv) => formatVolDeclLines(childPad, nv))
   work.splice(insertPos, 0, ...toInsert)
 }
 
@@ -1561,6 +1724,7 @@ function syncTopLevelComposeNamedVolumes(work: string[]): void {
 export function buildComposeYamlFromConfig(
   serviceName: string,
   cfg: EditableServiceConfig,
+  opts?: { externalVolumes?: ReadonlySet<string> },
 ): string {
   const svc = (serviceName || cfg.name || 'app').trim() || 'app'
   const lines: string[] = ['services:', `  ${svc}:`]
@@ -1646,8 +1810,8 @@ export function buildComposeYamlFromConfig(
     for (const v of validVols) {
       const hp = v.hostPath.trim()
       const cp = v.containerPath.trim()
-      const roPart = v.mode?.toLowerCase() === 'ro' ? ':ro' : ''
-      const spec = hp ? `${hp}:${cp}${roPart}` : cp
+      const modeSuffix = formatVolumeModeSuffix(v.mode)
+      const spec = hp ? `${hp}:${cp}${modeSuffix}` : cp
       lines.push(
         `      - ${
           /[#{}[\]\s\\\r\n\t'"]/.test(spec) || (hp.includes('${') && hp.includes(':'))
@@ -1668,7 +1832,7 @@ export function buildComposeYamlFromConfig(
       lines.push(`      - "${hp || cp}:${cp || hp}${permPart}"`)
     }
   }
-  syncTopLevelComposeNamedVolumes(lines)
+  syncTopLevelComposeNamedVolumes(lines, opts?.externalVolumes)
   return lines.join('\n') + '\n'
 }
 
@@ -2568,7 +2732,13 @@ export function parseRegistryInputRef(raw: string): {
         sampleImage: `docker.io/library/${dom}:latest`,
       }
     }
-    if (dom === 'index.docker.io' || dom === 'registry-1.docker.io') dom = 'docker.io'
+    if (
+      dom === 'index.docker.io' ||
+      dom === 'registry-1.docker.io' ||
+      dom === 'registry.hub.docker.com'
+    ) {
+      dom = 'docker.io'
+    }
     return { domain: dom, segments: [], sampleImage: '' }
   }
 
@@ -2580,7 +2750,11 @@ export function parseRegistryInputRef(raw: string): {
     rest = s
   } else {
     domain = first.toLowerCase()
-    if (domain === 'index.docker.io' || domain === 'registry-1.docker.io') {
+    if (
+      domain === 'index.docker.io' ||
+      domain === 'registry-1.docker.io' ||
+      domain === 'registry.hub.docker.com'
+    ) {
       domain = 'docker.io'
     }
   }
@@ -2591,10 +2765,13 @@ export function parseRegistryInputRef(raw: string): {
     rest = rest.slice(0, colonIdx)
   }
 
-  const segments = rest
+  let segments = rest
     .split('/')
     .map((x) => x.trim().toLowerCase())
     .filter((x) => x !== '' && x !== '*')
+  if (segments.length === 1 && (segments[0] === 'v1' || segments[0] === 'v2')) {
+    segments = []
+  }
 
   const sampleImage =
     segments.length >= 2

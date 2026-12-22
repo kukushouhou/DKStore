@@ -263,6 +263,7 @@ type StandaloneUpdateRequest struct {
 	OldImageRef     string
 	TargetImageRef  string
 	RegistryAuthB64 string
+	MirrorAuths     map[string]string
 	LayerSizes      map[string]int64
 	MirrorPairs     []MirrorPair
 	StartAfter      *bool
@@ -326,6 +327,7 @@ type ComposeUpdateOptions struct {
 	LayerSizes            map[string]int64
 	MirrorPairs           []MirrorPair
 	RegistryAuths         map[string]string
+	MirrorAuths           map[string]string
 	StartAfter            *bool
 	TargetComposePath     string
 	EnvPath               string
@@ -476,11 +478,20 @@ type UpdateRequest struct {
 	ExpectedImageID  string           // 执行前容器中运行的 ImageID（用于检测外部并发修改冲突）
 	OldImageRef      string           // 更新前声明的镜像引用
 	TargetImageRef   string           // 目标镜像引用（如 nginx:1.27.4 或 ghcr.io/xxx:v1.2.0）
-	TargetRepoDigest string           // 可选：目标镜像期望的远端 Manifest Digest（用于校验加速源是否滞后）
-	RegistryAuthB64  string           // 可选的 Docker X-Registry-Auth 头
-	LayerSizes       map[string]int64 // 预读自镜像 Manifest 的各层真实压缩体积（key 为层摘要 hex 或前 12 位 ID）
-	MirrorPairs      []MirrorPair     // 当前设备配置的镜像源配对（用于非底层原生覆盖的仓库代拉与诊断）
-	StartAfter       *bool            // 可选：更新完成后是否启动容器（nil 表示保持原运行状态）
+	TargetRepoDigest string            // 可选：目标镜像期望的远端 Manifest Digest（用于校验加速源是否滞后）
+	RegistryAuthB64  string            // 可选的 Docker X-Registry-Auth 头
+	MirrorAuths      map[string]string // 可选：按加速源域名匹配的付费加速站 X-Registry-Auth 头映射
+	LayerSizes       map[string]int64  // 预读自镜像 Manifest 的各层真实压缩体积（key 为层摘要 hex 或前 12 位 ID）
+	MirrorPairs      []MirrorPair      // 当前设备配置的镜像源配对（用于非底层原生覆盖的仓库代拉与诊断）
+	StartAfter       *bool             // 可选：更新完成后是否启动容器（nil 表示保持原运行状态）
+	LocalImageOnly   bool              // true 表示回退仅使用宿主机本地已存在的 LocalImageID，跳过远端联网拉取
+	LocalImageID     string            // LocalImageOnly=true 时指定的宿主机本地历史镜像 ID
+}
+
+// StandaloneToComposeAdapter 扩展 Adapter，支持将已有独立单容器原位迁移为 Compose 项目（保留数据卷与目录并在失败时回退原单容器）。
+type StandaloneToComposeAdapter interface {
+	Adapter
+	MigrateStandaloneToCompose(ctx context.Context, containerName string, req CreateProjectRequest, onProgress func(PullProgress)) (*UpdateResult, error)
 }
 
 // MirrorPair 表示「源仓库 -> 加速镜像网址列表」的一组配对配置。
@@ -642,6 +653,7 @@ type CreateProjectRequest struct {
 	CleanResiduals   bool
 	CleanVolumeNames []string
 	RegistryAuths    map[string]string
+	MirrorAuths      map[string]string
 	StartAfter       bool
 	LayerSizes       map[string]int64
 	MirrorPairs      []MirrorPair
@@ -652,6 +664,7 @@ type CreateStandaloneRequest struct {
 	ContainerName   string
 	ImageRef        string
 	RegistryAuthB64 string
+	MirrorAuths     map[string]string
 	StartAfter      bool
 	LayerSizes      map[string]int64
 	MirrorPairs     []MirrorPair

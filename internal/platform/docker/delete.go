@@ -721,7 +721,7 @@ func (a *Adapter) inspectDeletePlan(
 			if isProject && cleanWorkDir != "" && normSrc == cleanWorkDir {
 				continue
 			}
-			defaultSel := true
+			defaultSel := isProject
 			reason := ""
 			if !m.rw {
 				defaultSel = false

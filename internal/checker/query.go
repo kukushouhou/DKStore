@@ -21,6 +21,24 @@ import (
 	"github.com/kukushouhou/DKStore/rules"
 )
 
+func (s *Service) isServiceSnapshotCurrent(ctx context.Context, svc svcRow) bool {
+	if s == nil || s.st == nil || s.st.DB == nil {
+		return false
+	}
+	var curImgRef, curImgID, curRepoDigest string
+	err := s.st.DB.QueryRowContext(ctx, `
+		SELECT COALESCE(sv.image_ref,''), COALESCE(sv.image_id,''), COALESCE(sv.repo_digest,'')
+		FROM service sv
+		JOIN app a ON a.key = sv.app_key
+		WHERE sv.key = ? AND sv.gone_at IS NULL AND a.gone_at IS NULL`,
+		svc.Key,
+	).Scan(&curImgRef, &curImgID, &curRepoDigest)
+	if err != nil {
+		return false
+	}
+	return curImgRef == svc.ImageRef && curImgID == svc.ImageID && curRepoDigest == svc.RepoDigest
+}
+
 func (s *Service) saveFinding(
 	ctx context.Context,
 	runID int64,
@@ -29,7 +47,10 @@ func (s *Service) saveFinding(
 	errKind, errMsg string,
 	curTags []string,
 ) (isNewUpdate bool) {
-	now := time.Now().Unix()
+	if !s.isServiceSnapshotCurrent(ctx, svc) {
+		return false
+	}
+	now := s.now().Unix()
 	if len(curTags) > 0 {
 		b, _ := json.Marshal(curTags)
 		_, _ = s.st.DB.ExecContext(ctx, `UPDATE service SET current_tags_json=? WHERE key=?`, string(b), svc.Key)
@@ -1299,9 +1320,12 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 		}
 		return
 	}
+	now := s.now()
+	activePending := make(map[string]struct{})
 	var (
 		items []i18n.NotifyItem
 		keys  []string
+		fps   []string
 	)
 	for rows.Next() {
 		var (
@@ -1313,6 +1337,15 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 		}
 		if ignore.Matches(ignoreRules[sk], kind, tgtDigest, tgtVer) {
 			continue
+		}
+		activePending[sk] = struct{}{}
+		fp := notifyTargetFingerprint(kind, tgtVer, tgtDigest)
+		if st, exists := s.notifyBackoff[sk]; exists {
+			if st.targetFingerprint != fp {
+				delete(s.notifyBackoff, sk)
+			} else if now.Before(st.nextRetryAt) {
+				continue
+			}
 		}
 		reasonCode, dbName, _, _ := resolveServiceRoleAndLinks(svcName, imageRef, labelsJSON, rawReason, rules.RepoLink{})
 		normCat, normReason, _ := normalizeStoredFindingRisk(true, cat, reasonCode, dbName, "", curVer, tgtVer)
@@ -1327,21 +1360,34 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 			DatabaseName:   dbName,
 		})
 		keys = append(keys, sk)
+		fps = append(fps, fp)
 	}
 	rows.Close()
+
+	for sk := range s.notifyBackoff {
+		if _, ok := activePending[sk]; !ok {
+			delete(s.notifyBackoff, sk)
+		}
+	}
+
 	if len(items) == 0 {
 		return
 	}
 	if err := s.ntf.SendUpdates(ctx, items); err != nil {
-		if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) && s.log != nil {
+		if errors.Is(err, notify.ErrQuietHours) || errors.Is(err, notify.ErrNoChannel) {
+			return
+		}
+		s.recordNotifyFailureLocked(keys, fps, now)
+		if s.log != nil {
 			s.log.Warn("补发待推送更新通知失败", "err", err)
 		}
 		return
 	}
-	now := time.Now().Unix()
+	s.clearNotifyBackoffLocked(keys)
+	nowUnix := now.Unix()
 	fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
 	for _, sk := range keys {
-		_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, now, sk)
+		_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, nowUnix, sk)
 	}
 	cancel()
 }

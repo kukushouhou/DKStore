@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,6 +44,7 @@ type Service struct {
 	st         *store.Store
 	box        *secret.Box
 	httpClient *http.Client
+	log        *slog.Logger
 }
 
 // New 创建通知与设置服务。
@@ -130,29 +132,74 @@ func (s *Service) SaveConfig(ctx context.Context, cfg Config) error {
 	return err
 }
 
+func (s *Service) logger() *slog.Logger {
+	if s != nil && s.log != nil {
+		return s.log
+	}
+	return slog.Default()
+}
+
 func (s *Service) sendToActiveChannels(ctx context.Context, cfg Config, lang i18n.Lang, title, body string, itemCount int) (delivered bool, hasTarget bool, err error) {
 	rows, qErr := s.listChannelRows(ctx, true)
 	if qErr == nil && len(rows) > 0 {
-		var firstErr error
-		successCount := 0
+		type channelFailure struct {
+			id     int64
+			name   string
+			chType string
+			err    error
+		}
+		var (
+			firstErr     error
+			failures     []channelFailure
+			successCount int
+			quietCount   int
+		)
 		for _, r := range rows {
 			resolved := s.resolveChannelRow(ctx, r, lang)
 			if resolved.ConfigError != "" {
+				cErr := errors.New(resolved.ConfigError)
 				if firstErr == nil {
-					firstErr = errors.New(resolved.ConfigError)
+					firstErr = cErr
 				}
+				failures = append(failures, channelFailure{
+					id:     resolved.ID,
+					name:   resolved.Name,
+					chType: resolved.Type,
+					err:    cErr,
+				})
 				continue
 			}
 			if sErr := s.sendProviderMessage(ctx, resolved.Type, resolved.Config, lang, title, body, itemCount); sErr != nil {
+				if errors.Is(sErr, ErrQuietHours) {
+					quietCount++
+					continue
+				}
 				if firstErr == nil {
 					firstErr = sErr
 				}
+				failures = append(failures, channelFailure{
+					id:     resolved.ID,
+					name:   resolved.Name,
+					chType: resolved.Type,
+					err:    sErr,
+				})
 			} else {
 				successCount++
 			}
 		}
 		if successCount > 0 {
+			for _, f := range failures {
+				s.logger().Warn("部分通知渠道发送失败", "channel", f.name, "type", f.chType, "id", f.id, "err", f.err)
+			}
 			return true, true, nil
+		}
+		if len(failures) == 0 && quietCount > 0 {
+			return false, true, ErrQuietHours
+		}
+		if len(failures) > 1 {
+			for _, f := range failures {
+				s.logger().Warn("通知渠道发送失败", "channel", f.name, "type", f.chType, "id", f.id, "err", f.err)
+			}
 		}
 		return false, true, firstErr
 	}
@@ -303,7 +350,7 @@ func (s *Service) dispatch(ctx context.Context, cfg Config, lang i18n.Lang, titl
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Title", title)
+		req.Header.Set("Title", sanitizeHeaderValue(title))
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
 			return err

@@ -46,14 +46,39 @@ type Service struct {
 	ign   *ignore.Service
 	ntf   *notify.Service
 
-	mu          sync.Mutex
-	notifyMu    sync.Mutex
-	progress    Progress
-	subscribers map[chan Progress]struct{}
-	pending     *pendingRun // 运行期间收到的 Trigger，当前任务结束后补跑一次（审计 L9）
+	mu            sync.Mutex
+	notifyMu      sync.Mutex
+	notifyBackoff map[string]notifyRetryState
+	progress      Progress
+	subscribers   map[chan Progress]struct{}
+	pending       *pendingRun // 运行期间收到的 Trigger，当前任务结束后补跑一次（审计 L9）
 
-	// runFn 仅供单元测试替换实际检查逻辑。
+	// runFn 与 nowFn 仅供单元测试替换实际检查逻辑与时钟。
 	runFn func(ctx context.Context, trigger, hostID string, bypassCache bool)
+	nowFn func() time.Time
+}
+
+type notifyRetryState struct {
+	targetFingerprint string
+	failures          int
+	nextRetryAt       time.Time
+}
+
+func notifyTargetFingerprint(kind, targetVersion, targetDigest string) string {
+	return kind + "\x00" + targetVersion + "\x00" + targetDigest
+}
+
+func notifyRetryDelay(failures int) time.Duration {
+	switch {
+	case failures <= 1:
+		return 5 * time.Minute
+	case failures == 2:
+		return 15 * time.Minute
+	case failures == 3:
+		return 1 * time.Hour
+	default:
+		return 6 * time.Hour
+	}
 }
 
 type pendingRun struct {
@@ -64,10 +89,11 @@ type pendingRun struct {
 
 // finalizeTimeout 是检查收尾写库使用的独立超时（审计 M6）。
 const (
-	finalizeTimeout               = 5 * time.Second
-	maxGlobalCheckConcurrency     = 10
-	maxPerRegistryConcurrency     = 4
-	maxHostDiscoveryConcurrency   = 4
+	finalizeTimeout             = 5 * time.Second
+	maxGlobalCheckConcurrency   = 10
+	maxPerRegistryConcurrency   = 4
+	maxHostDiscoveryConcurrency = 4
+	staleGoneRetentionSeconds   = 30 * 24 * 3600
 )
 
 // New 创建检查服务，并把上次进程异常退出时残留的 running 检查记录标记为 failed（审计 M6）。
@@ -81,19 +107,58 @@ func New(
 	ntf *notify.Service,
 ) *Service {
 	s := &Service{
-		log:         log,
-		st:          st,
-		hosts:       hosts,
-		inv:         inv,
-		reg:         reg,
-		ign:         ign,
-		ntf:         ntf,
-		progress:    Progress{Phase: "idle"},
-		subscribers: make(map[chan Progress]struct{}),
+		log:           log,
+		st:            st,
+		hosts:         hosts,
+		inv:           inv,
+		reg:           reg,
+		ign:           ign,
+		ntf:           ntf,
+		notifyBackoff: make(map[string]notifyRetryState),
+		progress:      Progress{Phase: "idle"},
+		subscribers:   make(map[chan Progress]struct{}),
 	}
 	s.runFn = s.runCheck
 	s.recoverInterruptedRuns()
 	return s
+}
+
+func (s *Service) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *Service) recordNotifyFailureLocked(keys, fps []string, now time.Time) {
+	if s.notifyBackoff == nil {
+		s.notifyBackoff = make(map[string]notifyRetryState)
+	}
+	for i, sk := range keys {
+		var fp string
+		if i < len(fps) {
+			fp = fps[i]
+		}
+		prev := s.notifyBackoff[sk]
+		failures := 1
+		if prev.targetFingerprint == fp {
+			failures = prev.failures + 1
+		}
+		s.notifyBackoff[sk] = notifyRetryState{
+			targetFingerprint: fp,
+			failures:          failures,
+			nextRetryAt:       now.Add(notifyRetryDelay(failures)),
+		}
+	}
+}
+
+func (s *Service) clearNotifyBackoffLocked(keys []string) {
+	if len(s.notifyBackoff) == 0 {
+		return
+	}
+	for _, sk := range keys {
+		delete(s.notifyBackoff, sk)
+	}
 }
 
 // recoverInterruptedRuns 把库中残留的 running 状态 check_run 标记为 failed。
@@ -234,6 +299,7 @@ type svcCheckResult struct {
 	out   classify.Output
 	isNew bool
 	done  bool
+	stale bool
 }
 
 func serviceRegistryDomain(svc svcRow) string {
@@ -248,7 +314,7 @@ func serviceRegistryDomain(svc svcRow) string {
 }
 
 func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, bypassCache bool) {
-	started := time.Now().Unix()
+	started := s.now().Unix()
 	var (
 		runID     int64
 		total     int
@@ -273,26 +339,23 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 				s.log.Error("检查任务发生 panic", "recover", r)
 			}
 		}
-		if !completed {
-			if s.st != nil && runID > 0 {
-				fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
-				_, _ = s.st.DB.ExecContext(fCtx, `UPDATE check_run SET finished_at=?, status='failed' WHERE id=?`, time.Now().Unix(), runID)
-				cancel()
-			}
-			stateMu.Lock()
-			dk := append([]string(nil), doneKeys...)
-			stateMu.Unlock()
-			s.broadcast(Progress{
-				Running:              false,
-				RunID:                runID,
-				Phase:                "done",
-				CompletedServiceKeys: dk,
-				Completed:            total,
-				Total:                total,
-				StartedAt:            started,
-			})
+		if !completed && s.st != nil && runID > 0 {
+			fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
+			_, _ = s.st.DB.ExecContext(fCtx, `UPDATE check_run SET finished_at=?, status='failed' WHERE id=?`, s.now().Unix(), runID)
+			cancel()
 		}
-		s.finishOrRunPending()
+		stateMu.Lock()
+		dk := append([]string(nil), doneKeys...)
+		stateMu.Unlock()
+		s.finishRunWithProgress(&Progress{
+			Running:              false,
+			RunID:                runID,
+			Phase:                "done",
+			CompletedServiceKeys: dk,
+			Completed:            total,
+			Total:                total,
+			StartedAt:            started,
+		})
 	}()
 
 	hosts, _ := s.hosts.List(ctx)
@@ -463,10 +526,11 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 
 		runSingleTask := func(task checkTask) {
 			var (
-				out              classify.Output
-				errKind, errMsg  string
-				curTags          []string
-				isNew            bool
+				out             classify.Output
+				errKind, errMsg string
+				curTags         []string
+				isNew           bool
+				stale           bool
 			)
 			defer func() {
 				if r := recover(); r != nil {
@@ -479,6 +543,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 					out:   out,
 					isNew: isNew,
 					done:  true,
+					stale: stale,
 				}
 				stateMu.Lock()
 				doneKeys = append(doneKeys, task.svc.Key)
@@ -503,6 +568,10 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 
 			out, errKind, errMsg, curTags = checkRemote(task)
 			if ctx.Err() != nil {
+				return
+			}
+			if !s.isServiceSnapshotCurrent(ctx, task.svc) {
+				stale = true
 				return
 			}
 			isNew = s.saveFinding(ctx, runID, task.svc, out, errKind, errMsg, curTags)
@@ -538,13 +607,14 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 	var (
 		newNotifyItems      []i18n.NotifyItem
 		notifiedServiceKeys []string
+		notifiedFPs         []string
 		normalCount         int
 		cautionCount        int
 		failedCount         int
 	)
 	for idx, svc := range services {
 		res := results[idx]
-		if !res.done {
+		if !res.done || res.stale {
 			continue
 		}
 		out := res.out
@@ -556,7 +626,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 				normalCount++
 			}
 			rule := ignoreRules[svc.Key]
-			if res.isNew && !ignore.Matches(rule, string(out.Kind), out.TargetDigest, out.TargetVersion) {
+			if res.isNew && !ignore.Matches(rule, string(out.Kind), out.TargetDigest, out.TargetVersion) && s.isServiceSnapshotCurrent(ctx, svc) {
 				newNotifyItems = append(newNotifyItems, i18n.NotifyItem{
 					HostName:       svc.HostName,
 					AppName:        svc.AppName,
@@ -568,6 +638,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 					DatabaseName:   out.DatabaseName,
 				})
 				notifiedServiceKeys = append(notifiedServiceKeys, svc.Key)
+				notifiedFPs = append(notifiedFPs, notifyTargetFingerprint(string(out.Kind), out.TargetVersion, out.TargetDigest))
 			}
 		case classify.KindCheckFailed:
 			if ignoreRules[svc.Key].Mode != ignore.ModeForever {
@@ -578,22 +649,27 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 
 	if len(newNotifyItems) > 0 && s.ntf != nil {
 		s.notifyMu.Lock()
+		now := s.now()
 		if err := s.ntf.SendUpdates(ctx, newNotifyItems); err != nil {
-			if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) && s.log != nil {
-				s.log.Warn("发送更新推送失败", "err", err)
+			if !errors.Is(err, notify.ErrQuietHours) && !errors.Is(err, notify.ErrNoChannel) {
+				s.recordNotifyFailureLocked(notifiedServiceKeys, notifiedFPs, now)
+				if s.log != nil {
+					s.log.Warn("发送更新推送失败", "err", err)
+				}
 			}
 		} else {
-			now := time.Now().Unix()
+			s.clearNotifyBackoffLocked(notifiedServiceKeys)
+			nowUnix := now.Unix()
 			fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
 			for _, sk := range notifiedServiceKeys {
-				_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, now, sk)
+				_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, nowUnix, sk)
 			}
 			cancel()
 		}
 		s.notifyMu.Unlock()
 	}
 
-	finished := time.Now().Unix()
+	finished := s.now().Unix()
 	summaryBytes, _ := json.Marshal(map[string]int{
 		"total":   total,
 		"normal":  normalCount,
@@ -601,35 +677,79 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 		"failed":  failedCount,
 	})
 	fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
-	_, _ = s.st.DB.ExecContext(fCtx, `UPDATE check_run SET finished_at=?, status='done', summary_json=? WHERE id=?`,
-		finished, string(summaryBytes), runID)
+	if s.st != nil {
+		_, _ = s.st.DB.ExecContext(fCtx, `UPDATE check_run SET finished_at=?, status='done', summary_json=? WHERE id=?`,
+			finished, string(summaryBytes), runID)
+	}
+	s.pruneStaleData(fCtx, finished)
 	cancel()
 
 	completed = true
-	s.broadcast(Progress{
-		Running:              false,
-		RunID:                runID,
-		Phase:                "done",
-		CompletedServiceKeys: doneKeys,
-		Completed:            total,
-		Total:                total,
-		StartedAt:            started,
-	})
+}
+
+func (s *Service) pruneStaleData(ctx context.Context, nowUnix int64) {
+	if s == nil || s.st == nil || s.st.DB == nil {
+		return
+	}
+	_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM registry_cache WHERE expires_at > 0 AND expires_at < ?`, nowUnix)
+
+	cutoff := nowUnix - staleGoneRetentionSeconds
+	_, _ = s.st.DB.ExecContext(ctx, `
+		DELETE FROM finding
+		WHERE service_key IN (SELECT key FROM service WHERE gone_at IS NOT NULL AND gone_at < ?)`, cutoff)
+	_, _ = s.st.DB.ExecContext(ctx, `
+		DELETE FROM ignore_rule
+		WHERE service_key IN (SELECT key FROM service WHERE gone_at IS NOT NULL AND gone_at < ?)`, cutoff)
+	_, _ = s.st.DB.ExecContext(ctx, `
+		DELETE FROM service
+		WHERE gone_at IS NOT NULL AND gone_at < ?`, cutoff)
+	_, _ = s.st.DB.ExecContext(ctx, `
+		DELETE FROM app
+		WHERE gone_at IS NOT NULL AND gone_at < ?
+		  AND NOT EXISTS (SELECT 1 FROM service sv WHERE sv.app_key = app.key)`, cutoff)
 }
 
 func (s *Service) finishOrRunPending() {
+	s.finishRunWithProgress(nil)
+}
+
+func (s *Service) finishRunWithProgress(doneProg *Progress) {
 	s.mu.Lock()
 	next := s.pending
 	s.pending = nil
 	if next == nil {
-		s.progress.Running = false
+		if doneProg != nil {
+			p := *doneProg
+			if len(p.CompletedServiceKeys) > 0 {
+				p.CompletedServiceKeys = append([]string(nil), p.CompletedServiceKeys...)
+			}
+			p.Running = false
+			s.progress = p
+		} else {
+			s.progress.Running = false
+			s.progress.Phase = "done"
+		}
+		snap := s.progress
+		for ch := range s.subscribers {
+			select {
+			case ch <- snap:
+			default:
+			}
+		}
 		s.mu.Unlock()
 		return
 	}
 	s.progress = Progress{
 		Running:   true,
 		Phase:     "discovering",
-		StartedAt: time.Now().Unix(),
+		StartedAt: s.now().Unix(),
+	}
+	snap := s.progress
+	for ch := range s.subscribers {
+		select {
+		case ch <- snap:
+		default:
+		}
 	}
 	s.mu.Unlock()
 	s.launchRun(next.trigger, next.hostID, next.bypassCache)
@@ -764,7 +884,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 		return
 	}
 	ignoreRules, _ := s.ign.ListAll(ctx)
-	now := time.Now().Unix()
+	now := s.now().Unix()
 
 	seen := make(map[string]bool, len(serviceKeys))
 	for _, rawKey := range serviceKeys {
@@ -775,15 +895,16 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 		seen[sk] = true
 
 		var (
-			svcName, imageRef, imageID, repoDigest, svcPlat, labelsJSON, curTagsJ string
-			appSource, hostTransport                                              string
-			fKind                                                                 string
+			svcName, imageRef, imageID, repoDigest, svcPlat, labelsJSON, curTagsJ   string
+			appSource, hostTransport                                                string
+			fKind, prevTargetDigest, prevTargetVer, prevTargetRef, prevTargetTagsJ string
 		)
 		err := s.st.DB.QueryRowContext(ctx, `
 			SELECT s.name, COALESCE(s.image_ref,''), COALESCE(s.image_id,''), COALESCE(s.repo_digest,''),
 			       COALESCE(s.platform,''), COALESCE(s.labels_json,''), COALESCE(s.current_tags_json,''),
 			       COALESCE(a.source,'standalone'), COALESCE(h.transport,'local'),
-			       COALESCE(f.kind,'')
+			       COALESCE(f.kind,''), COALESCE(f.target_digest,''), COALESCE(f.target_version,''),
+			       COALESCE(f.target_ref,''), COALESCE(f.target_tags_json,'')
 			FROM service s
 			JOIN app a ON a.key = s.app_key
 			JOIN host h ON h.id = a.host_id
@@ -792,7 +913,8 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			&svcName, &imageRef, &imageID, &repoDigest,
 			&svcPlat, &labelsJSON, &curTagsJ,
 			&appSource, &hostTransport,
-			&fKind,
+			&fKind, &prevTargetDigest, &prevTargetVer,
+			&prevTargetRef, &prevTargetTagsJ,
 		)
 		if err != nil || appSource == "vendor_managed" || fKind == string(classify.KindCheckFailed) || fKind == string(classify.KindUncomparable) {
 			continue
@@ -802,7 +924,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			continue
 		}
 
-		nowUnix := time.Now().Unix()
+		nowUnix := now
 		cacheKey := "tags:" + ref.Registry + "/" + ref.Repository
 		var cachedBlob []byte
 		if err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=? AND expires_at > ?`, cacheKey, nowUnix).Scan(&cachedBlob); err != nil || len(cachedBlob) == 0 {
@@ -826,39 +948,46 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			}
 		}
 
-		if curParsed.Scheme == version.SchemeUnknown {
-			if mf == nil {
-				// 滚动标签回退：仅在缓存条目含该标签自身 Digest/ConfigDigest 时才在本地重算
-				for i := range cachedEntries {
-					if cachedEntries[i].Name == ref.Tag && (cachedEntries[i].RepoDigest != "" || cachedEntries[i].ConfigDigest != "") {
-						mf = &registry.ManifestResult{
-							RepoDigest:   cachedEntries[i].RepoDigest,
-							ConfigDigest: cachedEntries[i].ConfigDigest,
-						}
-						break
+		if mf == nil {
+			for i := range cachedEntries {
+				if cachedEntries[i].Name == ref.Tag && (cachedEntries[i].RepoDigest != "" || cachedEntries[i].ConfigDigest != "") {
+					mf = &registry.ManifestResult{
+						RepoDigest:   cachedEntries[i].RepoDigest,
+						ConfigDigest: cachedEntries[i].ConfigDigest,
+					}
+					break
+				}
+			}
+		}
+
+		if mf == nil {
+			// Manifest 30 分钟缓存已过期且 tags 缓存未附带该标签 Digest 时：
+			// 若原 finding 已记录了该标签不同于本地摘要的有效远端 target_digest（如 digest_update / 同版本重推），保留该远端摘要参与重算，防止误抹成 up_to_date。
+			hasPrevRemoteTagDigest := prevTargetDigest != "" &&
+				(fKind == string(classify.KindDigestUpdate) || (prevTargetRef != "" && prevTargetRef == ref.WithTag(ref.Tag)))
+			if hasPrevRemoteTagDigest {
+				if repoDigest != "" && registry.NormalizeDigest(prevTargetDigest) != registry.NormalizeDigest(repoDigest) {
+					mf = &registry.ManifestResult{RepoDigest: prevTargetDigest}
+				} else if hostTransport == "dsm_api" && repoDigest == "" && imageID != "" &&
+					registry.NormalizeDigest(prevTargetDigest) != registry.NormalizeDigest(imageID) {
+					mf = &registry.ManifestResult{
+						RepoDigest:   prevTargetDigest,
+						ConfigDigest: prevTargetDigest,
 					}
 				}
 			}
+		}
+
+		if curParsed.Scheme == version.SchemeUnknown {
 			if mf == nil {
 				continue
 			}
 		} else {
 			if mf == nil {
 				mf = &registry.ManifestResult{RepoDigest: repoDigest}
-				for _, ce := range cachedEntries {
-					if ce.Name == ref.Tag {
-						if ce.RepoDigest != "" {
-							mf.RepoDigest = ce.RepoDigest
-						}
-						if ce.ConfigDigest != "" {
-							mf.ConfigDigest = ce.ConfigDigest
-						}
-						break
-					}
-				}
 			}
 			// dsm_api 模式无本地 RepoDigest（仅靠 ImageID 与 ConfigDigest 比对）：
-			// 若 Manifest 缓存已过期但该容器此前并非 digest_update，复用本地 ImageID 让纯版本号候选重算正常进行
+			// 若 Manifest 缓存已过期且并非已知远端摘要更新，复用本地 ImageID 让纯版本号候选重算正常进行
 			if hostTransport == "dsm_api" && repoDigest == "" && imageID != "" && mf.ConfigDigest == "" && fKind != string(classify.KindDigestUpdate) {
 				mf.ConfigDigest = imageID
 			}
@@ -876,6 +1005,12 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 						(mf.ConfigDigest != "" && ce.ConfigDigest == mf.ConfigDigest) {
 						remMatched = append(remMatched, ce.Name)
 					}
+				}
+			}
+			if len(remMatched) == 0 && prevTargetDigest != "" && mf.RepoDigest == prevTargetDigest && prevTargetTagsJ != "" {
+				var prevTags []string
+				if json.Unmarshal([]byte(prevTargetTagsJ), &prevTags) == nil && len(prevTags) > 0 {
+					remMatched = prevTags
 				}
 			}
 		}
@@ -955,6 +1090,18 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 		targetTagsJSON, _ := json.Marshal(out.TargetTags)
 		linksJSON, _ := json.Marshal(out.Links)
 
+		isUpd := out.Kind == classify.KindDigestUpdate || out.Kind == classify.KindVersionUpdate
+		wasUpd := fKind == string(classify.KindDigestUpdate) || fKind == string(classify.KindVersionUpdate)
+		resetNotified := 0
+		if !isUpd || !wasUpd || prevTargetVer != out.TargetVersion || prevTargetDigest != out.TargetDigest {
+			resetNotified = 1
+		}
+		if resetNotified == 1 && isUpd {
+			s.notifyMu.Lock()
+			s.clearNotifyBackoffLocked([]string{sk})
+			s.notifyMu.Unlock()
+		}
+
 		_, _ = s.st.DB.ExecContext(ctx, `
 			UPDATE finding SET
 				kind=?,
@@ -969,7 +1116,8 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 				target_tags_json=?,
 				hint=?,
 				links_json=CASE WHEN ? != '{}' THEN ? ELSE links_json END,
-				checked_at=CASE WHEN checked_at > 0 THEN checked_at ELSE ? END
+				checked_at=CASE WHEN checked_at > 0 THEN checked_at ELSE ? END,
+				notified_at=CASE WHEN ?=1 THEN NULL ELSE notified_at END
 			WHERE service_key=?`,
 			string(out.Kind), string(out.Category), reasonStored,
 			out.CurrentVersion, out.CurrentVersion,
@@ -978,7 +1126,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			out.TargetRef, out.TargetDigest,
 			string(targetTagsJSON), out.Hint,
 			string(linksJSON), string(linksJSON),
-			now, sk,
+			now, resetNotified, sk,
 		)
 	}
 }

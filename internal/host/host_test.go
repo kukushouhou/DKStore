@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -460,5 +461,109 @@ func TestOpenAdapter_ReusesPooledDSMSessionAndPreservesSessionAcrossDIDRotation(
 	mu.Unlock()
 	if afterDeleteLogouts != 1 {
 		t.Fatalf("expected 1 logout on host Delete, got %d", afterDeleteLogouts)
+	}
+}
+
+type trackingRuntimeAdapter struct {
+	id         string
+	closeCount atomic.Int32
+}
+
+func (a *trackingRuntimeAdapter) Kind() string { return "docker" }
+func (a *trackingRuntimeAdapter) Probe(context.Context) (*platform.HostInfo, error) {
+	return &platform.HostInfo{OS: "linux", Arch: "amd64", DockerVersion: "27.0"}, nil
+}
+func (a *trackingRuntimeAdapter) ListApps(context.Context) ([]platform.App, error) { return nil, nil }
+func (a *trackingRuntimeAdapter) GetProjectCompose(context.Context, *platform.ProjectInfo) (string, error) {
+	return "", nil
+}
+func (a *trackingRuntimeAdapter) UpdateProjectCompose(context.Context, string, *platform.ProjectInfo, string, func(platform.PullProgress)) error {
+	return nil
+}
+func (a *trackingRuntimeAdapter) Close() error {
+	a.closeCount.Add(1)
+	return nil
+}
+
+func TestRuntimeAdapterPool_GenerationClosesStaleInFlightDialAndReplacedAdapter(t *testing.T) {
+	ctx := context.Background()
+	r := newTestRegistry(t)
+	defer r.Close()
+
+	// 1. 拨号期间主机发生配置更新/删除（evictRuntimeAdapter 递增 generation）：拨号返回后必须立即 Close() 且不入池
+	dialEntered := make(chan struct{})
+	releaseDial := make(chan struct{})
+	staleAd := &trackingRuntimeAdapter{id: "stale-1"}
+	r.openAdapterFn = func(ctx context.Context, hostID string) (platform.Adapter, *Host, error) {
+		close(dialEntered)
+		<-releaseDial
+		return staleAd, &Host{ID: hostID}, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, rel, err := r.acquireRuntimeAdapter(ctx, "h-race")
+		if rel != nil {
+			rel(false)
+		}
+		errCh <- err
+	}()
+
+	<-dialEntered
+	r.evictRuntimeAdapter("h-race")
+	close(releaseDial)
+
+	if err := <-errCh; !errors.Is(err, errRuntimeAdapterEvicted) {
+		t.Fatalf("expected errRuntimeAdapterEvicted for stale in-flight dial, got %v", err)
+	}
+	if staleAd.closeCount.Load() != 1 {
+		t.Fatalf("expected stale in-flight adapter Close() called once, got %d", staleAd.closeCount.Load())
+	}
+	r.rtMu.Lock()
+	inPool := r.rtPool["h-race"]
+	r.rtMu.Unlock()
+	if inPool != nil {
+		t.Fatalf("expected stale in-flight adapter NOT inserted into rtPool, got %+v", inPool)
+	}
+
+	// 2. 并发拨号撞车覆盖池中已有 Adapter 时：被替换的旧 Adapter 必须被 Close() 防泄漏
+	oldAd := &trackingRuntimeAdapter{id: "old-pooled"}
+	newAd := &trackingRuntimeAdapter{id: "new-pooled"}
+	dial2Entered := make(chan struct{})
+	releaseDial2 := make(chan struct{})
+	r.openAdapterFn = func(ctx context.Context, hostID string) (platform.Adapter, *Host, error) {
+		close(dial2Entered)
+		<-releaseDial2
+		return newAd, &Host{ID: hostID}, nil
+	}
+
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		ad, _, rel, err := r.acquireRuntimeAdapter(ctx, "h-collide")
+		if err != nil || ad != newAd {
+			t.Errorf("unexpected acquire result: ad=%v err=%v", ad, err)
+			return
+		}
+		rel(false)
+	}()
+
+	<-dial2Entered
+	// 模拟同代并发路径先放入了一个旧连接条目
+	r.rtMu.Lock()
+	r.rtPool["h-collide"] = &pooledRuntimeAdapter{
+		ad:       oldAd,
+		refs:     0,
+		lastUsed: time.Now(),
+	}
+	r.rtMu.Unlock()
+	close(releaseDial2)
+	<-done2
+
+	if oldAd.closeCount.Load() != 1 {
+		t.Fatalf("expected overwritten old adapter Close() called once, got %d", oldAd.closeCount.Load())
+	}
+	if newAd.closeCount.Load() != 0 {
+		t.Fatalf("expected active new adapter to remain open in pool, got closeCount=%d", newAd.closeCount.Load())
 	}
 }

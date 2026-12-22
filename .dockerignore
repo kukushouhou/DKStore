@@ -1,5 +1,11 @@
 .git
 data
+dist
+bin
+tools/local
 **/node_modules
 web/dist/app
 docs
+*.db
+*.db-*
+*.exe

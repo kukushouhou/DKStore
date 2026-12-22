@@ -76,6 +76,24 @@ func (c *dsmClient) listSubDirs(ctx context.Context, sharePath string) ([]dsmSha
 	return out, nil
 }
 
+// resolveDSMRealHostPathWithShares 仅按群晖共享文件夹底层真实路径（RealPath，如 /volume1/docker）解析宿主机挂载路径，
+// 避免 Docker Engine Mounts.Source 中的系统路径（如 /etc/...）与同名群晖共享文件夹虚拟路径（/etc）碰撞。
+func resolveDSMRealHostPathWithShares(shares []dsmShareEntry, rawHostPath string) (sharePath string, realPath string, ok bool) {
+	clean := path.Clean("/" + strings.TrimSpace(strings.ReplaceAll(rawHostPath, "\\", "/")))
+	if clean == "/" || clean == "." {
+		return "/", "/", true
+	}
+	for _, sh := range shares {
+		sp := path.Clean(strings.TrimSpace(sh.Path))
+		rp := path.Clean(strings.TrimSpace(sh.Additional.RealPath))
+		if rp != "" && rp != "." && (clean == rp || strings.HasPrefix(clean, rp+"/")) {
+			rel := strings.TrimPrefix(clean, rp)
+			return path.Join(sp, rel), clean, true
+		}
+	}
+	return "", "", false
+}
+
 func resolveDSMSharePathWithShares(shares []dsmShareEntry, rawPath string) (sharePath string, realPath string, ok bool) {
 	clean := path.Clean("/" + strings.TrimSpace(strings.ReplaceAll(rawPath, "\\", "/")))
 	if clean == "/" || clean == "." {
@@ -158,13 +176,6 @@ func (a *Adapter) InspectCreateEnv(ctx context.Context) (*platform.HostCreateEnv
 		Volumes:        a.collectDSMKnownNamedVolumes(ctx),
 		Users:          []platform.HostUserItem{},
 	}
-	if strings.TrimSpace(a.dsm.Username) != "" {
-		out.Users = append(out.Users, platform.HostUserItem{
-			Name:   strings.TrimSpace(a.dsm.Username),
-			UIDGID: "1026:100",
-		})
-	}
-	out.Users = append(out.Users, platform.HostUserItem{Name: "root", UIDGID: "0:0"})
 
 	if shares, err := a.dsmCli.listSharedFolders(ctx); err == nil {
 		for _, sh := range shares {
@@ -397,15 +408,19 @@ func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform
 	if a.dsmCli == nil {
 		return nil, i18n.NewHostError("dsm.not_configured", nil)
 	}
+	shares, shErr := a.dsmCli.listSharedFolders(ctx)
+	if shErr != nil {
+		return []platform.DirCheckItem{}, nil
+	}
 	out := make([]platform.DirCheckItem, 0, len(paths))
 	for _, raw := range paths {
 		p := strings.TrimSpace(raw)
 		if p == "" {
 			continue
 		}
-		sp, _, ok := a.dsmCli.resolveDSMSharePath(ctx, p)
+		sp, _, ok := resolveDSMSharePathWithShares(shares, p)
 		if !ok || sp == "/" {
-			out = append(out, platform.DirCheckItem{Path: p, Exists: false})
+			// SYNO.FileStation 仅能访问群晖共享文件夹范围，对共享文件夹之外的宿主机系统路径（如 /var/run/docker.sock、/etc/localtime）无探测与建目录权限，不返回误报的 Exists=false。
 			continue
 		}
 		exists, isDir, _ := a.dsmCli.statDSMPath(ctx, sp)
@@ -1356,6 +1371,48 @@ func (a *Adapter) CreateComposeProject(
 	}, nil
 }
 
+// MigrateStandaloneToCompose 将群晖上已有独立单容器原位迁移为 Compose 项目（保留原数据卷与挂载目录，创建失败时自动恢复原单容器）。
+func (a *Adapter) MigrateStandaloneToCompose(
+	ctx context.Context,
+	containerName string,
+	req platform.CreateProjectRequest,
+	onProgress func(platform.PullProgress),
+) (*platform.UpdateResult, error) {
+	if a.dock != nil {
+		return a.dock.MigrateStandaloneToCompose(ctx, containerName, req, onProgress)
+	}
+	if a.dsmCli == nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(i18n.NewHostError("dsm.not_configured", nil))}
+	}
+	cName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
+	origProfile, wasRunning, err := a.dsmCli.GetContainerProfile(ctx, cName)
+	if err != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(err)}
+	}
+	backupProfile := cloneProfile(origProfile)
+
+	if wasRunning {
+		if err := a.dsmCli.StopContainer(ctx, cName); err != nil {
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
+		}
+	}
+	if err := a.dsmCli.DeleteContainer(ctx, cName); err != nil {
+		if wasRunning {
+			_ = a.dsmCli.StartContainer(ctx, cName)
+		}
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
+	}
+
+	res, createErr := a.CreateComposeProject(ctx, req, onProgress)
+	if createErr != nil {
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dsmDefaultTimeout)
+		_ = a.dsmCli.CreateContainer(restoreCtx, backupProfile, wasRunning)
+		cancel()
+		return nil, createErr
+	}
+	return res, nil
+}
+
 func (a *Adapter) applyDSMVolumesToProfile(ctx context.Context, prof map[string]any, vols []platform.VolumeBinding) {
 	items := make([]map[string]any, 0, len(vols))
 	for _, v := range vols {
@@ -1413,6 +1470,47 @@ func applyDSMRuntimeFieldsToProfile(prof map[string]any, networkMode *string, re
 	}
 }
 
+func dsmStandaloneParamUnsupportedErr() *platform.UpdateError {
+	return &platform.UpdateError{
+		Code: "dsm_standalone_param_unsupported",
+		Message: bi(
+			"群晖免 SSH 独立单容器不支持命名数据卷、非共享文件夹系统挂载、硬件直通或自定义运行用户/内核权限等参数，请一键切换为 Compose 项目模式运行",
+			"Synology SSH-free standalone containers do not support named volumes, non-shared-folder bind mounts, hardware devices, or custom user/capabilities; please switch to Compose Project mode",
+		),
+	}
+}
+
+func validateDSMStandaloneSupported(
+	shares []dsmShareEntry,
+	vols []platform.VolumeBinding,
+	devs []platform.DeviceBinding,
+	user string,
+	capAdd []string,
+	hostname string,
+	extraHosts []string,
+) error {
+	if len(devs) > 0 || strings.TrimSpace(user) != "" || len(capAdd) > 0 || strings.TrimSpace(hostname) != "" || len(extraHosts) > 0 {
+		return dsmStandaloneParamUnsupportedErr()
+	}
+	for _, v := range vols {
+		hp := strings.TrimSpace(v.HostPath)
+		cp := strings.TrimSpace(v.ContainerPath)
+		if hp == "" && cp == "" {
+			continue
+		}
+		if !strings.HasPrefix(hp, "/") {
+			return dsmStandaloneParamUnsupportedErr()
+		}
+		if len(shares) > 0 {
+			sp, _, ok := resolveDSMSharePathWithShares(shares, hp)
+			if !ok || sp == "" || sp == "/" {
+				return dsmStandaloneParamUnsupportedErr()
+			}
+		}
+	}
+	return nil
+}
+
 // CreateStandaloneContainer 在群晖设备上新建独立单容器（SSH/Local 走 Engine API；纯 DSM WebAPI 走 PullImage + CreateContainer）。
 func (a *Adapter) CreateStandaloneContainer(
 	ctx context.Context,
@@ -1432,6 +1530,10 @@ func (a *Adapter) CreateStandaloneContainer(
 	imgRef := strings.TrimSpace(req.ImageRef)
 	if imgRef == "" {
 		return nil, i18n.NewEngineError(i18n.MsgComposeInvalidYAML, "missing image")
+	}
+	shares, _ := a.dsmCli.listSharedFolders(ctx)
+	if err := validateDSMStandaloneSupported(shares, req.Volumes, req.Devices, req.User, req.CapAdd, req.Hostname, req.ExtraHosts); err != nil {
+		return nil, err
 	}
 
 	if containers, err := a.dsmCli.ListContainers(ctx); err == nil {

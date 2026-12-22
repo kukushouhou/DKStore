@@ -6,7 +6,6 @@ import (
 
 	"github.com/kukushouhou/DKStore/internal/i18n"
 	"github.com/kukushouhou/DKStore/internal/platform"
-	"github.com/kukushouhou/DKStore/internal/platform/docker"
 )
 
 func (c *dsmClient) StartContainer(ctx context.Context, name string) error {
@@ -120,11 +119,12 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	if req.Project != nil && strings.TrimSpace(req.Project.Name) != "" {
 		projName = strings.TrimSpace(req.Project.Name)
 	}
-	projMatchSet := map[string]bool{strings.ToLower(projName): true}
 	var names []string
 	for _, c := range containers {
-		if strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) ||
-			docker.MatchesExemptContainerName(c.Name, projMatchSet) {
+		if c.IsPackage {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) {
 			if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
 				names = append(names, n)
 			}
@@ -193,14 +193,18 @@ func (a *Adapter) resolveDSMLifecycleContainerName(ctx context.Context, req plat
 		if wantID != "" && (c.ID == wantID || strings.HasPrefix(c.ID, wantID) || strings.HasPrefix(wantID, c.ID)) && n != "" {
 			return n, nil
 		}
+		if c.IsPackage {
+			continue
+		}
+		cProj := strings.TrimSpace(c.Label("com.docker.compose.project"))
 		if wantSvc != "" && (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) {
-			if strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) &&
+			if strings.EqualFold(cProj, projName) &&
 				strings.TrimSpace(c.Label("com.docker.compose.service")) == wantSvc && n != "" {
 				return n, nil
 			}
+			continue
 		}
-		if (wantSvc != "" && docker.MatchesExemptContainerName(n, map[string]bool{strings.ToLower(wantSvc): true})) ||
-			(req.AppName != "" && docker.MatchesExemptContainerName(n, map[string]bool{strings.ToLower(req.AppName): true})) {
+		if cProj == "" && n != "" && (strings.EqualFold(n, wantSvc) || strings.EqualFold(n, strings.TrimSpace(req.AppName))) {
 			return n, nil
 		}
 	}

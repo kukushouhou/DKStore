@@ -1049,6 +1049,16 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 			s.failJob(localizeApplyError(lang, firstErr(err, errors.New("no matching package for current platform"))))
 			return
 		}
+		pCur := version.ParseTag(strings.TrimSpace(version.Version))
+		pRel := version.ParseTag(strings.TrimSpace(rel.TagName))
+		if pCur.Scheme != version.SchemeUnknown && pRel.Scheme != version.SchemeUnknown && version.Compare(pRel, pCur) <= 0 {
+			msg := "当前已是最新版本，无需重复升级"
+			if lang == i18n.EnUS {
+				msg = "Current version is already up to date"
+			}
+			s.failJob(msg)
+			return
+		}
 		s.updateJob(func(j *ApplyJob) {
 			j.TargetVersion = rel.TagName
 			j.TotalBytes = rel.AssetSize
@@ -1100,11 +1110,19 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 
 // ApplyUpload 从用户上传的本地更新包流中提取二进制、核验架构与可执行性并原地切换。
 func (s *Service) ApplyUpload(r io.Reader, filename string, lang i18n.Lang) (ApplyJob, error) {
-	return s.ApplyUploadWithOptions(r, filename, lang, false)
+	return s.ApplyUploadWithContext(context.Background(), r, filename, lang, false)
 }
 
 // ApplyUploadWithOptions 从用户上传的本地更新包执行原地切换；force=true 时允许在存在运行中容器任务时强制执行。
 func (s *Service) ApplyUploadWithOptions(r io.Reader, filename string, lang i18n.Lang, force bool) (ApplyJob, error) {
+	return s.ApplyUploadWithContext(context.Background(), r, filename, lang, force)
+}
+
+// ApplyUploadWithContext 携带请求上下文从用户上传的本地更新包执行原地切换。
+func (s *Service) ApplyUploadWithContext(ctx context.Context, r io.Reader, filename string, lang i18n.Lang, force bool) (ApplyJob, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !force && s.isBusy != nil && s.isBusy() {
 		return ApplyJob{}, fmt.Errorf("%w: %s", ErrTasksBusy, localizedTasksBusyMsg(lang))
 	}
@@ -1134,10 +1152,23 @@ func (s *Service) ApplyUploadWithOptions(r io.Reader, filename string, lang i18n
 	tmpPkgPath := tmpPkg.Name()
 	defer os.Remove(tmpPkgPath)
 
-	written, cpErr := io.Copy(tmpPkg, io.LimitReader(r, maxExtractedBinaryBytes))
+	written, cpErr := io.Copy(tmpPkg, io.LimitReader(r, maxExtractedBinaryBytes+1))
 	_ = tmpPkg.Close()
+	if written > maxExtractedBinaryBytes {
+		msg := "更新包体积超出限制"
+		if lang == i18n.EnUS {
+			msg = "Uploaded package exceeds the maximum allowed size"
+		}
+		s.failJob(msg)
+		return ApplyJob{}, errors.New(msg)
+	}
 	if cpErr != nil || written == 0 {
 		msg := localizeApplyError(lang, firstErr(cpErr, ErrUnsupportedPackage))
+		s.failJob(msg)
+		return ApplyJob{}, errors.New(msg)
+	}
+	if err := ctx.Err(); err != nil {
+		msg := localizeApplyError(lang, err)
 		s.failJob(msg)
 		return ApplyJob{}, errors.New(msg)
 	}
@@ -1149,7 +1180,7 @@ func (s *Service) ApplyUploadWithOptions(r io.Reader, filename string, lang i18n
 		return ApplyJob{}, errors.New(msg)
 	}
 
-	if err := s.verifyAndInstallBinary(context.Background(), binBytes, "", lang, false, force); err != nil {
+	if err := s.verifyAndInstallBinary(ctx, binBytes, "", lang, false, force); err != nil {
 		s.failJob(err.Error())
 		return ApplyJob{}, err
 	}
@@ -1173,6 +1204,7 @@ func (s *Service) downloadWithResume(ctx context.Context, url, destPath, expecte
 
 	var offset int64
 	total := knownTotal
+	completed := false
 
 	for attempt := 0; attempt < 4; attempt++ {
 		if attempt > 0 {
@@ -1222,10 +1254,14 @@ func (s *Service) downloadWithResume(ctx context.Context, url, destPath, expecte
 		case http.StatusRequestedRangeNotSatisfiable:
 			resp.Body.Close()
 			if total > 0 && offset >= total {
+				completed = true
 				attempt = 4
 				continue
 			}
 			_ = os.Remove(destPath)
+			if attempt == 3 {
+				return errors.New("download failed: HTTP 416 range not satisfiable")
+			}
 			continue
 		default:
 			code := resp.StatusCode
@@ -1274,10 +1310,20 @@ func (s *Service) downloadWithResume(ctx context.Context, url, destPath, expecte
 		resp.Body.Close()
 
 		if copyErr == nil {
+			completed = true
 			break
 		}
 		if attempt == 3 {
 			return copyErr
+		}
+	}
+
+	if !completed {
+		return errors.New("download did not complete")
+	}
+	if knownTotal > 0 {
+		if st, err := os.Stat(destPath); err != nil || st.Size() != knownTotal {
+			return fmt.Errorf("downloaded file size mismatch (want %d bytes)", knownTotal)
 		}
 	}
 
@@ -1484,7 +1530,7 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 		SHA256:        binHash,
 		BaseExeSHA256: baseHash,
 		BootAttempts:  0,
-		Healthy:       true,
+		Healthy:       false,
 		UpdatedAt:     time.Now().Unix(),
 	})
 	if noexecFallbackPath != "" {

@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,6 +101,24 @@ type HostMetricsTransport interface {
 }
 
 const maxFileSize = 2 << 20 // 2 MiB
+
+func randomAtomicTmpPath(basePath string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return basePath + ".dkstore." + hex.EncodeToString(b[:]) + ".tmp"
+}
+
+func atomicRenameLocal(tmp, dst string) error {
+	err := os.Rename(tmp, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	for i := 0; i < 6 && err != nil; i++ {
+		time.Sleep(time.Duration(i+1) * 5 * time.Millisecond)
+		err = os.Rename(tmp, dst)
+	}
+	return err
+}
 
 // newReadOnlyHTTPClient 使用自定义 dialer 构建默认 30s 超时的 Docker HTTP 客户端。
 func newReadOnlyHTTPClient(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Client {
@@ -218,12 +237,12 @@ func (l *LocalTransport) WriteFileAtomic(ctx context.Context, path string, data 
 			return mkErr
 		}
 	}
-	tmp := path + ".dkstore.tmp"
+	tmp := randomAtomicTmpPath(path)
 	if err := os.WriteFile(tmp, data, mode); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := atomicRenameLocal(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -695,15 +714,8 @@ type streamLocalChannelPayload struct {
 
 const dockerStdioShellCmd = `sh -c 'PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin" exec docker system dial-stdio'`
 
-func (t *SSHTransport) dialDockerConn(ctx context.Context, _, _ string) (net.Conn, error) {
-	if err := t.ensureClient(ctx); err != nil {
-		return nil, err
-	}
-	cli, err := t.getClient()
-	if err != nil {
-		return nil, err
-	}
-	switch t.mode {
+func (t *SSHTransport) openDockerConnOnce(cli *ssh.Client, mode Mode) (net.Conn, error) {
+	switch mode {
 	case ModeStreamLocal:
 		payload := ssh.Marshal(&streamLocalChannelPayload{SocketPath: t.cfg.SocketPath})
 		ch, reqs, err := cli.OpenChannel("direct-streamlocal@openssh.com", payload)
@@ -719,7 +731,49 @@ func (t *SSHTransport) dialDockerConn(ctx context.Context, _, _ string) (net.Con
 	case ModeSudoPassStdio:
 		return openStdioConn(cli, "sudo -k -S -p '' "+dockerStdioShellCmd, t.cfg.Secret)
 	default:
-		return nil, i18n.NewEngineError(i18n.MsgTransportUnknownMode, string(t.mode))
+		return nil, i18n.NewEngineError(i18n.MsgTransportUnknownMode, string(mode))
+	}
+}
+
+func (t *SSHTransport) dialDockerConn(ctx context.Context, _, _ string) (net.Conn, error) {
+	if err := t.ensureClient(ctx); err != nil {
+		return nil, err
+	}
+	cli, err := t.getClient()
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	mode := t.mode
+	t.mu.Unlock()
+
+	type openResult struct {
+		conn net.Conn
+		err  error
+	}
+	resCh := make(chan openResult, 1)
+	go func() {
+		c, e := t.openDockerConnOnce(cli, mode)
+		resCh <- openResult{conn: c, err: e}
+	}()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		if ctx.Err() != nil {
+			_ = res.conn.Close()
+			return nil, ctx.Err()
+		}
+		return res.conn, nil
+	case <-ctx.Done():
+		go func() {
+			if res := <-resCh; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
 	}
 }
 
@@ -755,12 +809,74 @@ func (t *SSHTransport) DoDocker(ctx context.Context, path string) (*http.Respons
 	return t.RequestDocker(ctx, http.MethodGet, path, nil, nil)
 }
 
+type cancelGuardBody struct {
+	body io.ReadCloser
+	ctx  context.Context
+	done func()
+	once sync.Once
+}
+
+func (b *cancelGuardBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if err != nil && b.ctx.Err() != nil {
+		return n, b.ctx.Err()
+	}
+	return n, err
+}
+
+func (b *cancelGuardBody) Close() error {
+	b.once.Do(b.done)
+	return b.body.Close()
+}
+
 func (t *SSHTransport) RequestDocker(ctx context.Context, method, path string, body io.Reader, headers map[string]string) (*http.Response, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://docker"+path, body)
+	var (
+		connMu     sync.Mutex
+		activeConn net.Conn
+		finished   bool
+	)
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			var shouldClose bool
+			connMu.Lock()
+			if !finished {
+				if ctx.Err() != nil {
+					shouldClose = true
+				} else {
+					activeConn = info.Conn
+				}
+			}
+			connMu.Unlock()
+			if shouldClose && info.Conn != nil {
+				_ = info.Conn.Close()
+			}
+		},
+	})
+	stopAfter := context.AfterFunc(ctx, func() {
+		connMu.Lock()
+		var c net.Conn
+		if !finished {
+			c = activeConn
+		}
+		connMu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+	})
+	markDone := func() {
+		connMu.Lock()
+		finished = true
+		activeConn = nil
+		connMu.Unlock()
+		stopAfter()
+	}
+
+	req, err := http.NewRequestWithContext(traceCtx, method, "http://docker"+path, body)
 	if err != nil {
+		markDone()
 		return nil, err
 	}
 	for k, v := range headers {
@@ -769,6 +885,7 @@ func (t *SSHTransport) RequestDocker(ctx context.Context, method, path string, b
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
+		markDone()
 		return nil, ErrTransportClosed
 	}
 	var hc *http.Client
@@ -781,7 +898,25 @@ func (t *SSHTransport) RequestDocker(ctx context.Context, method, path string, b
 		hc = t.streamClient
 	}
 	t.mu.Unlock()
-	return hc.Do(req)
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		markDone()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if resp != nil && resp.Body != nil {
+		resp.Body = &cancelGuardBody{
+			body: resp.Body,
+			ctx:  ctx,
+			done: markDone,
+		}
+	} else {
+		markDone()
+	}
+	return resp, nil
 }
 
 func (t *SSHTransport) ReadFile(ctx context.Context, path string) ([]byte, error) {
@@ -806,7 +941,7 @@ func (t *SSHTransport) ReadFile(ctx context.Context, path string) ([]byte, error
 // writeFileScript 生成通过 stdin 接收文件内容并原子替换目标文件的 shell 脚本（全部路径经 shellQuote 处理）。
 // 若目标父目录尚不存在先 mkdir -p 创建，再尝试 cp -p 复制原文件以保留权限与属主，最后用 stdin 写入临时文件并 mv 原子替换。
 func writeFileScript(path string) string {
-	tmpPath := path + ".dkstore.tmp"
+	tmpPath := randomAtomicTmpPath(path)
 	dir := posixParentDir(path)
 	mkdirPart := ""
 	if dir != "" && dir != "." && dir != "/" {
@@ -1385,8 +1520,16 @@ func GenerateEd25519KeyPair(comment string) (privatePEM, authorizedKey string, e
 
 type sshChannelConn struct {
 	ssh.Channel
+	closeOnce sync.Once
+	closeErr  error
 }
 
+func (c *sshChannelConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Channel.Close()
+	})
+	return c.closeErr
+}
 func (c *sshChannelConn) LocalAddr() net.Addr                { return dummyAddr("ssh-local") }
 func (c *sshChannelConn) RemoteAddr() net.Addr               { return dummyAddr("ssh-remote") }
 func (c *sshChannelConn) SetDeadline(_ time.Time) error      { return nil }
@@ -1394,16 +1537,21 @@ func (c *sshChannelConn) SetReadDeadline(_ time.Time) error  { return nil }
 func (c *sshChannelConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 type stdioSessionConn struct {
-	sess *ssh.Session
-	r    io.Reader
-	w    io.WriteCloser
+	sess      *ssh.Session
+	r         io.Reader
+	w         io.WriteCloser
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (c *stdioSessionConn) Read(b []byte) (int, error)  { return c.r.Read(b) }
 func (c *stdioSessionConn) Write(b []byte) (int, error) { return c.w.Write(b) }
 func (c *stdioSessionConn) Close() error {
-	_ = c.w.Close()
-	return c.sess.Close()
+	c.closeOnce.Do(func() {
+		_ = c.w.Close()
+		c.closeErr = c.sess.Close()
+	})
+	return c.closeErr
 }
 func (c *stdioSessionConn) LocalAddr() net.Addr                { return dummyAddr("stdio-local") }
 func (c *stdioSessionConn) RemoteAddr() net.Addr               { return dummyAddr("stdio-remote") }

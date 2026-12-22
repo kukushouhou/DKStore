@@ -73,6 +73,33 @@ func (c *dsmClient) statDSMPath(ctx context.Context, sharePath string) (exists b
 	return false, false, callErr
 }
 
+type redactedSIDErr struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedSIDErr) Error() string { return e.msg }
+func (e *redactedSIDErr) Unwrap() error { return e.cause }
+
+func sanitizeDSMSIDErr(err error, sid string) error {
+	if err == nil || strings.TrimSpace(sid) == "" {
+		return err
+	}
+	msg := err.Error()
+	msg = strings.ReplaceAll(msg, sid, "[REDACTED]")
+	if esc := url.QueryEscape(sid); esc != "" && esc != sid {
+		msg = strings.ReplaceAll(msg, esc, "[REDACTED]")
+	}
+	if msg == err.Error() {
+		return err
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return &redactedSIDErr{msg: msg, cause: ue.Err}
+	}
+	return errors.New(msg)
+}
+
 // uploadDSMFile 通过 SYNO.FileStation.Upload v2 将文件上传并覆盖写入到指定共享目录下。
 func (c *dsmClient) uploadDSMFile(ctx context.Context, shareDir, fileName string, data []byte) error {
 	if len(data) > transport.MaxUploadFileBytes {
@@ -127,7 +154,7 @@ func (c *dsmClient) doUploadDSMFile(ctx context.Context, sid, shareDir, fileName
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return sanitizeDSMSIDErr(err, sid)
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -191,7 +218,7 @@ func (c *dsmClient) doDownloadDSMFile(ctx context.Context, sid, shareFilePath st
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeDSMSIDErr(err, sid)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {

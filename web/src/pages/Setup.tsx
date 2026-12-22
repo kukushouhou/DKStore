@@ -190,6 +190,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
     (authStatus?.installMode === 'synology_spk' || authStatus?.installMode === 'docker')
 
   const onSubmitPw = async () => {
+    if (saving) return
     if ([...pw].length < MIN_PW) {
       message.error(t.settings.pwTooShort)
       return

@@ -246,6 +246,8 @@ export default function SettingsPage() {
     const beforeVersion = selfUpdateQuery.data?.currentVersion || healthQuery.data?.version || ''
     const beforeCommit = healthQuery.data?.commit || ''
 
+    const beforeRolledBack = selfUpdateQuery.data?.rolledBackVersion || ''
+
     const pollRunning = async () => {
       try {
         const st = await api.selfUpdateStatus(false)
@@ -255,6 +257,22 @@ export default function SettingsPage() {
           setLocalJob(st.job)
           if (st.job.state === 'running') {
             timer = setTimeout(pollRunning, 550)
+          }
+        } else {
+          // 后端已快速完成重启且不再持有内存 job：收敛退出轮询并核验最终状态
+          if (st.rolledBackVersion && st.rolledBackVersion !== beforeRolledBack) {
+            setLocalJob(null)
+            qc.setQueryData(['selfUpdate', locale], st)
+            return
+          }
+          const verChanged = Boolean(beforeVersion && st.currentVersion && st.currentVersion !== beforeVersion)
+          if (verChanged || sawRestartDisconnectRef.current) {
+            setLocalSucceeded(true)
+            message.success(t.selfUpdate.upgradedReloading)
+            setTimeout(() => window.location.reload(), 650)
+          } else {
+            setLocalJob(null)
+            qc.setQueryData(['selfUpdate', locale], st)
           }
         }
       } catch (err) {
@@ -299,6 +317,17 @@ export default function SettingsPage() {
             }
           }
           if (verChanged || commitChanged || sawRestartDisconnectRef.current || jobIdleAfterRestart) {
+            try {
+              const su = await api.selfUpdateStatus(false)
+              if (cancelled) return
+              if (su.rolledBackVersion && su.rolledBackVersion !== beforeRolledBack) {
+                setLocalJob(null)
+                qc.setQueryData(['selfUpdate', locale], su)
+                return
+              }
+            } catch {
+              // ignore status check error during reload
+            }
             setLocalSucceeded(true)
             message.success(t.selfUpdate.upgradedReloading)
             setTimeout(() => window.location.reload(), 650)
@@ -477,15 +506,7 @@ export default function SettingsPage() {
         })
         return
       }
-      setLocalJob({
-        state: 'failed',
-        phase: 'verifying',
-        percent: 45,
-        downloadedBytes: 0,
-        totalBytes: file.size,
-        error: (e as Error).message,
-        updatedAt: Math.floor(Date.now() / 1000),
-      })
+      setLocalJob(null)
       showApiError(e)
     } finally {
       setUploadingPkg(false)

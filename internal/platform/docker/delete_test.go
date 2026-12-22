@@ -52,6 +52,26 @@ func TestDeleteStandaloneContainer_ImagesAndProtectedSocket(t *testing.T) {
 							"State":  "running",
 							"Labels": map[string]string{},
 						},
+						{
+							"Id":     "cid_other_agent",
+							"Names":  []string{"/portainer-agent"},
+							"Image":  "portainer/agent:sts",
+							"State":  "running",
+							"Labels": map[string]string{},
+						},
+					}), nil
+				case "/containers/cid_other_agent/json":
+					return jsonResp(http.StatusOK, map[string]any{
+						"Id":   "cid_other_agent",
+						"Name": "/portainer-agent",
+						"Mounts": []any{
+							map[string]any{
+								"Type":        "bind",
+								"Source":      "/var/run/docker.sock",
+								"Destination": "/var/run/docker.sock",
+								"RW":          true,
+							},
+						},
 					}), nil
 				case "/containers/cid1234567890/json":
 					return jsonResp(http.StatusOK, map[string]any{
@@ -66,6 +86,12 @@ func TestDeleteStandaloneContainer_ImagesAndProtectedSocket(t *testing.T) {
 								"Type":        "volume",
 								"Name":        "portainer_data",
 								"Destination": "/data",
+								"RW":          true,
+							},
+							map[string]any{
+								"Type":        "bind",
+								"Source":      "/volume1/video",
+								"Destination": "/video",
 								"RW":          true,
 							},
 							map[string]any{
@@ -95,14 +121,21 @@ func TestDeleteStandaloneContainer_ImagesAndProtectedSocket(t *testing.T) {
 	if prev.IsProject || len(prev.Containers) != 1 || prev.Containers[0] != "portainer" {
 		t.Fatalf("unexpected preview: %+v", prev)
 	}
-	if len(prev.Files) != 2 {
-		t.Fatalf("expected 2 files (volume + protected socket), got %+v", prev.Files)
+	if len(prev.Files) != 3 {
+		t.Fatalf("expected 3 files (volume + unchecked bind + referenced socket), got %+v", prev.Files)
 	}
-	if prev.Files[0].ID != "volume:portainer_data" || !prev.Files[0].DefaultSelect || prev.Files[0].Protected {
-		t.Fatalf("expected volume:portainer_data defaultSelect=true protected=false, got %+v", prev.Files[0])
+	byID := make(map[string]platform.DeleteFileItem, len(prev.Files))
+	for _, f := range prev.Files {
+		byID[f.ID] = f
 	}
-	if prev.Files[1].ID != "bind:/var/run/docker.sock" || !prev.Files[1].Protected {
-		t.Fatalf("expected docker.sock to be protected, got %+v", prev.Files[1])
+	if v := byID["volume:portainer_data"]; !v.DefaultSelect || v.Protected {
+		t.Fatalf("expected volume:portainer_data defaultSelect=true protected=false, got %+v", v)
+	}
+	if b := byID["bind:/volume1/video"]; b.DefaultSelect || b.Protected {
+		t.Fatalf("expected standalone bind:/volume1/video defaultSelect=false protected=false, got %+v", b)
+	}
+	if s := byID["bind:/var/run/docker.sock"]; !s.Protected || s.Reason != "referenced_by_containers" {
+		t.Fatalf("expected shared docker.sock to be protected by cross-container reference, got %+v", s)
 	}
 
 	// 即使恶意传入受保护的 docker.sock ID，也绝不能被执行删除

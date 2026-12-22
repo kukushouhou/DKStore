@@ -184,7 +184,8 @@ func run() error {
 		go func() {
 			log.Info("HTTP 服务监听", "addr", cfg.Listen)
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				if unixSrv != nil {
+				// 仅飞牛 fnOS 桌面网关完整通过 Unix Socket 转发前后端流量时允许降级；OpenWrt LuCI 等直接跳转到 TCP 端口的模式必须报错退出。
+				if unixSrv != nil && hostauth.DetectInstallMode(hostauth.OSFS()) == hostauth.ModeFnOS {
 					log.Warn("辅助 TCP 端口监听不可用，继续通过 Unix Socket 网关提供服务", "addr", cfg.Listen, "err", err)
 					return
 				}
@@ -195,7 +196,11 @@ func run() error {
 	}
 
 	go func() {
-		time.Sleep(800 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
 		selfupdate.MarkBootHealthy(cfg.DataDir)
 		wCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()

@@ -166,13 +166,15 @@ func TestSaveFinding_PreservesNotifiedAtAcrossCheckFailedAndGetApp(t *testing.T)
 	}
 
 	svc := svcRow{
-		Key:      "h1:compose:stack:web",
-		AppKey:   "h1:compose:stack",
-		AppName:  "stack",
-		HostID:   "h1",
-		HostName: "NAS",
-		Name:     "web",
-		ImageRef: "nginx:1.26.0",
+		Key:        "h1:compose:stack:web",
+		AppKey:     "h1:compose:stack",
+		AppName:    "stack",
+		HostID:     "h1",
+		HostName:   "NAS",
+		Name:       "web",
+		ImageRef:   "nginx:1.26.0",
+		ImageID:    "sha256:aaa",
+		RepoDigest: "sha256:aaa",
 	}
 
 	updOut := classify.Output{
@@ -858,5 +860,368 @@ func TestFlushPendingNotifications_RealSQLiteDecodesReasonAndMarksNotified(t *te
 	whMu.Unlock()
 	if count2 != 1 {
 		t.Fatalf("expected second FlushPendingNotifications to send 0 duplicates, got total=%d", count2)
+	}
+}
+
+func TestFlushPendingNotifications_SeparatesQuietHoursFromBackoffAndResetsOnTargetChange(t *testing.T) {
+	chk, st := newTestChecker(t, nil)
+	ctx := context.Background()
+
+	curTime := time.Date(2026, 12, 22, 10, 0, 0, 0, time.Local)
+	chk.nowFn = func() time.Time { return curTime }
+	now := curTime.Unix()
+
+	var (
+		hits       atomic.Int32
+		shouldFail atomic.Bool
+	)
+	shouldFail.Store(true)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if shouldFail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', 'NAS', 'docker', 'ssh', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO app(key, host_id, name, source, updated_at) VALUES ('h1/standalone/nginx', 'h1', 'nginx', 'standalone', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, updated_at)
+		VALUES ('h1/standalone/nginx/main', 'h1/standalone/nginx', 'main', 'running', 'nginx:1.26.0', 'sha256:11', 'sha256:11', 'linux/amd64', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, reason, current_version, target_version, target_ref, target_digest, checked_at, notified_at)
+		VALUES ('h1/standalone/nginx/main', 'version_update', 'normal', '', '1.26.0', '1.27.0', 'nginx:1.27.0', 'sha256:22', ?, NULL)`, now)
+
+	// 1. 免打扰时段暂缓：不发起 HTTP 请求，且不计入失败退避
+	_ = chk.ntf.SaveConfig(ctx, notify.Config{
+		Locale:          "zh-CN",
+		Channel:         "webhook",
+		WebhookURL:      whSrv.URL,
+		QuietHoursStart: "00:00",
+		QuietHoursEnd:   "23:59",
+	})
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 hits during quiet hours, got %d", hits.Load())
+	}
+
+	// 2. 免打扰结束后下一分钟立即尝试发送；若返回真实推送失败，按 5m -> 15m -> 1h -> 6h 退避
+	_ = chk.ntf.SaveConfig(ctx, notify.Config{
+		Locale:     "zh-CN",
+		Channel:    "webhook",
+		WebhookURL: whSrv.URL,
+	})
+	curTime = curTime.Add(1 * time.Minute)
+	chk.FlushPendingNotifications(ctx) // 第 1 次失败 -> 等 5m
+	if hits.Load() != 1 {
+		t.Fatalf("expected immediate attempt after quiet hours ended, got hits=%d", hits.Load())
+	}
+
+	curTime = curTime.Add(4 * time.Minute)
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 1 {
+		t.Fatalf("expected backoff to suppress retry at +4m, got hits=%d", hits.Load())
+	}
+
+	curTime = curTime.Add(1 * time.Minute) // +5m：第 2 次失败 -> 等 15m
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2nd attempt at +5m, got hits=%d", hits.Load())
+	}
+
+	curTime = curTime.Add(14 * time.Minute)
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 2 {
+		t.Fatalf("expected backoff to suppress retry at +14m after 2nd failure, got hits=%d", hits.Load())
+	}
+
+	curTime = curTime.Add(1 * time.Minute) // +15m：第 3 次失败 -> 等 1h
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 3 {
+		t.Fatalf("expected 3rd attempt at +15m, got hits=%d", hits.Load())
+	}
+
+	curTime = curTime.Add(59 * time.Minute)
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 3 {
+		t.Fatalf("expected backoff to suppress retry at +59m after 3rd failure, got hits=%d", hits.Load())
+	}
+
+	curTime = curTime.Add(1 * time.Minute) // +1h：第 4 次失败 -> 等 6h
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 4 {
+		t.Fatalf("expected 4th attempt at +1h, got hits=%d", hits.Load())
+	}
+
+	curTime = curTime.Add(5*time.Hour + 59*time.Minute)
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 4 {
+		t.Fatalf("expected 6h backoff after 4th failure, got hits=%d", hits.Load())
+	}
+
+	// 3. 退避窗口内目标版本/摘要变化：立即清零退避并发送
+	_, _ = st.DB.ExecContext(ctx, `UPDATE finding SET target_version='1.27.1', target_digest='sha256:33' WHERE service_key='h1/standalone/nginx/main'`)
+	shouldFail.Store(false)
+	curTime = curTime.Add(1 * time.Minute)
+	chk.FlushPendingNotifications(ctx)
+	if hits.Load() != 5 {
+		t.Fatalf("expected immediate retry when target version changed, got hits=%d", hits.Load())
+	}
+	var notifiedAt *int64
+	_ = st.DB.QueryRowContext(ctx, `SELECT notified_at FROM finding WHERE service_key='h1/standalone/nginx/main'`).Scan(&notifiedAt)
+	if notifiedAt == nil || *notifiedAt <= 0 {
+		t.Fatalf("expected notified_at populated after successful retry, got %v", notifiedAt)
+	}
+}
+
+func TestRunCheck_SkipsStaleSnapshotWhenServiceUpdatedOrDeletedConcurrently(t *testing.T) {
+	inManifest := make(chan struct{})
+	releaseManifest := make(chan struct{})
+	var notifyOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/tags/list") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"org/app","tags":["1.0.0","1.1.0"]}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/org/upgraded/manifests/") {
+			notifyOnce.Do(func() { close(inManifest) })
+			<-releaseManifest
+		}
+		w.Header().Set("Docker-Content-Digest", "sha256:dig-100")
+		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfg-100"}}`))
+	}))
+	defer srv.Close()
+
+	chk, st := newTestChecker(t, map[string]string{"ghcr.io": srv.URL})
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	var pushedPayloads []string
+	var pushMu sync.Mutex
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf [4096]byte
+		n, _ := r.Body.Read(buf[:])
+		pushMu.Lock()
+		pushedPayloads = append(pushedPayloads, string(buf[:n]))
+		pushMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+	_ = chk.ntf.SaveConfig(ctx, notify.Config{Locale: "zh-CN", Channel: "webhook", WebhookURL: whSrv.URL})
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', 'NAS', 'docker', 'ssh', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO app(key, host_id, name, source, updated_at) VALUES
+		('h1/standalone/upgraded', 'h1', 'upgraded-app', 'standalone', ?),
+		('h1/standalone/deleted', 'h1', 'deleted-app', 'standalone', ?),
+		('h1/standalone/normal', 'h1', 'normal-app', 'standalone', ?)`, now, now, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, updated_at) VALUES
+		('h1/standalone/upgraded/main', 'h1/standalone/upgraded', 'main', 'running', 'ghcr.io/org/upgraded:1.0.0', 'sha256:cfg-100', 'sha256:dig-100', 'linux/amd64', ?),
+		('h1/standalone/deleted/main', 'h1/standalone/deleted', 'main', 'running', 'ghcr.io/org/upgraded:1.0.0', 'sha256:cfg-100', 'sha256:dig-100', 'linux/amd64', ?),
+		('h1/standalone/normal/main', 'h1/standalone/normal', 'main', 'running', 'ghcr.io/org/normal:1.0.0', 'sha256:cfg-100', 'sha256:dig-100', 'linux/amd64', ?)`, now, now, now)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chk.runCheck(ctx, "manual", "h1", true)
+	}()
+
+	<-inManifest
+	// 巡检进行中：模拟并发更新任务将 upgraded 升级为 1.1.0，并将 deleted 标记删除
+	_, _ = st.DB.ExecContext(ctx, `
+		UPDATE service SET image_ref='ghcr.io/org/upgraded:1.1.0', image_id='sha256:cfg-110', repo_digest='sha256:dig-110', current_tags_json='["1.1.0"]'
+		WHERE key='h1/standalone/upgraded/main'`)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, current_version, checked_at)
+		VALUES ('h1/standalone/upgraded/main', 'none', '1.1.0', ?)`, now+1)
+	_, _ = st.DB.ExecContext(ctx, `UPDATE service SET gone_at=? WHERE key='h1/standalone/deleted/main'`, now+1)
+	close(releaseManifest)
+	<-done
+
+	var upgKind, upgCurVer string
+	_ = st.DB.QueryRowContext(ctx, `SELECT kind, current_version FROM finding WHERE service_key='h1/standalone/upgraded/main'`).Scan(&upgKind, &upgCurVer)
+	if upgKind != "none" || upgCurVer != "1.1.0" {
+		t.Fatalf("expected upgraded service finding not overwritten by stale check, got kind=%q ver=%q", upgKind, upgCurVer)
+	}
+	var delFindingCnt int
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM finding WHERE service_key='h1/standalone/deleted/main'`).Scan(&delFindingCnt)
+	if delFindingCnt != 0 {
+		t.Fatalf("expected deleted service finding skipped, got %d rows", delFindingCnt)
+	}
+
+	pushMu.Lock()
+	defer pushMu.Unlock()
+	if len(pushedPayloads) != 1 || !strings.Contains(pushedPayloads[0], "normal-app") || strings.Contains(pushedPayloads[0], "upgraded-app") || strings.Contains(pushedPayloads[0], "deleted-app") {
+		t.Fatalf("expected notification ONLY for normal-app, got %+v", pushedPayloads)
+	}
+}
+
+func TestTrigger_AtomicPendingHandoffNeverSpawnsParallelCheckGoroutines(t *testing.T) {
+	chk, _ := newTestChecker(t, nil)
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		totalRuns   atomic.Int32
+	)
+	chk.runFn = func(ctx context.Context, trigger, hostID string, bypassCache bool) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		totalRuns.Add(1)
+		time.Sleep(3 * time.Millisecond)
+		inFlight.Add(-1)
+		chk.finishRunWithProgress(&Progress{Phase: "done"})
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				chk.Trigger("manual", fmt.Sprintf("h-%d", id), i%2 == 0)
+				time.Sleep(1 * time.Millisecond)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for chk.CurrentProgress().Running && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if chk.CurrentProgress().Running {
+		t.Fatal("expected checker to become idle after all triggers complete")
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("expected strictly 1 concurrent check goroutine at all times, got maxInFlight=%d", maxInFlight.Load())
+	}
+	if totalRuns.Load() < 2 {
+		t.Fatalf("expected multiple sequential handoff runs, got %d", totalRuns.Load())
+	}
+}
+
+func TestReevaluateLocalServices_PreservesDigestUpdateAfterManifestExpiryAndResetsNotifiedAtOnTargetChange(t *testing.T) {
+	chk, st := newTestChecker(t, nil)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', 'NAS', 'docker', 'ssh', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO app(key, host_id, name, source, updated_at) VALUES
+		('h1/standalone/repub', 'h1', 'repub', 'standalone', ?),
+		('h1/standalone/unlock', 'h1', 'unlock', 'standalone', ?)`, now, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, image_id, repo_digest, platform, updated_at) VALUES
+		('h1/standalone/repub/main', 'h1/standalone/repub', 'main', 'running', 'ghcr.io/org/repub:1.4.0', 'sha256:id-old', 'sha256:dig-old', 'linux/amd64', ?),
+		('h1/standalone/unlock/main', 'h1/standalone/unlock', 'main', 'running', 'ghcr.io/org/unlock:2.8.0', 'sha256:id-280', 'sha256:dig-280', 'linux/amd64', ?)`, now, now)
+
+	// 仅保留 OCI tags 列表缓存（无单标签 Digest，模拟 30 分钟 Manifest 缓存已过期）
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO registry_cache(k, v, expires_at) VALUES
+		('tags:ghcr.io/org/repub', '[{"name":"1.4.0"}]', ?),
+		('tags:ghcr.io/org/unlock', '[{"name":"2.8.0","repoDigest":"sha256:dig-280"},{"name":"2.8.2","repoDigest":"sha256:dig-282"},{"name":"2.9.0","repoDigest":"sha256:dig-290"}]', ?)`,
+		now+3600, now+3600)
+
+	// 1. repub 原本已检出同版本重推 digest_update 且已推送通知
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, reason, current_version, target_version, target_ref, target_digest, checked_at, notified_at)
+		VALUES ('h1/standalone/repub/main', 'digest_update', 'normal', 'republished', '1.4.0', '1.4.0', 'ghcr.io/org/repub:1.4.0', 'sha256:dig-repub-new', ?, ?)`,
+		now, now-60)
+
+	chk.ReevaluateLocalServices(ctx, []string{"h1/standalone/repub/main"})
+
+	var repubKind, repubDigest string
+	var repubNotified *int64
+	_ = st.DB.QueryRowContext(ctx, `SELECT kind, target_digest, notified_at FROM finding WHERE service_key='h1/standalone/repub/main'`).Scan(&repubKind, &repubDigest, &repubNotified)
+	if repubKind != string(classify.KindDigestUpdate) || repubDigest != "sha256:dig-repub-new" {
+		t.Fatalf("expected expired-manifest digest_update preserved, got kind=%q digest=%q", repubKind, repubDigest)
+	}
+	if repubNotified == nil || *repubNotified != now-60 {
+		t.Fatalf("expected unchanged target to preserve notified_at, got %v", repubNotified)
+	}
+
+	// 2. unlock 原本锁定 2.8 前缀并已通知过 2.8.2；解除前缀锁定后露出 2.9.0，应将 notified_at 重置为 NULL
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO finding(service_key, kind, category, reason, current_version, target_version, target_ref, target_digest, checked_at, notified_at)
+		VALUES ('h1/standalone/unlock/main', 'version_update', 'normal', '', '2.8.0', '2.8.2', 'ghcr.io/org/unlock:2.8.2', 'sha256:dig-282', ?, ?)`,
+		now, now-120)
+
+	chk.ReevaluateLocalServices(ctx, []string{"h1/standalone/unlock/main"})
+
+	var unlockKind, unlockVer string
+	var unlockNotified *int64
+	_ = st.DB.QueryRowContext(ctx, `SELECT kind, target_version, notified_at FROM finding WHERE service_key='h1/standalone/unlock/main'`).Scan(&unlockKind, &unlockVer, &unlockNotified)
+	if unlockKind != string(classify.KindVersionUpdate) || unlockVer != "2.9.0" {
+		t.Fatalf("expected target 2.9.0 after prefix unlock, got kind=%q ver=%q", unlockKind, unlockVer)
+	}
+	if unlockNotified != nil {
+		t.Fatalf("expected notified_at reset to NULL when target_version changed from 2.8.2 to 2.9.0, got %v", *unlockNotified)
+	}
+}
+
+func TestRunCheck_PrunesExpiredRegistryCacheAndOldGoneRecordsSafely(t *testing.T) {
+	chk, st := newTestChecker(t, nil)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	oldGone := now - 31*24*3600
+	recentGone := now - 5*24*3600
+
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO host(id, name, kind, transport, status, created_at) VALUES ('h1', 'NAS', 'docker', 'ssh', 'online', ?)`, now)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO registry_cache(k, v, expires_at) VALUES
+		('expired-key', 'old', ?),
+		('valid-key', 'fresh', ?)`, now-10, now+3600)
+
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO app(key, host_id, name, source, gone_at, updated_at) VALUES
+		('h1/standalone/old-gone', 'h1', 'old-gone', 'standalone', ?, ?),
+		('h1/standalone/recent-gone', 'h1', 'recent-gone', 'standalone', ?, ?)`,
+		oldGone, oldGone, recentGone, recentGone)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO service(key, app_key, name, state, image_ref, gone_at, updated_at) VALUES
+		('h1/standalone/old-gone/main', 'h1/standalone/old-gone', 'main', 'exited', 'alpine:3.19', ?, ?),
+		('h1/standalone/recent-gone/main', 'h1/standalone/recent-gone', 'main', 'exited', 'alpine:3.20', ?, ?)`,
+		oldGone, oldGone, recentGone, recentGone)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO finding(service_key, kind, checked_at) VALUES ('h1/standalone/old-gone/main', 'none', ?)`, oldGone)
+	_, _ = st.DB.ExecContext(ctx, `INSERT INTO ignore_rule(service_key, mode, created_at) VALUES ('h1/standalone/old-gone/main', 'forever', ?)`, oldGone)
+	_, _ = st.DB.ExecContext(ctx, `
+		INSERT INTO update_job(id, kind, host_id, host_name, app_key, app_name, service_key, service_name, source, status, phase, old_image_ref, target_image_ref, started_at)
+		VALUES ('job-1', 'upgrade', 'h1', 'NAS', 'h1/standalone/old-gone', 'old-gone', 'h1/standalone/old-gone/main', 'main', 'standalone', 'succeeded', 'done', 'alpine:3.18', 'alpine:3.19', ?)`, oldGone)
+
+	chk.runCheck(ctx, "schedule", "h1", false)
+
+	var expiredCnt, validCnt int
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_cache WHERE k='expired-key'`).Scan(&expiredCnt)
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM registry_cache WHERE k='valid-key'`).Scan(&validCnt)
+	if expiredCnt != 0 || validCnt != 1 {
+		t.Fatalf("expected expired cache deleted and valid cache kept, got expired=%d valid=%d", expiredCnt, validCnt)
+	}
+
+	var oldAppCnt, oldSvcCnt, oldFindingCnt, oldIgnoreCnt, recentAppCnt, recentSvcCnt, jobCnt int
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM app WHERE key='h1/standalone/old-gone'`).Scan(&oldAppCnt)
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM service WHERE key='h1/standalone/old-gone/main'`).Scan(&oldSvcCnt)
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM finding WHERE service_key='h1/standalone/old-gone/main'`).Scan(&oldFindingCnt)
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM ignore_rule WHERE service_key='h1/standalone/old-gone/main'`).Scan(&oldIgnoreCnt)
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM app WHERE key='h1/standalone/recent-gone'`).Scan(&recentAppCnt)
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM service WHERE key='h1/standalone/recent-gone/main'`).Scan(&recentSvcCnt)
+	_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM update_job WHERE id='job-1'`).Scan(&jobCnt)
+
+	if oldAppCnt != 0 || oldSvcCnt != 0 || oldFindingCnt != 0 || oldIgnoreCnt != 0 {
+		t.Fatalf("expected >30d gone records cleaned up, got app=%d svc=%d finding=%d ignore=%d", oldAppCnt, oldSvcCnt, oldFindingCnt, oldIgnoreCnt)
+	}
+	if recentAppCnt != 1 || recentSvcCnt != 1 || jobCnt != 1 {
+		t.Fatalf("expected <30d gone records and update_job history retained, got recentApp=%d recentSvc=%d job=%d", recentAppCnt, recentSvcCnt, jobCnt)
 	}
 }

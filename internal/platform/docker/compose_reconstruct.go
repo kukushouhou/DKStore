@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kukushouhou/DKStore/internal/i18n"
@@ -842,12 +843,18 @@ func (a *Adapter) CleanHostResidualDir(ctx context.Context, dirPath string, volu
 	return res, nil
 }
 
+type reconstructedNetEndpoint struct {
+	IPv4Address string `yaml:"ipv4_address,omitempty"`
+	IPv6Address string `yaml:"ipv6_address,omitempty"`
+}
+
 type reconstructedServiceSpec struct {
 	ContainerName string   `yaml:"container_name,omitempty"`
 	Image         string   `yaml:"image"`
 	NetworkMode   string   `yaml:"network_mode,omitempty"`
-	Networks      []string `yaml:"networks,omitempty"`
+	Networks      any      `yaml:"networks,omitempty"`
 	Restart       string   `yaml:"restart,omitempty"`
+	ShmSize       int64    `yaml:"shm_size,omitempty"`
 	User          string   `yaml:"user,omitempty"`
 	Hostname      string   `yaml:"hostname,omitempty"`
 	Privileged    bool     `yaml:"privileged,omitempty"`
@@ -859,6 +866,7 @@ type reconstructedServiceSpec struct {
 	Ports         []string `yaml:"ports,omitempty"`
 	Environment   []string `yaml:"environment,omitempty"`
 	Volumes       []string `yaml:"volumes,omitempty"`
+	Tmpfs         []string `yaml:"tmpfs,omitempty"`
 	Devices       []string `yaml:"devices,omitempty"`
 }
 
@@ -970,17 +978,71 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 
 		nm := extractDockerNetworkMode(hostCfg, rawInspect["NetworkSettings"])
 		defaultProjNet := projName + "_default"
-		switch {
-		case nm == "" || nm == "default" || nm == defaultProjNet:
-			// 使用 Compose 默认项目网络，无需额外声明
-		case nm == "host" || nm == "none" || nm == "bridge" || strings.HasPrefix(nm, "container:"):
+		if nm == "host" || nm == "none" || nm == "bridge" || strings.HasPrefix(nm, "container:") {
 			spec.NetworkMode = nm
-		default:
-			spec.Networks = []string{nm}
-			externalNets[nm] = true
+		} else {
+			var attachedNets []string
+			netIPAM := make(map[string]reconstructedNetEndpoint)
+			hasStaticIP := false
+			if nsMap, ok := rawInspect["NetworkSettings"].(map[string]any); ok {
+				if netsMap, ok := nsMap["Networks"].(map[string]any); ok && len(netsMap) > 0 {
+					for netName, rawEP := range netsMap {
+						netName = strings.TrimSpace(netName)
+						if netName == "" || netName == "bridge" || netName == "host" || netName == "none" {
+							continue
+						}
+						attachedNets = append(attachedNets, netName)
+						if epMap, ok := rawEP.(map[string]any); ok {
+							if ipam, ok := epMap["IPAMConfig"].(map[string]any); ok && ipam != nil {
+								v4 := strings.TrimSpace(anyToString(ipam["IPv4Address"]))
+								v6 := strings.TrimSpace(anyToString(ipam["IPv6Address"]))
+								if v4 != "" || v6 != "" {
+									netIPAM[netName] = reconstructedNetEndpoint{IPv4Address: v4, IPv6Address: v6}
+									hasStaticIP = true
+								}
+							}
+						}
+					}
+					sort.Strings(attachedNets)
+				}
+			}
+			if len(attachedNets) == 0 && nm != "" && nm != "default" && nm != defaultProjNet {
+				attachedNets = []string{nm}
+			}
+			// 若仅连接了项目默认网络且无静态 IP，使用 Compose 默认网络无需显式声明
+			if len(attachedNets) == 1 && attachedNets[0] == defaultProjNet && !hasStaticIP {
+				attachedNets = nil
+			}
+			for _, netName := range attachedNets {
+				if netName != defaultProjNet {
+					externalNets[netName] = true
+				}
+			}
+			if len(attachedNets) > 0 {
+				if hasStaticIP {
+					netObj := make(map[string]any, len(attachedNets))
+					for _, netName := range attachedNets {
+						if ep, ok := netIPAM[netName]; ok {
+							netObj[netName] = ep
+						} else {
+							netObj[netName] = map[string]any{}
+						}
+					}
+					spec.Networks = netObj
+				} else {
+					spec.Networks = attachedNets
+				}
+			}
 		}
 
 		spec.Restart = extractDockerRestartPolicy(hostCfg)
+		if spec.Restart == "on-failure" && hostCfg != nil {
+			if rp, ok := hostCfg["RestartPolicy"].(map[string]any); ok {
+				if maxRetry, err := strconv.Atoi(strings.TrimSpace(anyToString(rp["MaximumRetryCount"]))); err == nil && maxRetry > 0 {
+					spec.Restart = fmt.Sprintf("on-failure:%d", maxRetry)
+				}
+			}
+		}
 
 		customUser := strings.TrimSpace(anyToString(cfgMap["User"]))
 		if imgCfg != nil && customUser == strings.TrimSpace(anyToString(imgCfg["User"])) {
@@ -1002,6 +1064,24 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 			spec.Privileged, _ = hostCfg["Privileged"].(bool)
 			spec.CapAdd = filterNonDefaultCapAdd(toStringSlice(hostCfg["CapAdd"]))
 			spec.ExtraHosts = toStringSlice(hostCfg["ExtraHosts"])
+			if shm, err := strconv.ParseInt(strings.TrimSpace(anyToString(hostCfg["ShmSize"])), 10, 64); err == nil && shm > 0 && shm != 67108864 {
+				spec.ShmSize = shm
+			}
+			if tmpfsMap, ok := hostCfg["Tmpfs"].(map[string]any); ok && len(tmpfsMap) > 0 {
+				tKeys := make([]string, 0, len(tmpfsMap))
+				for tk := range tmpfsMap {
+					tKeys = append(tKeys, tk)
+				}
+				sort.Strings(tKeys)
+				for _, tk := range tKeys {
+					opts := strings.TrimSpace(anyToString(tmpfsMap[tk]))
+					if opts != "" {
+						spec.Tmpfs = append(spec.Tmpfs, tk+":"+opts)
+					} else {
+						spec.Tmpfs = append(spec.Tmpfs, tk)
+					}
+				}
+			}
 		}
 
 		if imgCfg != nil {

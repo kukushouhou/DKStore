@@ -135,6 +135,8 @@ type stashedToken struct {
 
 const runtimeAdapterIdleTTL = 90 * time.Second
 
+var errRuntimeAdapterEvicted = errors.New("runtime adapter evicted during dial")
+
 type pooledRuntimeAdapter struct {
 	ad       platform.Adapter
 	refs     int
@@ -143,6 +145,7 @@ type pooledRuntimeAdapter struct {
 }
 
 type dialRuntimeCall struct {
+	gen  uint64
 	done chan struct{}
 	ent  *pooledRuntimeAdapter
 	err  error
@@ -167,6 +170,9 @@ type Registry struct {
 	rtMu          sync.Mutex
 	rtPool        map[string]*pooledRuntimeAdapter
 	rtInflight    map[string]*dialRuntimeCall
+	rtGen         map[string]uint64
+	rtClosed      bool
+	openAdapterFn func(ctx context.Context, hostID string) (platform.Adapter, *Host, error)
 	infoProbeAt   map[string]time.Time
 	bgEnabled     bool
 	bgCtx         context.Context
@@ -185,6 +191,7 @@ func NewRegistry(st *store.Store, box *secret.Box) *Registry {
 		dsmPool:       make(map[string]*pooledDSMSession),
 		rtPool:        make(map[string]*pooledRuntimeAdapter),
 		rtInflight:    make(map[string]*dialRuntimeCall),
+		rtGen:         make(map[string]uint64),
 		infoProbeAt:   make(map[string]time.Time),
 		bgRefreshing:  make(map[string]bool),
 		mirrorSyncing: make(map[string]bool),
@@ -238,8 +245,17 @@ func (r *Registry) Close() error {
 	r.rtMu.Lock()
 	cancel := r.bgCancel
 	r.bgEnabled = false
+	r.rtClosed = true
+	if r.rtGen == nil {
+		r.rtGen = make(map[string]uint64)
+	}
+	for id := range r.rtInflight {
+		r.rtGen[id]++
+		delete(r.rtInflight, id)
+	}
 	var toClose []platform.Adapter
 	for id, ent := range r.rtPool {
+		r.rtGen[id]++
 		ent.evicted = true
 		delete(r.rtPool, id)
 		if ent.refs <= 0 {
@@ -321,7 +337,12 @@ func (r *Registry) closeAllDSMSessions() {
 
 func (r *Registry) evictRuntimeAdapter(hostID string) {
 	r.rtMu.Lock()
+	if r.rtGen == nil {
+		r.rtGen = make(map[string]uint64)
+	}
+	r.rtGen[hostID]++
 	delete(r.infoProbeAt, hostID)
+	delete(r.rtInflight, hostID)
 	ent := r.rtPool[hostID]
 	var toClose platform.Adapter
 	if ent != nil {
@@ -367,6 +388,13 @@ func (r *Registry) acquireRuntimeAdapter(ctx context.Context, hostID string) (pl
 	var stale []platform.Adapter
 
 	r.rtMu.Lock()
+	if r.rtClosed {
+		r.rtMu.Unlock()
+		return nil, false, nil, context.Canceled
+	}
+	if r.rtGen == nil {
+		r.rtGen = make(map[string]uint64)
+	}
 	for id, e := range r.rtPool {
 		if e.refs <= 0 && now.Sub(e.lastUsed) > runtimeAdapterIdleTTL {
 			e.evicted = true
@@ -384,51 +412,81 @@ func (r *Registry) acquireRuntimeAdapter(ctx context.Context, hostID string) (pl
 		}
 		return ent.ad, true, rel, nil
 	}
-	if dc := r.rtInflight[hostID]; dc != nil {
+	curGen := r.rtGen[hostID]
+	if dc := r.rtInflight[hostID]; dc != nil && dc.gen == curGen {
 		r.rtMu.Unlock()
 		for _, ad := range stale {
 			_ = ad.Close()
 		}
+		stale = nil
 		select {
 		case <-dc.done:
 			if dc.err != nil {
 				return nil, false, nil, dc.err
 			}
 			r.rtMu.Lock()
+			if r.rtClosed {
+				r.rtMu.Unlock()
+				return nil, false, nil, context.Canceled
+			}
 			ent := dc.ent
-			if ent != nil && !ent.evicted {
+			if ent != nil && !ent.evicted && r.rtGen[hostID] == dc.gen {
 				ent.refs++
 				ent.lastUsed = time.Now()
 				rel := r.makeReleaseFn(hostID, ent)
 				r.rtMu.Unlock()
 				return ent.ad, true, rel, nil
 			}
-			r.rtMu.Unlock()
+			curGen = r.rtGen[hostID]
 		case <-ctx.Done():
 			return nil, false, nil, ctx.Err()
 		}
-		// 若并发拨号所得适配器已被驱逐，重新走一次新建
-		r.rtMu.Lock()
 	}
 
-	dc := &dialRuntimeCall{done: make(chan struct{})}
+	dialGen := curGen
+	dc := &dialRuntimeCall{gen: dialGen, done: make(chan struct{})}
 	r.rtInflight[hostID] = dc
+	openFn := r.openAdapterFn
 	r.rtMu.Unlock()
 	for _, ad := range stale {
 		_ = ad.Close()
 	}
+	if openFn == nil {
+		openFn = r.OpenAdapter
+	}
 
 	dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	ad, _, err := r.OpenAdapter(dialCtx, hostID)
+	ad, _, err := openFn(dialCtx, hostID)
 	cancel()
 
 	r.rtMu.Lock()
-	delete(r.rtInflight, hostID)
+	if r.rtInflight[hostID] == dc {
+		delete(r.rtInflight, hostID)
+	}
 	if err != nil {
 		dc.err = err
 		close(dc.done)
 		r.rtMu.Unlock()
 		return nil, false, nil, err
+	}
+	if r.rtClosed || r.rtGen[hostID] != dialGen {
+		evictErr := errRuntimeAdapterEvicted
+		if r.rtClosed {
+			evictErr = context.Canceled
+		}
+		dc.err = evictErr
+		close(dc.done)
+		r.rtMu.Unlock()
+		_ = ad.Close()
+		return nil, false, nil, evictErr
+	}
+
+	var replacedToClose platform.Adapter
+	if prev := r.rtPool[hostID]; prev != nil {
+		prev.evicted = true
+		if prev.refs <= 0 {
+			replacedToClose = prev.ad
+		}
 	}
 	ent := &pooledRuntimeAdapter{
 		ad:       ad,
@@ -440,6 +498,9 @@ func (r *Registry) acquireRuntimeAdapter(ctx context.Context, hostID string) (pl
 	close(dc.done)
 	rel := r.makeReleaseFn(hostID, ent)
 	r.rtMu.Unlock()
+	if replacedToClose != nil {
+		_ = replacedToClose.Close()
+	}
 	return ad, false, rel, nil
 }
 
@@ -856,7 +917,7 @@ func (r *Registry) ListRuntimeContainers(ctx context.Context, hostIDFilter strin
 				if len(apps) > 0 {
 					perHost[idx] = apps
 				}
-			} else if !errors.Is(ctx.Err(), context.Canceled) {
+			} else if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, errRuntimeAdapterEvicted) {
 				wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				r.MarkOffline(wCtx, item.ID, err)
 				wCancel()
@@ -1354,7 +1415,7 @@ func (r *Registry) ListHostMetrics(ctx context.Context, hostIDFilter string) ([]
 			defer cancel()
 			st, qErr := r.querySingleHostMetrics(hCtx, item)
 			if qErr != nil {
-				if !errors.Is(ctx.Err(), context.Canceled) {
+				if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(qErr, errRuntimeAdapterEvicted) {
 					wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 					r.MarkOffline(wCtx, item.ID, qErr)
 					wCancel()
@@ -1446,7 +1507,7 @@ func (r *Registry) RefreshHostsInfo(ctx context.Context) ([]Host, error) {
 
 			ad, wasWarm, release, err := r.acquireRuntimeAdapter(hCtx, item.ID)
 			if err != nil {
-				if !errors.Is(ctx.Err(), context.Canceled) {
+				if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, errRuntimeAdapterEvicted) {
 					wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 					r.MarkOffline(wCtx, item.ID, err)
 					wCancel()
@@ -1466,7 +1527,7 @@ func (r *Registry) RefreshHostsInfo(ctx context.Context) ([]Host, error) {
 					}
 				}
 				if pErr != nil {
-					if !errors.Is(ctx.Err(), context.Canceled) {
+					if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(pErr, errRuntimeAdapterEvicted) {
 						wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 						r.MarkOffline(wCtx, item.ID, pErr)
 						wCancel()
@@ -1842,7 +1903,7 @@ func buildSaveVerifyError(res *TestResult, lang i18n.Lang) error {
 func (r *Registry) Delete(ctx context.Context, id string) error {
 	r.evictRuntimeAdapter(id)
 	r.closeDSMSession(id)
-	return r.withTx(ctx, func(tx *sql.Tx) error {
+	err := r.withTx(ctx, func(tx *sql.Tx) error {
 		refs, err := loadRefs(ctx, tx, id)
 		if err != nil {
 			var he *i18n.HostError
@@ -1856,6 +1917,9 @@ func (r *Registry) Delete(ctx context.Context, id string) error {
 		}
 		return deleteSecrets(ctx, tx, refs.ssh, refs.dsm, refs.did)
 	})
+	r.evictRuntimeAdapter(id)
+	r.closeDSMSession(id)
+	return err
 }
 
 // TestConnection 执行分步连接诊断（按 lang 返回中/英诊断步骤），不会保存主机。

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Alert,
   AutoComplete,
   Button,
   Checkbox,
@@ -33,22 +34,27 @@ import { api, showApiError } from '../api/client'
 import { useI18n } from '../i18n'
 import { HostFolderPickerModal } from './ComposeSaveLocationBar'
 import {
+  buildDockerRunCommand,
   cloneEditableConfig,
   diffConfigLists,
   expandComposeValue,
   extractSingleVarBinding,
   generateRandomHexSecret,
+  getVolumeAccessMode,
   isBindMountPath,
+  isDsmStandaloneUnsupportedBindPath,
   isSensitiveVarName,
   isValidResolvedPortSpec,
   mergeDotEnvText,
   normalizeNetMode,
   normalizeRestart,
   parseDotEnvText,
+  patchComposeServiceInYaml,
   removeDotEnvKey,
   resolveCheckBindPath,
   restoreServiceChangedValues,
   scanComposeTemplateVars,
+  setVolumeAccessModePreservingFlags,
   validatePortRow,
   validateVolumeRow,
   type DiffChangedItem,
@@ -60,6 +66,8 @@ export interface ConfigVisualEditorProps {
   scene?: 'create' | 'update'
   hostId?: string
   hostName?: string
+  dsmStandaloneRestricted?: boolean
+  onSwitchToCompose?: () => void
   excludeAppKey?: string
   serviceStates?: Record<string, string>
   defaultServiceRunning?: boolean
@@ -170,6 +178,8 @@ export default function ConfigVisualEditor({
   scene = 'update',
   hostId,
   hostName,
+  dsmStandaloneRestricted = false,
+  onSwitchToCompose,
   excludeAppKey,
   serviceStates,
   defaultServiceRunning,
@@ -210,6 +220,10 @@ export default function ConfigVisualEditor({
   const [specialFolderPicker, setSpecialFolderPicker] = useState<'dotenv' | 'envfile' | null>(null)
   const [uploadingKey, setUploadingKey] = useState<string | null>(null)
   const [hoveredTrashKey, setHoveredTrashKey] = useState<string | null>(null)
+  const [focusedBoundDraft, setFocusedBoundDraft] = useState<{
+    fieldKey: string
+    value: string
+  } | null>(null)
 
   const dotEnvUploadInputRef = useRef<HTMLInputElement | null>(null)
   const envFileUploadInputRef = useRef<HTMLInputElement | null>(null)
@@ -307,14 +321,14 @@ export default function ConfigVisualEditor({
     [envQuery.data?.suggestedDirs],
   )
 
-  // 可视化卡片本地草稿层：保留刚点击「+ 添加」但尚未填全写入 YAML 的空白/半填行；外部直接改 YAML 文本或一键重置时自动清空以重新从代码解析
+  // 可视化卡片本地草稿层：保留刚点击「+ 添加」但尚未填全写入 YAML 的空白/半填行；外部直接改 YAML/命令或重选版本时自动清空以同步外部最新文本
   const [visualDrafts, setVisualDrafts] = useState<Record<string, EditableServiceConfig>>({})
-  const internalEditFlagRef = useRef(false)
+  const lastEmittedTextRef = useRef<string>(textValue)
   useEffect(() => {
-    if (internalEditFlagRef.current) {
-      internalEditFlagRef.current = false
+    if (textValue === lastEmittedTextRef.current) {
       return
     }
+    lastEmittedTextRef.current = textValue
     setVisualDrafts({})
     setVolKindOverrides({})
   }, [textValue])
@@ -453,6 +467,7 @@ export default function ConfigVisualEditor({
     if (isUpdateScene && allCandidatePorts.length === 0 && !needOccupiedPoolForRandom) {
       return
     }
+    let cancelled = false
     const timer = window.setTimeout(async () => {
       try {
         const excludeNameList = isUpdateScene
@@ -469,6 +484,7 @@ export default function ConfigVisualEditor({
           excludeAppKey,
           excludeNames: excludeNameList,
         })
+        if (cancelled) return
         setPortOccupiedMap(res.occupied ?? {})
         setAllOccupiedTcp(res.allOccupiedTcp ?? [])
         setAllOccupiedUdp(res.allOccupiedUdp ?? [])
@@ -476,7 +492,10 @@ export default function ConfigVisualEditor({
         // 网络抖动时静默保留上次检测结果
       }
     }, 260)
-    return () => window.clearTimeout(timer)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [
     allCandidatePorts,
     excludeAppKey,
@@ -508,14 +527,26 @@ export default function ConfigVisualEditor({
   }, [composeBaseDir, effectiveConfigs, envMap, mode, volKindOverrides])
 
   const bindPathsSig = allBindPaths.join('|')
+  const dirCheckSeqRef = useRef(0)
+
+  useEffect(() => {
+    dirCheckSeqRef.current += 1
+    setDirExistsMap({})
+  }, [hostId])
 
   const refreshDirCheck = useCallback(
     async (paths: string[]) => {
       if (!hostId || paths.length === 0) return
+      const seq = ++dirCheckSeqRef.current
       try {
         const res = await api.checkHostDirs(hostId, paths)
+        if (seq !== dirCheckSeqRef.current) return
         setDirExistsMap((prev) => {
           const next = { ...prev }
+          const returned = new Set((res.items ?? []).map((it) => it.path))
+          for (const p of paths) {
+            if (!returned.has(p)) delete next[p]
+          }
           for (const it of res.items ?? []) {
             next[it.path] = it.exists
           }
@@ -536,11 +567,70 @@ export default function ConfigVisualEditor({
     return () => window.clearTimeout(timer)
   }, [allBindPaths, bindPathsSig, hostId, refreshDirCheck])
 
+  const isDsmRestrictedCmd = Boolean(dsmStandaloneRestricted && mode === 'cmd')
+  const suggestedDirPaths = useMemo(() => suggestedDirs.map((d) => d.path), [suggestedDirs])
+
+  const dsmUnsupportedState = useMemo(() => {
+    const emptyMap = new Map<number, 'named_volume' | 'system_bind'>()
+    if (!isDsmRestrictedCmd || !activeSvc) {
+      return {
+        totalCount: 0,
+        userUnsupported: false,
+        cliFlagsUnsupported: false,
+        cliFlags: [] as string[],
+        volRowReasons: emptyMap,
+        devCount: 0,
+      }
+    }
+    const userUnsupported = activeSvc.user.trim() !== ''
+    const cliFlags: string[] = []
+    if (activeSvc.capAdd.some((c) => Boolean(c.trim()))) cliFlags.push('--cap-add')
+    if (activeSvc.hostname.trim() !== '') cliFlags.push('--hostname')
+    if (activeSvc.extraHosts.some((h) => Boolean(h.trim()))) cliFlags.push('--add-host')
+    for (const ef of activeSvc.extraFlags) {
+      const tok = ef.trim().split(/\s+/)[0]
+      if (tok && !cliFlags.includes(tok)) {
+        cliFlags.push(tok)
+      }
+    }
+    const cliFlagsUnsupported = cliFlags.length > 0
+
+    const volRowReasons = new Map<number, 'named_volume' | 'system_bind'>()
+    activeSvc.volumes.forEach((v, idx) => {
+      const rowKey = `${activeSvc.name}:${idx}`
+      const hpTrim = v.hostPath.trim()
+      const inferredKind: 'bind' | 'volume' =
+        hpTrim === '' ? 'bind' : isBindMountPath(hpTrim) ? 'bind' : 'volume'
+      const curKind = volKindOverrides[rowKey] ?? inferredKind
+      if (curKind === 'volume') {
+        volRowReasons.set(idx, 'named_volume')
+      } else if (hpTrim && isDsmStandaloneUnsupportedBindPath(hpTrim, suggestedDirPaths)) {
+        volRowReasons.set(idx, 'system_bind')
+      }
+    })
+
+    const devCount = activeSvc.devices.length
+    const totalCount =
+      (userUnsupported ? 1 : 0) +
+      (cliFlagsUnsupported ? 1 : 0) +
+      volRowReasons.size +
+      devCount
+    return {
+      totalCount,
+      userUnsupported,
+      cliFlagsUnsupported,
+      cliFlags,
+      volRowReasons,
+      devCount,
+    }
+  }, [activeSvc, isDsmRestrictedCmd, suggestedDirPaths, volKindOverrides])
+
   // 表单内重复端口检测、未解析/非法端口拦截、必填变量缺失拦截与总阻断项统计
   const validationState = useMemo(() => {
     let portConflicts = 0
     let missingDirs = 0
     const missingReqCount = hasDotEnvSupport ? missingRequiredVars.length : 0
+    const dsmUnsupportedCount = dsmUnsupportedState.totalCount
     const portFreq = new Map<string, number>()
 
     for (const s of effectiveConfigs) {
@@ -575,6 +665,9 @@ export default function ConfigVisualEditor({
         }
       }
       s.volumes.forEach((v, idx) => {
+        if (isDsmRestrictedCmd && dsmUnsupportedState.volRowReasons.has(idx)) {
+          return
+        }
         const rowKey = `${s.name}:${idx}`
         const check = validateVolumeRow(v, {
           mode,
@@ -591,18 +684,28 @@ export default function ConfigVisualEditor({
     }
 
     let summary = ''
-    if (missingReqCount === 0 && portConflicts > 0 && missingDirs > 0) {
+    if (
+      dsmUnsupportedCount > 0 &&
+      missingReqCount === 0 &&
+      portConflicts === 0 &&
+      missingDirs === 0
+    ) {
+      summary = t.configEditor.dsmBlockerSummaryFmt.replace('{n}', String(dsmUnsupportedCount))
+    } else if (dsmUnsupportedCount === 0 && missingReqCount === 0 && portConflicts > 0 && missingDirs > 0) {
       summary = t.configEditor.blockerSummaryPortsAndDirs
         .replace('{p}', String(portConflicts))
         .replace('{d}', String(missingDirs))
-    } else if (missingReqCount === 0 && portConflicts > 0) {
+    } else if (dsmUnsupportedCount === 0 && missingReqCount === 0 && portConflicts > 0) {
       summary = t.configEditor.blockerSummaryPortsOnly.replace('{p}', String(portConflicts))
-    } else if (missingReqCount === 0 && missingDirs > 0) {
+    } else if (dsmUnsupportedCount === 0 && missingReqCount === 0 && missingDirs > 0) {
       summary = t.configEditor.blockerSummaryDirsOnly.replace('{d}', String(missingDirs))
-    } else if (missingReqCount > 0 && portConflicts === 0 && missingDirs === 0) {
+    } else if (dsmUnsupportedCount === 0 && missingReqCount > 0 && portConflicts === 0 && missingDirs === 0) {
       summary = t.configEditor.blockerSummaryReqVars.replace('{r}', String(missingReqCount))
-    } else if (missingReqCount > 0 || portConflicts > 0 || missingDirs > 0) {
+    } else if (dsmUnsupportedCount > 0 || missingReqCount > 0 || portConflicts > 0 || missingDirs > 0) {
       const parts: string[] = []
+      if (dsmUnsupportedCount > 0) {
+        parts.push(t.configEditor.dsmUnsupportedBadgeFmt.replace('{n}', String(dsmUnsupportedCount)))
+      }
       if (missingReqCount > 0) {
         parts.push(t.configEditor.blockerPartReqVars.replace('{n}', String(missingReqCount)))
       }
@@ -619,12 +722,17 @@ export default function ConfigVisualEditor({
       missingReqCount,
       portConflicts,
       missingDirs,
+      dsmUnsupportedCount,
       portFreq,
-      hasBlockers: missingReqCount > 0 || portConflicts > 0 || missingDirs > 0,
+      hasBlockers:
+        dsmUnsupportedCount > 0 || missingReqCount > 0 || portConflicts > 0 || missingDirs > 0,
       summary,
     }
   }, [
     composeBaseDir,
+    dsmUnsupportedState.totalCount,
+    dsmUnsupportedState.volRowReasons,
+    isDsmRestrictedCmd,
     locale,
     dirExistsMap,
     effectiveConfigs,
@@ -649,13 +757,21 @@ export default function ConfigVisualEditor({
     }
   }, [onValidationChange, validationState.hasBlockers, validationState.summary])
 
+  const emitServiceChange = (svcName: string, draft: EditableServiceConfig) => {
+    const predicted =
+      mode === 'yaml'
+        ? patchComposeServiceInYaml(textValue, svcName, draft)
+        : buildDockerRunCommand(draft)
+    lastEmittedTextRef.current = predicted
+    setVisualDrafts((prev) => ({ ...prev, [svcName]: draft }))
+    onChangeService(svcName, draft)
+  }
+
   const updateActiveSvc = (updater: (draft: EditableServiceConfig) => void) => {
     if (!activeSvc) return
     const draft = cloneEditableConfig(activeSvc)
     updater(draft)
-    internalEditFlagRef.current = true
-    setVisualDrafts((prev) => ({ ...prev, [activeSvc.name]: draft }))
-    onChangeService(activeSvc.name, draft)
+    emitServiceChange(activeSvc.name, draft)
   }
 
   const handleRestorePersonalizedAll = () => {
@@ -687,9 +803,7 @@ export default function ConfigVisualEditor({
         return copy
       })
     }
-    internalEditFlagRef.current = true
-    setVisualDrafts((prev) => ({ ...prev, [activeSvc.name]: nextSvc }))
-    onChangeService(activeSvc.name, nextSvc)
+    emitServiceChange(activeSvc.name, nextSvc)
   }
 
   const handleRestoreSingleDiffItem = (it: DiffChangedItem) => {
@@ -766,9 +880,7 @@ export default function ConfigVisualEditor({
         break
       }
     }
-    internalEditFlagRef.current = true
-    setVisualDrafts((prev) => ({ ...prev, [targetCur.name]: draft }))
-    onChangeService(targetCur.name, draft)
+    emitServiceChange(targetCur.name, draft)
   }
 
   function xOrHost(cd: { hostPath: string; containerPath: string }) {
@@ -1393,6 +1505,25 @@ export default function ConfigVisualEditor({
 
   return (
     <Flex vertical gap={12}>
+      {dsmUnsupportedState.totalCount > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          title={t.configEditor.dsmUnsupportedAlertTitle.replace(
+            '{n}',
+            String(dsmUnsupportedState.totalCount),
+          )}
+          description={t.configEditor.dsmUnsupportedAlertDesc}
+          action={
+            onSwitchToCompose ? (
+              <Button type="primary" size="small" onClick={onSwitchToCompose}>
+                {t.configEditor.dsmSwitchToComposeBtn}
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
+
       {/* 顶栏：新建态折叠代码开关 + 启动复选框；更新态 [当前配置 | 对比旧配置] + 恢复个性化配置 */}
       <Flex wrap="wrap" align="center" justify="space-between" gap={8} style={{ minHeight: 24 }}>
         <Flex align="center" gap={12} wrap="wrap">
@@ -1561,7 +1692,7 @@ export default function ConfigVisualEditor({
       />
 
       {/* 代码编辑框或双栏对比视图 */}
-      {(isUpdateScene || createTextExpanded) && (
+      {(isUpdateScene || createTextExpanded || dsmUnsupportedState.cliFlagsUnsupported) && (
         <>
           {isUpdateScene && updateCodeTab === 'diff' && lineDiff ? (
             <Row gutter={8}>
@@ -1662,21 +1793,41 @@ export default function ConfigVisualEditor({
               </Col>
             </Row>
           ) : (
-            <Input.TextArea
-              rows={isUpdateScene ? 6 : 5}
-              spellCheck={false}
-              value={textValue}
-              onChange={(e) => {
-                setVisualDrafts({})
-                setVolKindOverrides({})
-                onChangeText(e.target.value)
-              }}
-              style={{
-                fontFamily: token.fontFamilyCode,
-                fontSize: 12.5,
-                lineHeight: 1.55,
-              }}
-            />
+            <div>
+              <Input.TextArea
+                rows={isUpdateScene ? 6 : 5}
+                spellCheck={false}
+                status={dsmUnsupportedState.cliFlagsUnsupported ? 'error' : undefined}
+                value={textValue}
+                onChange={(e) => {
+                  const val = e.target.value
+                  lastEmittedTextRef.current = val
+                  setVisualDrafts({})
+                  setVolKindOverrides({})
+                  onChangeText(val)
+                }}
+                style={{
+                  fontFamily: token.fontFamilyCode,
+                  fontSize: 12.5,
+                  lineHeight: 1.55,
+                }}
+              />
+              {dsmUnsupportedState.cliFlagsUnsupported && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    fontSize: 12,
+                    color: token.colorError,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  {t.configEditor.dsmUnsupportedCliFlagsMsg.replace(
+                    '{flags}',
+                    dsmUnsupportedState.cliFlags.join(', '),
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </>
       )}
@@ -2153,16 +2304,28 @@ export default function ConfigVisualEditor({
                     className="dk-cve-rt-label"
                     style={{
                       fontSize: 12.5,
-                      color: token.colorTextSecondary,
+                      color: dsmUnsupportedState.userUnsupported
+                        ? token.colorError
+                        : token.colorTextSecondary,
                       display: 'inline-flex',
                       alignItems: 'center',
                     }}
                   >
                     <span>{t.configEditor.userLabel}</span>
                     {renderHelpIcon(t.configEditor.helpUserTitle, t.configEditor.helpUserItems)}
+                    {dsmUnsupportedState.userUnsupported && (
+                      <Tag
+                        color="error"
+                        variant="filled"
+                        style={{ marginInlineStart: 4, marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', paddingInline: 5 }}
+                      >
+                        {t.configEditor.dsmUnsupportedSingleBadge}
+                      </Tag>
+                    )}
                   </span>
                   <Flex gap={6} style={{ flex: 1, minWidth: 0 }}>
                     <Select
+                      status={dsmUnsupportedState.userUnsupported ? 'error' : undefined}
                       style={{ flex: isCustomUserActive ? '0 0 156px' : 1, minWidth: 0 }}
                       value={userSelectValue}
                       options={[
@@ -2194,6 +2357,7 @@ export default function ConfigVisualEditor({
                     />
                     {isCustomUserActive && (
                       <Input
+                        status={dsmUnsupportedState.userUnsupported ? 'error' : undefined}
                         value={activeSvc.user}
                         placeholder={t.configEditor.userPlaceholder}
                         style={{
@@ -2201,7 +2365,9 @@ export default function ConfigVisualEditor({
                           minWidth: 96,
                           fontFamily: token.fontFamilyCode,
                           fontSize: 12.5,
-                          ...modifiedInputStyle(userChanged),
+                          ...(!dsmUnsupportedState.userUnsupported
+                            ? modifiedInputStyle(userChanged)
+                            : {}),
                         }}
                         onChange={(e) =>
                           updateActiveSvc((d) => {
@@ -2212,6 +2378,14 @@ export default function ConfigVisualEditor({
                     )}
                   </Flex>
                 </div>
+                {dsmUnsupportedState.userUnsupported && (
+                  <div
+                    className="dk-cve-rt-old-indent"
+                    style={{ marginTop: 4, fontSize: 12, color: token.colorError, lineHeight: 1.45 }}
+                  >
+                    {t.configEditor.dsmUnsupportedUserMsg}
+                  </div>
+                )}
                 {userChanged && (
                   <div className="dk-cve-rt-old-indent">
                     {renderOldHintBar(
@@ -2384,10 +2558,20 @@ export default function ConfigVisualEditor({
                             selfRunningPorts: origRunningPortSet,
                           })
                           const resolvedHp = portCheck.resolvedHp
-                          const displayHp = boundPortVar ? resolvedHp : p.hostPort
+                          const hpDraftKey = `port-hp:${activeSvc.name}:${idx}`
+                          const displayHp = boundPortVar
+                            ? focusedBoundDraft?.fieldKey === hpDraftKey
+                              ? focusedBoundDraft.value
+                              : resolvedHp
+                            : p.hostPort
                           const resolvedCp =
                             mode === 'yaml' ? portCheck.resolvedCp : p.containerPort
-                          const displayCp = boundCpVar ? resolvedCp : p.containerPort
+                          const cpDraftKey = `port-cp:${activeSvc.name}:${idx}`
+                          const displayCp = boundCpVar
+                            ? focusedBoundDraft?.fieldKey === cpDraftKey
+                              ? focusedBoundDraft.value
+                              : resolvedCp
+                            : p.containerPort
                           const proto = (p.protocol || 'tcp').toLowerCase()
                           const pk = `${rawCp}/${proto}`
                           const isUnresolved = portCheck.isUnresolved
@@ -2511,9 +2695,15 @@ export default function ConfigVisualEditor({
                                       ) : null}
                                     </Space>
                                   }
+                                  onBlur={() => {
+                                    setFocusedBoundDraft((cur) =>
+                                      cur?.fieldKey === hpDraftKey ? null : cur,
+                                    )
+                                  }}
                                   onChange={(e) => {
                                     const nextVal = e.target.value
                                     if (boundPortVar) {
+                                      setFocusedBoundDraft({ fieldKey: hpDraftKey, value: nextVal })
                                       updateDotEnvVar(boundPortVar.name, nextVal)
                                       return
                                     }
@@ -2565,9 +2755,15 @@ export default function ConfigVisualEditor({
                                       </Tooltip>
                                     ) : undefined
                                   }
+                                  onBlur={() => {
+                                    setFocusedBoundDraft((cur) =>
+                                      cur?.fieldKey === cpDraftKey ? null : cur,
+                                    )
+                                  }}
                                   onChange={(e) => {
                                     const nextVal = e.target.value
                                     if (boundCpVar) {
+                                      setFocusedBoundDraft({ fieldKey: cpDraftKey, value: nextVal })
                                       updateDotEnvVar(boundCpVar.name, nextVal)
                                       return
                                     }
@@ -2671,7 +2867,15 @@ export default function ConfigVisualEditor({
             </div>
 
             {/* 2.2 目录挂载 (-v)：大宽屏四宫格宽敞单行；中宽自动独占通栏；窄屏内部子容器自动双行 */}
-            <div className="dk-cve-card-vols dk-vol-card-inner" style={cardShellStyle}>
+            <div
+              className="dk-cve-card-vols dk-vol-card-inner"
+              style={{
+                ...cardShellStyle,
+                ...(dsmUnsupportedState.volRowReasons.size > 0
+                  ? { borderColor: token.colorErrorBorder }
+                  : {}),
+              }}
+            >
               <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
                 <Flex align="center" gap={6} style={{ minWidth: 0 }}>
                   <Typography.Text strong style={toolbarTitleStyle}>
@@ -2681,19 +2885,32 @@ export default function ConfigVisualEditor({
                     t.configEditor.helpVolTitle,
                     t.configEditor.helpVolItems,
                   )}
-                  {activeSvc.volumes.length > 0 && (
+                  {dsmUnsupportedState.volRowReasons.size > 0 ? (
                     <Tag
                       variant="filled"
-                      color={activeVolErrorsCount > 0 ? 'error' : 'success'}
+                      color="error"
                       style={{ margin: 0, fontSize: 11, lineHeight: '18px', paddingInline: 6 }}
                     >
-                      {activeVolErrorsCount > 0
-                        ? t.configEditor.badgeVolNotReady.replace(
-                            '{n}',
-                            String(activeVolErrorsCount),
-                          )
-                        : t.configEditor.badgeVolOk}
+                      {t.configEditor.dsmUnsupportedBadgeFmt.replace(
+                        '{n}',
+                        String(dsmUnsupportedState.volRowReasons.size),
+                      )}
                     </Tag>
+                  ) : (
+                    activeSvc.volumes.length > 0 && (
+                      <Tag
+                        variant="filled"
+                        color={activeVolErrorsCount > 0 ? 'error' : 'success'}
+                        style={{ margin: 0, fontSize: 11, lineHeight: '18px', paddingInline: 6 }}
+                      >
+                        {activeVolErrorsCount > 0
+                          ? t.configEditor.badgeVolNotReady.replace(
+                              '{n}',
+                              String(activeVolErrorsCount),
+                            )
+                          : t.configEditor.badgeVolOk}
+                      </Tag>
+                    )
                   )}
                 </Flex>
                 <Space size={6} wrap style={{ flexShrink: 0 }}>
@@ -2765,8 +2982,10 @@ export default function ConfigVisualEditor({
                       })
                       const curKind = volCheck.kind
                       const resolvedBindPath = volCheck.resolvedBindPath
-                      const isMissingDir = volCheck.isMissingDir
-                      const isInvalidHostPath = volCheck.isInvalidHostPath
+                      const dsmVolUnsupportedReason = dsmUnsupportedState.volRowReasons.get(idx)
+                      const isMissingDir = !dsmVolUnsupportedReason && volCheck.isMissingDir
+                      const isInvalidHostPath =
+                        !dsmVolUnsupportedReason && volCheck.isInvalidHostPath
                       const isInvalidContainerPath = volCheck.isInvalidContainerPath
 
                       const origVol = origActiveSvc?.volumes.find(
@@ -2782,6 +3001,9 @@ export default function ConfigVisualEditor({
                           <div className="dk-vol-row-line">
                             <Select
                               className="dk-vol-cell-kind"
+                              status={
+                                dsmVolUnsupportedReason === 'named_volume' ? 'error' : undefined
+                              }
                               value={curKind}
                               options={[
                                 { value: 'bind', label: t.configEditor.volTypeBind },
@@ -2811,14 +3033,18 @@ export default function ConfigVisualEditor({
                             {curKind === 'bind' ? (
                               <Input
                                 className="dk-vol-cell-host"
-                                status={isMissingDir || isInvalidHostPath ? 'error' : undefined}
+                                status={
+                                  dsmVolUnsupportedReason || isMissingDir || isInvalidHostPath
+                                    ? 'error'
+                                    : undefined
+                                }
                                 value={v.hostPath}
                                 title={v.hostPath || undefined}
                                 placeholder={t.configEditor.volHostPh}
                                 style={{
                                   fontFamily: token.fontFamilyCode,
                                   fontSize: 12.5,
-                                  ...(!isMissingDir && !isInvalidHostPath
+                                  ...(!dsmVolUnsupportedReason && !isMissingDir && !isInvalidHostPath
                                     ? modifiedInputStyle(isChanged)
                                     : {}),
                                 }}
@@ -2862,7 +3088,9 @@ export default function ConfigVisualEditor({
                             ) : (
                               <AutoComplete
                                 className="dk-vol-cell-host"
-                                status={isInvalidHostPath ? 'error' : undefined}
+                                status={
+                                  dsmVolUnsupportedReason || isInvalidHostPath ? 'error' : undefined
+                                }
                                 value={v.hostPath}
                                 placeholder={t.configEditor.volNamePh}
                                 options={hostVolumes.map((vn) => ({ value: vn, label: vn }))}
@@ -2909,14 +3137,17 @@ export default function ConfigVisualEditor({
 
                             <Select
                               className="dk-vol-cell-mode"
-                              value={v.mode?.toLowerCase() === 'ro' ? 'ro' : 'rw'}
+                              value={getVolumeAccessMode(v.mode)}
                               options={[
                                 { value: 'rw', label: t.configEditor.volPermRw },
                                 { value: 'ro', label: t.configEditor.volPermRo },
                               ]}
-                              onChange={(val) =>
+                              onChange={(val: 'rw' | 'ro') =>
                                 updateActiveSvc((d) => {
-                                  d.volumes[idx].mode = val
+                                  d.volumes[idx].mode = setVolumeAccessModePreservingFlags(
+                                    d.volumes[idx].mode,
+                                    val,
+                                  )
                                 })
                               }
                             />
@@ -2948,7 +3179,22 @@ export default function ConfigVisualEditor({
                             )}
                           </div>
 
-                          {(isInvalidContainerPath || isInvalidHostPath) && (
+                          {dsmVolUnsupportedReason && (
+                            <div
+                              style={{
+                                marginTop: 4,
+                                fontSize: 12,
+                                color: token.colorError,
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {dsmVolUnsupportedReason === 'named_volume'
+                                ? t.configEditor.dsmUnsupportedNamedVolMsg
+                                : t.configEditor.dsmUnsupportedSystemBindMsg}
+                            </div>
+                          )}
+
+                          {!dsmVolUnsupportedReason && (isInvalidContainerPath || isInvalidHostPath) && (
                             <div
                               style={{
                                 marginTop: 4,
@@ -3177,7 +3423,12 @@ export default function ConfigVisualEditor({
                         mode === 'yaml' && env.value.includes('$')
                           ? expandComposeValue(env.value, envMap).value
                           : env.value
-                      const displayEnvVal = boundEnvVar ? expandedEnv : env.value
+                      const envDraftKey = `env:${activeSvc.name}:${idx}`
+                      const displayEnvVal = boundEnvVar
+                        ? focusedBoundDraft?.fieldKey === envDraftKey
+                          ? focusedBoundDraft.value
+                          : expandedEnv
+                        : env.value
                       const isBoundMissingReq = Boolean(
                         boundEnvVar &&
                           (boundEnvVar.op === ':?' || boundEnvVar.op === '?') &&
@@ -3258,9 +3509,15 @@ export default function ConfigVisualEditor({
                                 fontSize: 12.5,
                                 ...(!isBoundMissingReq ? modifiedInputStyle(isChanged) : {}),
                               }}
+                              onBlur={() => {
+                                setFocusedBoundDraft((cur) =>
+                                  cur?.fieldKey === envDraftKey ? null : cur,
+                                )
+                              }}
                               onChange={(e) => {
                                 const nextVal = e.target.value
                                 if (boundEnvVar) {
+                                  setFocusedBoundDraft({ fieldKey: envDraftKey, value: nextVal })
                                   updateDotEnvVar(boundEnvVar.name, nextVal)
                                   return
                                 }
@@ -3323,7 +3580,15 @@ export default function ConfigVisualEditor({
             </div>
 
             {/* 2.4 硬件直通 (--device) */}
-            <div className="dk-cve-card-devs" style={cardShellStyle}>
+            <div
+              className="dk-cve-card-devs"
+              style={{
+                ...cardShellStyle,
+                ...(dsmUnsupportedState.devCount > 0
+                  ? { borderColor: token.colorErrorBorder }
+                  : {}),
+              }}
+            >
               <Flex justify="space-between" align="center" gap={8} style={cardHeaderStyle}>
                 <Flex align="center" gap={6}>
                   <Typography.Text strong style={toolbarTitleStyle}>
@@ -3333,6 +3598,18 @@ export default function ConfigVisualEditor({
                     t.configEditor.helpDevTitle,
                     undefined,
                     t.configEditor.helpDevDesc,
+                  )}
+                  {dsmUnsupportedState.devCount > 0 && (
+                    <Tag
+                      variant="filled"
+                      color="error"
+                      style={{ margin: 0, fontSize: 11, lineHeight: '18px', paddingInline: 6 }}
+                    >
+                      {t.configEditor.dsmUnsupportedBadgeFmt.replace(
+                        '{n}',
+                        String(dsmUnsupportedState.devCount),
+                      )}
+                    </Tag>
                   )}
                 </Flex>
                 <Space size={8}>
@@ -3388,6 +3665,7 @@ export default function ConfigVisualEditor({
                         <div key={`dev-${idx}`}>
                           <Flex align="center" gap={6}>
                             <Input
+                              status={dsmUnsupportedState.devCount > 0 ? 'error' : undefined}
                               value={dev.hostPath}
                               placeholder={t.configEditor.devHostPh}
                               style={{
@@ -3395,7 +3673,9 @@ export default function ConfigVisualEditor({
                                 minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
                                 fontSize: 12.5,
-                                ...modifiedInputStyle(isChanged),
+                                ...(dsmUnsupportedState.devCount === 0
+                                  ? modifiedInputStyle(isChanged)
+                                  : {}),
                               }}
                               onChange={(e) =>
                                 updateActiveSvc((d) => {
@@ -3418,6 +3698,7 @@ export default function ConfigVisualEditor({
                               :
                             </Typography.Text>
                             <Input
+                              status={dsmUnsupportedState.devCount > 0 ? 'error' : undefined}
                               value={dev.containerPath}
                               placeholder={t.configEditor.devCtrPh}
                               style={{
@@ -3438,6 +3719,19 @@ export default function ConfigVisualEditor({
                               }),
                             )}
                           </Flex>
+
+                          {dsmUnsupportedState.devCount > 0 && (
+                            <div
+                              style={{
+                                marginTop: 4,
+                                fontSize: 12,
+                                color: token.colorError,
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {t.configEditor.dsmUnsupportedDeviceMsg}
+                            </div>
+                          )}
 
                           {isChanged &&
                             origDev &&

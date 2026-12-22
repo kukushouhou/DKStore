@@ -249,7 +249,7 @@ func parseInspectDaemonConfigOutput(raw string) (*HostDaemonConfigState, error) 
 
 func appendAtomicHeredocWrite(sb *strings.Builder, hostRoot, posixPath string, content []byte) {
 	fullPath := hostRoot + posixPath
-	tmpPath := fullPath + ".dkstore.tmp"
+	tmpPath := randomAtomicTmpPath(fullPath)
 	dir := posixParentDir(fullPath)
 	if dir != "" && dir != "." && dir != "/" {
 		sb.WriteString("mkdir -p -- " + shellQuote(dir) + "\n")
@@ -261,7 +261,7 @@ func appendAtomicHeredocWrite(sb *strings.Builder, hostRoot, posixPath string, c
 		text += "\n"
 	}
 	sb.WriteString(fmt.Sprintf("cat <<'%s' > %s\n%s%s\n", heredocApplyContent, shellQuote(tmpPath), text, heredocApplyContent))
-	sb.WriteString(fmt.Sprintf("mv -f -- %s %s\n", shellQuote(tmpPath), shellQuote(fullPath)))
+	sb.WriteString(fmt.Sprintf("mv -f -- %s %s || { rm -f -- %s; exit 1; }\n", shellQuote(tmpPath), shellQuote(fullPath), shellQuote(tmpPath)))
 }
 
 func buildApplyDaemonConfigScript(hostRoot string, plan ApplyDaemonMirrorPlan) string {

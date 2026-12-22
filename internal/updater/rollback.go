@@ -16,13 +16,14 @@ import (
 
 // RollbackVerifyResult 是 GET /api/v1/updates/{id}/rollback-check 的返回体。
 type RollbackVerifyResult struct {
-	Eligible    bool   `json:"eligible"`
-	RollbackRef string `json:"rollbackRef,omitempty"`
-	OldVersion  string `json:"oldVersion,omitempty"`
-	OldDigest   string `json:"oldDigest,omitempty"`
-	ReasonCode  string `json:"reasonCode,omitempty"`
-	ReasonText  string `json:"reasonText,omitempty"`
-	DataWarning string `json:"dataWarning,omitempty"`
+	Eligible      bool   `json:"eligible"`
+	RollbackRef   string `json:"rollbackRef,omitempty"`
+	OldVersion    string `json:"oldVersion,omitempty"`
+	OldDigest     string `json:"oldDigest,omitempty"`
+	UseLocalImage bool   `json:"useLocalImage,omitempty"`
+	ReasonCode    string `json:"reasonCode,omitempty"`
+	ReasonText    string `json:"reasonText,omitempty"`
+	DataWarning   string `json:"dataWarning,omitempty"`
 }
 
 // ListJobs 查询更新与回退任务历史（按语言本地化错误消息与回退原因，立项文档 §8.1）。
@@ -261,9 +262,31 @@ func (s *Service) VerifyRollback(ctx context.Context, jobID string, lang i18n.La
 		}, nil
 	}
 
-	// 查询主机平台架构（审计 L12：未记录平台时不盲目默认 linux/amd64，若服务未存则回退查询宿主探针架构）
+	// 检查目标服务是否已被标记卸载删除（gone_at IS NOT NULL 时拒绝回退）
 	var plat string
-	_ = s.st.DB.QueryRowContext(ctx, `SELECT COALESCE(platform,'') FROM service WHERE key=?`, j.ServiceKey).Scan(&plat)
+	var svcGone, appGone sql.NullInt64
+	svcErr := s.st.DB.QueryRowContext(ctx, `
+		SELECT COALESCE(s.platform,''), s.gone_at, a.gone_at
+		FROM service s
+		LEFT JOIN app a ON s.app_key = a.key
+		WHERE s.key=?`, j.ServiceKey).Scan(&plat, &svcGone, &appGone)
+	isGone := svcErr == nil && (svcGone.Valid || appGone.Valid)
+	if errors.Is(svcErr, sql.ErrNoRows) && j.AppKey != "" {
+		if s.st.DB.QueryRowContext(ctx, `SELECT gone_at FROM app WHERE key=?`, j.AppKey).Scan(&appGone) == nil && appGone.Valid {
+			isGone = true
+		}
+	}
+	if isGone {
+		msg := "该容器已被删除，无法回退"
+		if lang == i18n.EnUS {
+			msg = "This container has been deleted and cannot be rolled back."
+		}
+		return &RollbackVerifyResult{
+			Eligible:   false,
+			ReasonCode: "service_deleted",
+			ReasonText: msg,
+		}, nil
+	}
 	if plat == "" && j.HostID != "" {
 		var infoJSON string
 		if s.st.DB.QueryRowContext(ctx, `SELECT COALESCE(info_json,'') FROM host WHERE id=?`, j.HostID).Scan(&infoJSON) == nil && infoJSON != "" {
@@ -365,11 +388,12 @@ func (s *Service) VerifyRollback(ctx context.Context, jobID string, lang i18n.La
 	}
 
 	return &RollbackVerifyResult{
-		Eligible:    true,
-		RollbackRef: verifiedRollbackRef,
-		OldVersion:  j.OldVersion,
-		OldDigest:   j.OldRepoDigest,
-		DataWarning: warn,
+		Eligible:      true,
+		RollbackRef:   verifiedRollbackRef,
+		OldVersion:    j.OldVersion,
+		OldDigest:     j.OldRepoDigest,
+		UseLocalImage: localMatches && !remoteMatches,
+		DataWarning:   warn,
 	}, nil
 }
 
@@ -389,11 +413,11 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 
 	// 审计 M4：在同一次 s.mu.Lock() 内检查并占位写入 activeJobs
 	s.mu.Lock()
-	if active, ok := s.activeJobs[orig.ServiceKey]; ok && (active.Status == "running" || active.Status == "queued") {
+	if active, ok := s.findActiveJobLocked(orig.ServiceKey, orig.AppKey); ok {
 		s.mu.Unlock()
 		return &active, nil
 	}
-	s.activeJobs[orig.ServiceKey] = Job{ServiceKey: orig.ServiceKey, Status: "queued", Phase: "precheck"}
+	s.activeJobs[orig.ServiceKey] = Job{HostID: orig.HostID, AppKey: orig.AppKey, ServiceKey: orig.ServiceKey, Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
 
 	cleanupPlaceholder := func() {
@@ -440,6 +464,8 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 		RollbackEligible:   false,
 		RollbackReason:     "no_exact_version_tag",
 		RollbackReasonText: i18n.FormatRollbackReason(lang, "no_exact_version_tag"),
+		localImageOnly:     ver.UseLocalImage,
+		localImageID:       orig.OldImageID,
 		StartedAt:          now,
 	}
 	initHeader := formatJobHeader(rbJob)
@@ -481,6 +507,13 @@ func (s *Service) RetryJob(ctx context.Context, jobID string, lang i18n.Lang) (*
 	if err != nil {
 		return nil, err
 	}
+	if orig.Status != "failed" || !s.computeSingleJobRetryable(ctx, orig) {
+		msg := "该任务不是当前最新可重试的失败记录"
+		if lang == i18n.EnUS {
+			msg = "This task is not the latest retryable failed job."
+		}
+		return nil, errors.New(msg)
+	}
 	if orig.Kind == "create" || strings.TrimSpace(createPayloadJSON) != "" {
 		return s.retryCreateJob(ctx, orig, createPayloadJSON, lang)
 	}
@@ -493,12 +526,12 @@ func (s *Service) RetryJob(ctx context.Context, jobID string, lang i18n.Lang) (*
 	}
 
 	s.mu.Lock()
-	if active, ok := s.activeJobs[orig.ServiceKey]; ok && (active.Status == "running" || active.Status == "queued") {
+	if active, ok := s.findActiveJobLocked(orig.ServiceKey, orig.AppKey); ok {
 		s.mu.Unlock()
 		loc := active.LocalizeFor(lang)
 		return &loc, nil
 	}
-	s.activeJobs[orig.ServiceKey] = Job{ServiceKey: orig.ServiceKey, Status: "queued", Phase: "precheck"}
+	s.activeJobs[orig.ServiceKey] = Job{HostID: orig.HostID, AppKey: orig.AppKey, ServiceKey: orig.ServiceKey, Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
 
 	cleanupPlaceholder := func() {

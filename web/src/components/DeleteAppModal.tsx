@@ -153,8 +153,6 @@ function DeleteAppModalBody({
       const defaults = cleanableFiles.filter((f) => f.defaultSelect).map((f) => f.id)
       if (defaults.length > 0) {
         setSelectedFileIds(defaults)
-      } else if (cleanableFiles.length === 1) {
-        setSelectedFileIds([cleanableFiles[0].id])
       }
     }
   }

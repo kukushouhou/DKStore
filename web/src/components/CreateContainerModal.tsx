@@ -385,10 +385,12 @@ function CreateContainerModalBody({
   ])
 
   const handleTagSearch = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const tagSearchSeqRef = useRef(0)
   const triggerRemoteTagSearch = (q: string) => {
     const repo = parsedImageInput.repo
     if (!repo) return
     if (handleTagSearch.current) clearTimeout(handleTagSearch.current)
+    const seq = ++tagSearchSeqRef.current
     handleTagSearch.current = setTimeout(async () => {
       setTagSearchLoading(true)
       try {
@@ -396,6 +398,7 @@ function CreateContainerModalBody({
           hostId: selectedHostId || undefined,
           q,
         })
+        if (seq !== tagSearchSeqRef.current) return
         const names = (res.items ?? []).map((i) => i.tag).filter(Boolean)
         if (names.length > 0) {
           setTagPool(Array.from(new Set([selectedTag, ...names].filter(Boolean))))
@@ -403,7 +406,9 @@ function CreateContainerModalBody({
       } catch {
         // ignore
       } finally {
-        setTagSearchLoading(false)
+        if (seq === tagSearchSeqRef.current) {
+          setTagSearchLoading(false)
+        }
       }
     }, 260)
   }
@@ -468,6 +473,7 @@ function CreateContainerModalBody({
   const [startAfterCreate, setStartAfterCreate] = useState(true)
   const [editorHasBlockers, setEditorHasBlockers] = useState(false)
   const [editorBlockerSummary, setEditorBlockerSummary] = useState('')
+  const [switchedFromStandaloneStep4, setSwitchedFromStandaloneStep4] = useState(false)
   const [submittingInstall, setSubmittingInstall] = useState(false)
   const preparedSignatureRef = useRef<string>('')
   const preparedBaseSigRef = useRef<string>('')
@@ -802,6 +808,10 @@ function CreateContainerModalBody({
 
       if (effectiveMode === 'compose') {
         const cleanDir = composeDir.trim().replace(/\/+$/, '')
+        if (!cleanDir || !cleanDir.startsWith('/')) {
+          message.warning(t.createContainer.step3MissingDirErr)
+          return
+        }
         const shouldSendEnv =
           envText.trim() !== '' || scanComposeTemplateVars(yamlText).length > 0
         const finalEnvPath = (envPath.trim() || `${cleanDir}/.env`).trim()
@@ -1276,6 +1286,45 @@ function CreateContainerModalBody({
 
   const effectiveMode: RunMode = sourceKind === 'compose' ? 'compose' : runMode
   const cleanComposeDir = composeDir.trim().replace(/\/+$/, '')
+  const isDsmApiHost = Boolean(
+    selectedHost?.kind === 'synology' && selectedHost?.transport === 'dsm_api',
+  )
+
+  const handleSwitchStandaloneToCompose = () => {
+    if (!cmdCfg) return
+    const cleanName = entityName.trim() || cmdCfg.name.trim() || 'my-app'
+    let targetDir = cleanComposeDir
+    if (!targetDir || !targetDir.startsWith('/')) {
+      const baseRoot = (suggestedDirs[0]?.path || '/volume1/docker').trim().replace(/\/+$/, '')
+      targetDir = `${baseRoot || '/volume1/docker'}/${cleanName}`
+      setComposeDir(targetDir)
+    }
+    if (!envPathDirty || !envPath.trim()) {
+      setEnvPath(`${targetDir}/.env`)
+    }
+    const genYaml = buildComposeYamlFromConfig(cleanName, cmdCfg)
+    setYamlText(genYaml)
+    setOrigYamlText(genYaml)
+    setRunMode('compose')
+    setSwitchedFromStandaloneStep4(true)
+    setEditorHasBlockers(false)
+    setEditorBlockerSummary('')
+    const nextBaseSig = JSON.stringify({
+      hostId: selectedHostId,
+      sourceKind,
+      raw: rawSource.trim(),
+      tag: selectedTag,
+      mode: 'compose',
+    })
+    preparedBaseSigRef.current = nextBaseSig
+    preparedNameDirRef.current = { name: cleanName, dir: targetDir }
+    preparedSignatureRef.current = JSON.stringify({
+      baseSig: nextBaseSig,
+      name: cleanName,
+      dir: targetDir,
+    })
+    message.success(t.createContainer.switchedToComposeToast)
+  }
 
   return (
     <>
@@ -2052,9 +2101,54 @@ function CreateContainerModalBody({
         {step === 4 && (
           <Flex vertical gap={12}>
             {effectiveMode === 'compose' ? (
-              <ConfigVisualEditor
-                mode="yaml"
-                scene="create"
+              <>
+                {switchedFromStandaloneStep4 && (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: token.borderRadiusLG,
+                      border: `1px solid ${token.colorBorderSecondary}`,
+                      background: token.colorFillAlter,
+                    }}
+                  >
+                    <Flex align="center" gap={10} wrap="wrap">
+                      <Typography.Text
+                        type="secondary"
+                        style={{ fontSize: 12.5, fontWeight: 500, flexShrink: 0 }}
+                      >
+                        {t.createContainer.composeDirLabel}
+                      </Typography.Text>
+                      <Input
+                        size="small"
+                        value={composeDir}
+                        onChange={(e) => {
+                          const nextVal = e.target.value
+                          setComposeDir(nextVal)
+                          const nextClean = nextVal.trim().replace(/\/+$/, '')
+                          if (!envPathDirty && nextClean.startsWith('/')) {
+                            setEnvPath(`${nextClean}/.env`)
+                          }
+                        }}
+                        status={
+                          !cleanComposeDir || !cleanComposeDir.startsWith('/') ? 'error' : undefined
+                        }
+                        placeholder={t.createContainer.composeDirPlaceholder}
+                        style={{ flex: '1 1 260px', minWidth: 0, fontFamily: token.fontFamilyCode }}
+                        suffix={
+                          <Tooltip title={t.createContainer.composeDirBrowseTip}>
+                            <FolderOpenOutlined
+                              onClick={() => setFolderPickerOpen(true)}
+                              style={{ color: token.colorTextSecondary, cursor: 'pointer' }}
+                            />
+                          </Tooltip>
+                        }
+                      />
+                    </Flex>
+                  </div>
+                )}
+                <ConfigVisualEditor
+                  mode="yaml"
+                  scene="create"
                 hostId={selectedHostId}
                 hostName={selectedHost?.name}
                 composeBaseDir={cleanComposeDir}
@@ -2094,6 +2188,7 @@ function CreateContainerModalBody({
                   setEnvText(origEnvText)
                 }}
               />
+              </>
             ) : (
               cmdCfg &&
               origCmdCfg && (
@@ -2102,6 +2197,8 @@ function CreateContainerModalBody({
                   scene="create"
                   hostId={selectedHostId}
                   hostName={selectedHost?.name}
+                  dsmStandaloneRestricted={isDsmApiHost}
+                  onSwitchToCompose={handleSwitchStandaloneToCompose}
                   defaultUploadDir={`/volume1/docker/${entityName.trim() || 'app'}`}
                   textValue={cmdText}
                   origTextValue={origCmdText}
@@ -2161,7 +2258,9 @@ function CreateContainerModalBody({
                   loading={submittingInstall}
                   disabled={
                     editorHasBlockers ||
-                    (effectiveMode === 'compose' ? !yamlText.trim() : !cmdText.trim())
+                    (effectiveMode === 'compose'
+                      ? !yamlText.trim() || !cleanComposeDir || !cleanComposeDir.startsWith('/')
+                      : !cmdText.trim())
                   }
                   onClick={() => void handleInstallSubmit()}
                 >
@@ -2191,7 +2290,9 @@ function CreateContainerModalBody({
             filePath.replace(/\/compose\.ya?ml$/i, '').replace(/\/docker-compose\.ya?ml$/i, '') ||
             '/'
           setComposeDir(dir)
-          setMaxReachedStep((m) => Math.min(m, 3))
+          if (step <= 3) {
+            setMaxReachedStep((m) => Math.min(m, 3))
+          }
           if (meta) {
             setResidualCleanChoice({
               forDir: dir.replace(/\/+$/, ''),

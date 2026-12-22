@@ -402,6 +402,9 @@ export const useUIStore = create<UIState>((set, get) => ({
   },
   upsertUpdateJob: (rawJob) =>
     set((s) => {
+      if (!rawJob?.id || !rawJob.id.trim()) {
+        return s
+      }
       const existing = s.updateQueueJobs[rawJob.id]
       const cleanProgress = rawJob.progress
         ? { ...rawJob.progress, logChunk: undefined }

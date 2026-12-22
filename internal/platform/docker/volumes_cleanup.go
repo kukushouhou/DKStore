@@ -497,12 +497,17 @@ func BuildSelectiveProjectCleanYAML(
 	if svcsNode == nil || svcsNode.Kind != yaml.MappingNode {
 		return []byte(BuildStandaloneVolumeCleanYAML(orderedSelected)), true
 	}
-	if volsNode == nil || volsNode.Kind != yaml.MappingNode {
+	if volsNode == nil {
 		volsNode = &yaml.Node{Kind: yaml.MappingNode}
 		top.Content = append(top.Content,
 			&yaml.Node{Kind: yaml.ScalarNode, Value: "volumes"},
 			volsNode,
 		)
+	} else if volsNode.Kind != yaml.MappingNode {
+		volsNode.Kind = yaml.MappingNode
+		volsNode.Tag = ""
+		volsNode.Value = ""
+		volsNode.Content = nil
 	}
 
 	// 记录哪些已勾选卷已在原 services 中被挂载

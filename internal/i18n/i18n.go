@@ -231,6 +231,16 @@ func APIErrorMessage(lang Lang, code, fallback string) string {
 			return "Endpoint or resource not found"
 		case "unauthorized":
 			return "Authentication required, please sign in"
+		case "forbidden":
+			if fallback != "" {
+				return fallback
+			}
+			return "Access denied"
+		case "too_many_requests":
+			if fallback != "" {
+				return fallback
+			}
+			return "Too many requests, please try again shortly"
 		case "invalid_credentials":
 			return "Incorrect password"
 		case "bad_request":
@@ -241,6 +251,9 @@ func APIErrorMessage(lang Lang, code, fallback string) string {
 		case "db_error":
 			return "Database error"
 		case "check_failed":
+			if fallback != "" {
+				return fallback
+			}
 			return "Update check failed"
 		case "setup_required":
 			return "Please set an administrator password for DKStore first"
@@ -264,6 +277,16 @@ func APIErrorMessage(lang Lang, code, fallback string) string {
 			return "接口或资源不存在"
 		case "unauthorized":
 			return "请先登录管理员账号"
+		case "forbidden":
+			if fallback != "" {
+				return fallback
+			}
+			return "拒绝访问"
+		case "too_many_requests":
+			if fallback != "" {
+				return fallback
+			}
+			return "请求过于频繁，请稍后再试"
 		case "invalid_credentials":
 			return "密码不正确"
 		case "bad_request":
@@ -274,6 +297,9 @@ func APIErrorMessage(lang Lang, code, fallback string) string {
 		case "db_error":
 			return "数据库操作失败"
 		case "check_failed":
+			if fallback != "" {
+				return fallback
+			}
 			return "检查更新失败"
 		case "setup_required":
 			return "请先设置 DKStore 管理员密码"
@@ -301,7 +327,9 @@ func HostAuthHint(lang Lang, code string) string {
 	if lang == EnUS {
 		switch code {
 		case "no_host_cookie":
-			return "No device login was detected. Sign in to the device admin page (DSM / LuCI) in this browser using the same address, or set a DKStore password below."
+			return "No Synology DSM login session was detected. Please sign in to Synology DSM in this browser using the same host address, then click the button below to retry."
+		case "no_openwrt_luci":
+			return "Please open DKStore from the OpenWrt LuCI admin panel under \"Services → DKStore\" for passwordless access (once you set a password in Settings, direct port access will be available)."
 		case "invalid_host_cookie":
 			return "The device login cookie has an unexpected format and cannot be verified."
 		case "host_auth_unavailable":
@@ -317,7 +345,9 @@ func HostAuthHint(lang Lang, code string) string {
 	}
 	switch code {
 	case "no_host_cookie":
-		return "未检测到设备登录状态。请在本浏览器中用相同地址登录设备管理后台（DSM / LuCI），或在下方设置 DKStore 密码。"
+		return "未检测到群晖 DSM 登录状态。请在本浏览器中用相同地址登录群晖 DSM 管理后台后，点击下方按钮重试。"
+	case "no_openwrt_luci":
+		return "请从 OpenWrt LuCI 管理后台「服务 → DKStore」菜单免密进入（进入后在设置中配置密码，即可通过端口直连访问）。"
 	case "invalid_host_cookie":
 		return "设备登录 Cookie 格式异常，无法核验。"
 	case "host_auth_unavailable":

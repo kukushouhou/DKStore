@@ -74,6 +74,8 @@ type Job struct {
 	configuredMirrors  []string
 	redactSecrets      []string
 	startAfter         *bool
+	localImageOnly     bool
+	localImageID       string
 	Logs               string                `json:"logs,omitempty"`
 	LogChunk           string                `json:"logChunk,omitempty"`
 	LogOffset          int                   `json:"logOffset,omitempty"`
@@ -216,10 +218,27 @@ func New(
 		subscribers: make(map[chan Job]struct{}),
 	}
 	s.recoverInterruptedJobs()
+	s.runStartupBackfillOnce()
+	return s
+}
+
+func (s *Service) runStartupBackfillOnce() {
+	const settingKey = "job_backfill_v1_done"
+	if s == nil || s.st == nil || s.st.DB == nil {
+		return
+	}
+	var done string
+	if err := s.st.DB.QueryRow(`SELECT value FROM setting WHERE key=?`, settingKey).Scan(&done); err == nil && done == "1" {
+		return
+	}
 	s.backfillLegacyResolvedTags()
 	s.backfillJobDigestTagCache()
 	s.compactLegacyJobLogs()
-	return s
+	_, _ = s.st.DB.Exec(`
+		INSERT INTO setting(key, value, updated_at) VALUES (?, '1', ?)
+		ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`,
+		settingKey, time.Now().Unix(),
+	)
 }
 
 // RepairedServiceKeys 返回启动时通过历史成功升级记录补齐了镜像标签反查缓存的活跃服务键列表（供 Checker 本地重算）。
@@ -401,13 +420,81 @@ func (s *Service) HasActiveJobsForHost(hostID string) bool {
 	if hostID == "" {
 		return len(s.activeJobs) > 0
 	}
-	prefix := hostID + ":"
+	prefix := hostID + "/"
+	colonPrefix := hostID + ":"
 	for svcKey, j := range s.activeJobs {
-		if j.HostID == hostID || strings.HasPrefix(svcKey, prefix) {
+		if j.HostID == hostID || strings.HasPrefix(svcKey, prefix) || strings.HasPrefix(svcKey, colonPrefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func extractHostAndAppFromServiceKey(serviceKey string) (hostID, appKey string) {
+	trimmed := strings.TrimSpace(serviceKey)
+	if trimmed == "" {
+		return "", ""
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) > 0 {
+		hostID = parts[0]
+	}
+	if len(parts) >= 3 {
+		appKey = strings.Join(parts[:3], "/")
+	}
+	return hostID, appKey
+}
+
+func (s *Service) findActiveJobLocked(serviceKey, appKey string) (Job, bool) {
+	if serviceKey != "" {
+		if active, ok := s.activeJobs[serviceKey]; ok && (active.Status == "running" || active.Status == "queued") {
+			return active, true
+		}
+	}
+	if appKey != "" {
+		if active, ok := s.activeJobs[appKey]; ok && (active.Status == "running" || active.Status == "queued") {
+			return active, true
+		}
+		for _, aj := range s.activeJobs {
+			if aj.Status != "running" && aj.Status != "queued" {
+				continue
+			}
+			// 若同一应用正在跑整项目 Compose 更新（ServiceKey==AppKey 或 Kind=="create"），阻塞同应用单服务并发任务
+			if aj.AppKey == appKey && (serviceKey == appKey || aj.ServiceKey == appKey || aj.Kind == "create") {
+				return aj, true
+			}
+		}
+	}
+	return Job{}, false
+}
+
+func (s *Service) resolveMirrorAuths(ctx context.Context, mirrorPairs []platform.MirrorPair) map[string]string {
+	if s == nil || s.reg == nil || len(mirrorPairs) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, mp := range mirrorPairs {
+		for _, rawURL := range mp.URLs {
+			mClean := docker.NormalizeMirrorURL(rawURL)
+			if mClean == "" {
+				continue
+			}
+			hostPart := strings.TrimPrefix(strings.TrimPrefix(mClean, "https://"), "http://")
+			hostPart, _, _ = strings.Cut(hostPart, "/")
+			hostPart = strings.ToLower(strings.TrimSpace(hostPart))
+			if hostPart == "" {
+				continue
+			}
+			if auth := s.reg.DockerAuthHeaderForImageRef(ctx, hostPart+"/probe:latest"); auth != "" {
+				if out == nil {
+					out = make(map[string]string)
+				}
+				out[hostPart] = auth
+				out[mClean] = auth
+			}
+		}
+	}
+	return out
 }
 
 func (s *Service) recoverInterruptedJobs() {
@@ -562,12 +649,13 @@ func (s *Service) applyPostUpdatePolicy(ctx context.Context, item UpdateItemRequ
 func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest, lang i18n.Lang) (Job, bool, string, error) {
 	serviceKey := item.ServiceKey
 	// 审计 M4：在同一次 s.mu.Lock() 内完成 activeJobs 检查与占位写入，消除并发请求的 TOCTOU 竞态
+	phHostID, phAppKey := extractHostAndAppFromServiceKey(serviceKey)
 	s.mu.Lock()
-	if active, ok := s.activeJobs[serviceKey]; ok && (active.Status == "running" || active.Status == "queued") {
+	if active, ok := s.findActiveJobLocked(serviceKey, phAppKey); ok {
 		s.mu.Unlock()
 		return active, true, "", nil
 	}
-	s.activeJobs[serviceKey] = Job{ServiceKey: serviceKey, Status: "queued", Phase: "precheck"}
+	s.activeJobs[serviceKey] = Job{HostID: phHostID, AppKey: phAppKey, ServiceKey: serviceKey, Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
 
 	cleanupPlaceholder := func() {
@@ -1143,8 +1231,9 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	if source == string(platform.SourceVendorManaged) {
 		return nil, errors.New(i18n.FormatUpdateError(lang, "vendor_managed_readonly", ""))
 	}
-	if source == string(platform.SourceStandalone) {
-		return nil, i18n.NewEngineError(i18n.MsgComposeNotEditable)
+	isStandaloneMigration := source == string(platform.SourceStandalone)
+	if isStandaloneMigration && strings.TrimSpace(req.TargetComposePath) == "" {
+		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
 	}
 
 	var proj platform.ProjectInfo
@@ -1196,8 +1285,8 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 		return nil, i18n.NewEngineError(i18n.MsgComposeMissingRequired, docker.FormatMissingRequiredVars(missingReq))
 	}
 
-	// 启动异步任务前同步核对组合生效服务集合：若移除了原有服务但未显式确认，直接拒绝修改
-	if !req.ConfirmRemoveServices {
+	// 启动异步任务前同步核对组合生效服务集合：若移除了原有服务但未显式确认，直接拒绝修改（独立单容器原位迁移为 Compose 项目时跳过）
+	if !isStandaloneMigration && !req.ConfirmRemoveServices {
 		dbServices := s.listIndexedProjectServiceNames(ctx, appKey)
 		var liveEffective, extraServices []string
 		if s.hosts != nil {
@@ -1274,11 +1363,11 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	}
 
 	s.mu.Lock()
-	if active, ok := s.activeJobs[svcKey]; ok && (active.Status == "running" || active.Status == "queued") {
+	if active, ok := s.findActiveJobLocked(svcKey, appKey); ok {
 		s.mu.Unlock()
 		return &active, nil
 	}
-	s.activeJobs[svcKey] = Job{ServiceKey: svcKey, Status: "queued", Phase: "precheck"}
+	s.activeJobs[svcKey] = Job{HostID: hostID, AppKey: appKey, ServiceKey: svcKey, Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
 
 	cleanupPlaceholder := func() {
@@ -2072,14 +2161,16 @@ func (s *Service) executeJob(j Job) {
 	}
 
 	var regAuth string
-	if s.reg != nil {
-		if pr, err := version.ParseImageRef(j.TargetImageRef); err == nil {
-			regAuth = s.reg.DockerAuthHeaderForRef(ctx, pr)
-		}
+	if s.reg != nil && !j.localImageOnly {
+		regAuth = s.reg.DockerAuthHeaderForImageRef(ctx, j.TargetImageRef)
 	}
 	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)
+	mirrorAuths := s.resolveMirrorAuths(ctx, mirrorPairs)
 	j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, j.TargetImageRef)
-	layerSizes := s.prefetchLayerSizes(ctx, j.ServiceKey, h, j.TargetImageRef)
+	var layerSizes map[string]int64
+	if !j.localImageOnly {
+		layerSizes = s.prefetchLayerSizes(ctx, j.ServiceKey, h, j.TargetImageRef)
+	}
 
 	res, err := upAd.UpdateService(ctx, platform.UpdateRequest{
 		AppName:          j.AppName,
@@ -2091,9 +2182,12 @@ func (s *Service) executeJob(j Job) {
 		TargetImageRef:   j.TargetImageRef,
 		TargetRepoDigest: j.TargetRepoDigest,
 		RegistryAuthB64:  regAuth,
+		MirrorAuths:      mirrorAuths,
 		LayerSizes:       layerSizes,
 		MirrorPairs:      mirrorPairs,
 		StartAfter:       j.startAfter,
+		LocalImageOnly:   j.localImageOnly,
+		LocalImageID:     j.localImageID,
 	}, func(p platform.PullProgress) {
 		tracker.handleProgress(ctx, &j, p)
 	})
@@ -2139,6 +2233,7 @@ func (s *Service) executeComposeJob(j Job, proj platform.ProjectInfo, newYAML st
 	defer ad.Close()
 
 	opts.MirrorPairs = s.resolveHostMirrorPairs(ctx, j.HostID, ad)
+	opts.MirrorAuths = s.resolveMirrorAuths(ctx, opts.MirrorPairs)
 	j.configuredMirrors = matchingMirrorURLsForRef(opts.MirrorPairs, j.TargetImageRef)
 	var envMap map[string]string
 	if opts.EnvContent != nil {
@@ -2169,7 +2264,31 @@ func (s *Service) executeComposeJob(j Job, proj platform.ProjectInfo, newYAML st
 	}
 
 	var runErr error
-	if cuAd, ok := ad.(platform.ComposeUpdateAdapter); ok {
+	if j.Source == string(platform.SourceStandalone) {
+		migAd, ok := ad.(platform.StandaloneToComposeAdapter)
+		if !ok {
+			tracker.fail(j, "capability_unsupported", i18n.EngineDetail(i18n.MsgUpdateAdapterNoUpdate))
+			return
+		}
+		startAfter := true
+		if opts.StartAfter != nil {
+			startAfter = *opts.StartAfter
+		}
+		_, runErr = migAd.MigrateStandaloneToCompose(ctx, j.AppName, platform.CreateProjectRequest{
+			ProjectName:   j.AppName,
+			ComposePath:   opts.TargetComposePath,
+			Content:       newYAML,
+			EnvPath:       opts.EnvPath,
+			EnvContent:    opts.EnvContent,
+			RegistryAuths: opts.RegistryAuths,
+			MirrorAuths:   opts.MirrorAuths,
+			StartAfter:    startAfter,
+			LayerSizes:    opts.LayerSizes,
+			MirrorPairs:   opts.MirrorPairs,
+		}, func(p platform.PullProgress) {
+			tracker.handleProgress(ctx, &j, p)
+		})
+	} else if cuAd, ok := ad.(platform.ComposeUpdateAdapter); ok {
 		runErr = cuAd.UpdateProjectComposeWithOptions(ctx, j.AppName, &proj, newYAML, opts, func(p platform.PullProgress) {
 			tracker.handleProgress(ctx, &j, p)
 		})
@@ -2318,11 +2437,10 @@ func (s *Service) executeStandaloneConfigJob(j Job, cfgReq StandaloneConfigUpdat
 
 	var regAuth string
 	if s.reg != nil {
-		if pr, err := version.ParseImageRef(j.TargetImageRef); err == nil {
-			regAuth = s.reg.DockerAuthHeaderForRef(ctx, pr)
-		}
+		regAuth = s.reg.DockerAuthHeaderForImageRef(ctx, j.TargetImageRef)
 	}
 	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)
+	mirrorAuths := s.resolveMirrorAuths(ctx, mirrorPairs)
 	j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, j.TargetImageRef)
 	layerSizes := s.prefetchLayerSizes(ctx, j.ServiceKey, h, j.TargetImageRef)
 
@@ -2333,6 +2451,7 @@ func (s *Service) executeStandaloneConfigJob(j Job, cfgReq StandaloneConfigUpdat
 		OldImageRef:     j.OldImageRef,
 		TargetImageRef:  j.TargetImageRef,
 		RegistryAuthB64: regAuth,
+		MirrorAuths:     mirrorAuths,
 		LayerSizes:      layerSizes,
 		MirrorPairs:     mirrorPairs,
 		StartAfter:      j.startAfter,
@@ -2423,11 +2542,12 @@ func (s *Service) finalizeSucceededServiceJob(j *Job, tracker *jobProgressTracke
 	s.recordImageRefTags(fCtx, j.TargetImageRef, []string{j.NewImageID, j.NewRepoDigest, j.TargetRepoDigest}, mergedTargetTags, newResolvedTag)
 
 	targetTagsJSON, _ := json.Marshal(mergedTargetTags)
+	_, _ = s.st.DB.ExecContext(fCtx, `UPDATE app SET gone_at=NULL, updated_at=? WHERE key=?`, finished, j.AppKey)
 	_, _ = s.st.DB.ExecContext(fCtx, `
 		UPDATE service
 		SET image_ref=?, image_id=?, repo_digest=CASE WHEN ?<>'' THEN ? ELSE repo_digest END,
 		    state=CASE WHEN ?<>'' THEN ? ELSE state END,
-		    current_tags_json=?, updated_at=?
+		    current_tags_json=?, gone_at=NULL, updated_at=?
 		WHERE key=?`,
 		j.TargetImageRef, j.NewImageID, j.NewRepoDigest, j.NewRepoDigest,
 		res.ContainerState, res.ContainerState,

@@ -338,7 +338,10 @@ export default function AppLayout() {
     }
   }
 
+  const loggingInRef = useRef(false)
   const doLogin = async () => {
+    if (loggingInRef.current || loggingIn) return
+    loggingInRef.current = true
     setLoggingIn(true)
     try {
       await api.login(pw)
@@ -347,6 +350,7 @@ export default function AppLayout() {
     } catch (e) {
       message.error((e as Error).message)
     } finally {
+      loggingInRef.current = false
       setLoggingIn(false)
     }
   }

@@ -217,7 +217,7 @@ func (a *Adapter) UpdateStandaloneConfig(
 		Percent:    0,
 		LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", req.TargetImageRef),
 	})
-	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairs(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.LayerSizes, req.MirrorPairs, emit)
+	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairsAndAuth(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.MirrorAuths, req.LayerSizes, req.MirrorPairs, emit)
 	if err != nil {
 		return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
 	}
@@ -263,7 +263,7 @@ func (a *Adapter) UpdateStandaloneConfig(
 		if rollbackOld != nil {
 			if rbErr := rollbackOld(); rbErr != nil {
 				addLog("verify failed, rollback standalone container to %s FAILED: %v", shortID(targetContainerID), rbErr)
-				detail = detail + " (rollback failed: " + rbErr.Error() + ")"
+				detail = i18n.EngineDetail(i18n.MsgDockerRollbackFailed, detail, rbErr.Error())
 			} else {
 				addLog("verify failed, rolled back standalone container to %s", shortID(targetContainerID))
 			}
@@ -405,7 +405,7 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 			delete(hc, "Mounts")
 		}
 		hc["Binds"] = toAnySlice(binds)
-		attachExistingVolumes(hc, origMounts)
+		attachExistingAnonymousVolumes(hc, origMounts)
 	}
 
 	if ov.devices != nil {

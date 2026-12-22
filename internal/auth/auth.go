@@ -22,8 +22,9 @@ import (
 const (
 	cookieName       = "dkstore_session"
 	deviceCookieName = "dkstore_device_session"
-	passwordSetKey   = "admin_password_hash"
-	sessionsStoreKey = "auth_sessions"
+	passwordSetKey         = "admin_password_hash"
+	sessionsStoreKey       = "auth_sessions"
+	deviceSessionsStoreKey = "auth_device_sessions"
 
 	// MinPasswordLen 是管理员密码的最小长度（字符数）。
 	MinPasswordLen = 6
@@ -168,7 +169,8 @@ func (s *Service) ConsumeDeviceTicket(w http.ResponseWriter, ticket string) bool
 			delete(s.deviceSessions, k)
 		}
 	}
-	s.deviceSessions[sessTok] = sessExp
+	s.deviceSessions[hashSessionToken(sessTok)] = sessExp
+	s.persistDeviceSessionsLocked()
 	s.mu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{
@@ -186,14 +188,22 @@ func (s *Service) hasDeviceSession(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	c, err := r.Cookie(deviceCookieName)
-	if err != nil || c.Value == "" {
-		return false
-	}
+	now := time.Now()
 	s.mu.RLock()
-	exp, ok := s.deviceSessions[c.Value]
-	s.mu.RUnlock()
-	return ok && time.Now().Before(exp)
+	defer s.mu.RUnlock()
+	for _, c := range r.Cookies() {
+		if c == nil || c.Name != deviceCookieName || c.Value == "" {
+			continue
+		}
+		digest := hashSessionToken(c.Value)
+		if exp, ok := s.deviceSessions[digest]; ok && now.Before(exp) {
+			return true
+		}
+		if exp, ok := s.deviceSessions[c.Value]; ok && now.Before(exp) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) Status(ctx context.Context, r *http.Request) StatusInfo {
@@ -288,18 +298,25 @@ func hashSessionToken(tok string) string {
 }
 
 func (s *Service) hasSession(r *http.Request) bool {
-	c, err := r.Cookie(cookieName)
-	if err != nil || c.Value == "" {
+	if r == nil {
 		return false
 	}
-	digest := hashSessionToken(c.Value)
+	now := time.Now()
 	s.mu.RLock()
-	exp, ok := s.sessions[digest]
-	if !ok {
-		exp, ok = s.sessions[c.Value]
+	defer s.mu.RUnlock()
+	for _, c := range r.Cookies() {
+		if c == nil || c.Name != cookieName || c.Value == "" {
+			continue
+		}
+		digest := hashSessionToken(c.Value)
+		if exp, ok := s.sessions[digest]; ok && now.Before(exp) {
+			return true
+		}
+		if exp, ok := s.sessions[c.Value]; ok && now.Before(exp) {
+			return true
+		}
 	}
-	s.mu.RUnlock()
-	return ok && time.Now().Before(exp)
+	return false
 }
 
 // Login 验证密码并下发 HttpOnly Cookie。未设置密码时返回 ErrSetupRequired。
@@ -355,6 +372,8 @@ func (s *Service) SetPassword(ctx context.Context, w http.ResponseWriter, oldPas
 	s.sessions = make(map[string]time.Time)
 	s.deviceSessions = make(map[string]time.Time)
 	s.deviceTickets = make(map[string]time.Time)
+	s.persistSessionsLocked()
+	s.persistDeviceSessionsLocked()
 	s.mu.Unlock()
 	s.issueCookie(w)
 	return nil
@@ -369,17 +388,30 @@ func checkPassword(pw string) error {
 
 // Logout 清除当前会话。
 func (s *Service) Logout(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(cookieName); err == nil && c.Value != "" {
-		digest := hashSessionToken(c.Value)
+	if r != nil {
 		s.mu.Lock()
-		delete(s.sessions, digest)
-		delete(s.sessions, c.Value)
-		s.persistSessionsLocked()
-		s.mu.Unlock()
-	}
-	if dc, err := r.Cookie(deviceCookieName); err == nil && dc.Value != "" {
-		s.mu.Lock()
-		delete(s.deviceSessions, dc.Value)
+		changedSess := false
+		changedDev := false
+		for _, c := range r.Cookies() {
+			if c == nil || c.Value == "" {
+				continue
+			}
+			if c.Name == cookieName {
+				delete(s.sessions, hashSessionToken(c.Value))
+				delete(s.sessions, c.Value)
+				changedSess = true
+			} else if c.Name == deviceCookieName {
+				delete(s.deviceSessions, hashSessionToken(c.Value))
+				delete(s.deviceSessions, c.Value)
+				changedDev = true
+			}
+		}
+		if changedSess {
+			s.persistSessionsLocked()
+		}
+		if changedDev {
+			s.persistDeviceSessionsLocked()
+		}
 		s.mu.Unlock()
 	}
 	for _, name := range []string{cookieName, deviceCookieName} {
@@ -438,6 +470,39 @@ func (s *Service) loadPersistedSessions() {
 			s.sessions[k] = exp
 		}
 	}
+
+	var rawDev string
+	if err := s.st.DB.QueryRowContext(context.Background(), `SELECT v FROM setting WHERE k=?`, deviceSessionsStoreKey).Scan(&rawDev); err == nil && rawDev != "" {
+		var savedDev map[string]int64
+		if json.Unmarshal([]byte(rawDev), &savedDev) == nil {
+			for k, unixSec := range savedDev {
+				exp := time.Unix(unixSec, 0)
+				if now.Before(exp) {
+					s.deviceSessions[k] = exp
+				}
+			}
+		}
+	}
+}
+
+func (s *Service) persistDeviceSessionsLocked() {
+	if s.st == nil || s.st.DB == nil {
+		return
+	}
+	now := time.Now()
+	out := make(map[string]int64, len(s.deviceSessions))
+	for k, exp := range s.deviceSessions {
+		if now.Before(exp) {
+			out[k] = exp.Unix()
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
+	_, _ = s.st.DB.ExecContext(context.Background(),
+		`INSERT INTO setting(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		deviceSessionsStoreKey, string(b))
 }
 
 func (s *Service) persistSessionsLocked() {

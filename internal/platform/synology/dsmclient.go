@@ -107,13 +107,16 @@ type dsmClient struct {
 	cfg        DSMConfig
 	httpClient *http.Client
 
-	mu          sync.Mutex
-	sid         string
-	deviceToken string
-	otpCode     string
-	inflight    *loginCall
-	cachedCores int
-	coresProbed bool
+	mu            sync.Mutex
+	sid           string
+	deviceToken   string
+	otpCode       string
+	inflight      *loginCall
+	authFailCount int
+	cooldownUntil time.Time
+	lastAuthErr   error
+	cachedCores   int
+	coresProbed   bool
 }
 
 func newDSMClient(cfg DSMConfig) *dsmClient {
@@ -220,12 +223,20 @@ func (c *dsmClient) login(ctx context.Context) (string, error) {
 			return "", ctx.Err()
 		}
 	}
+	now := time.Now()
+	if c.otpCode == "" && !c.cooldownUntil.IsZero() && now.Before(c.cooldownUntil) && c.lastAuthErr != nil {
+		cachedErr := c.lastAuthErr
+		c.mu.Unlock()
+		return "", cachedErr
+	}
 	lc := &loginCall{done: make(chan struct{})}
 	c.inflight = lc
 	otp, did := c.otpCode, c.deviceToken
 	c.mu.Unlock()
 
-	sid, newDID, err := c.doLogin(ctx, otp, did)
+	loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dsmDefaultTimeout)
+	sid, newDID, err := c.doLogin(loginCtx, otp, did)
+	cancel()
 
 	c.mu.Lock()
 	if err == nil {
@@ -235,6 +246,25 @@ func (c *dsmClient) login(ctx context.Context) (string, error) {
 		}
 		// OTP 为一次性口令，成功后不再重复提交，后续靠 device_id 续期
 		c.otpCode = ""
+		c.authFailCount = 0
+		c.cooldownUntil = time.Time{}
+		c.lastAuthErr = nil
+	} else {
+		var ae *DSMAuthError
+		if errors.As(err, &ae) && (ae.Kind == "login_failed" || ae.Kind == "need_otp" || ae.Kind == "otp_invalid") {
+			c.authFailCount++
+			var cd time.Duration
+			switch c.authFailCount {
+			case 1:
+				cd = 30 * time.Second
+			case 2:
+				cd = 2 * time.Minute
+			default:
+				cd = 10 * time.Minute
+			}
+			c.cooldownUntil = time.Now().Add(cd)
+			c.lastAuthErr = err
+		}
 	}
 	c.inflight = nil
 	lc.sid, lc.err = sid, err
@@ -681,6 +711,8 @@ type dsmContainerDetailed struct {
 	Image  string `json:"Image"`
 	Config struct {
 		Image        string            `json:"Image"`
+		Hostname     string            `json:"Hostname"`
+		Domainname   string            `json:"Domainname"`
 		Labels       map[string]string `json:"Labels"`
 		ExposedPorts map[string]any    `json:"ExposedPorts"`
 		Volumes      map[string]any    `json:"Volumes"`

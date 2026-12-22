@@ -707,7 +707,7 @@ func (a *Adapter) CreateComposeProject(
 				continue
 			}
 			seenRef[ref] = true
-			if _, _, pErr := a.pullImageWithMirrorPairs(ctx, execTr, ref, req.RegistryAuths[ref], req.LayerSizes, req.MirrorPairs, emit); pErr != nil {
+			if _, _, pErr := a.pullImageWithMirrorPairsAndAuth(ctx, execTr, ref, req.RegistryAuths[ref], req.MirrorAuths, req.LayerSizes, req.MirrorPairs, emit); pErr != nil {
 				prePullOK = false
 				runErr = fmt.Errorf("compose pull: %w", pErr)
 				break
@@ -888,7 +888,7 @@ func (a *Adapter) CreateStandaloneContainer(
 		Percent:    2,
 		LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", imgRef),
 	})
-	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairs(ctx, execTr, imgRef, req.RegistryAuthB64, req.LayerSizes, req.MirrorPairs, emit)
+	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairsAndAuth(ctx, execTr, imgRef, req.RegistryAuthB64, req.MirrorAuths, req.LayerSizes, req.MirrorPairs, emit)
 	if err != nil {
 		return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
 	}
@@ -1021,5 +1021,102 @@ func (a *Adapter) CreateStandaloneContainer(
 		StatusText: "Container created",
 		Percent:    100,
 	})
+	return res, nil
+}
+
+// MigrateStandaloneToCompose 将已有独立单容器原位切换为 Compose 项目：先将原单容器停止并重命名为备份，再创建目标 Compose 项目，失败时自动恢复原单容器，成功时删除备份（保留全部数据卷）。
+func (a *Adapter) MigrateStandaloneToCompose(
+	ctx context.Context,
+	containerName string,
+	req platform.CreateProjectRequest,
+	onProgress func(platform.PullProgress),
+) (*platform.UpdateResult, error) {
+	execTr, ok := a.tr.(transport.ExecutableTransport)
+	if !ok {
+		return nil, &platform.UpdateError{
+			Code:    "capability_unsupported",
+			Message: i18n.EngineDetail(i18n.MsgDockerNoExec),
+		}
+	}
+	cName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
+	oldID, _, wasRunning, err := a.findTargetContainer(ctx, platform.UpdateRequest{
+		AppName:     cName,
+		ServiceName: cName,
+		Source:      platform.SourceStandalone,
+	})
+	if err != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: i18n.DetailOf(err)}
+	}
+
+	cleanupCtx := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+	}
+	startOld := func() {
+		if !wasRunning {
+			return
+		}
+		rctx, cancel := cleanupCtx()
+		defer cancel()
+		if r, e := execTr.RequestDocker(rctx, http.MethodPost, "/containers/"+url.PathEscape(oldID)+"/start", nil, nil); e == nil && r != nil {
+			_ = r.Body.Close()
+		}
+	}
+
+	if wasRunning {
+		resp, sErr := execTr.RequestDocker(ctx, http.MethodPost, "/containers/"+url.PathEscape(oldID)+"/stop?t=10", nil, nil)
+		if sErr != nil {
+			startOld()
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerStopFailed, sErr.Error())}
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotModified {
+			msg := readBodyString(resp.Body)
+			_ = resp.Body.Close()
+			startOld()
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerStopFailed, dockerHTTPErr(resp.StatusCode, msg))}
+		}
+		_ = resp.Body.Close()
+	}
+
+	stateTag := "s"
+	if wasRunning {
+		stateTag = "r"
+	}
+	backupName := cName + dkstoreBackupNameMarker + stateTag + "-" + strconv.FormatInt(time.Now().Unix()%10000, 10)
+	renResp, rErr := execTr.RequestDocker(ctx, http.MethodPost,
+		"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(backupName), nil, nil)
+	if rErr != nil {
+		startOld()
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerRenameFailed, rErr.Error())}
+	}
+	if renResp.StatusCode >= 300 {
+		msg := readBodyString(renResp.Body)
+		_ = renResp.Body.Close()
+		startOld()
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: i18n.EngineDetail(i18n.MsgDockerRenameFailed, dockerHTTPErr(renResp.StatusCode, msg))}
+	}
+	_ = renResp.Body.Close()
+
+	res, createErr := a.CreateComposeProject(ctx, req, onProgress)
+	if createErr != nil {
+		rctx, cancel := cleanupCtx()
+		if r, e := execTr.RequestDocker(rctx, http.MethodPost,
+			"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(cName), nil, nil); e == nil && r != nil {
+			_ = r.Body.Close()
+		}
+		if wasRunning {
+			if r, e := execTr.RequestDocker(rctx, http.MethodPost,
+				"/containers/"+url.PathEscape(oldID)+"/start", nil, nil); e == nil && r != nil {
+				_ = r.Body.Close()
+			}
+		}
+		cancel()
+		return nil, createErr
+	}
+
+	dctx, dcancel := cleanupCtx()
+	if delResp, dErr := execTr.RequestDocker(dctx, http.MethodDelete, "/containers/"+url.PathEscape(oldID)+"?force=1&v=0", nil, nil); dErr == nil && delResp != nil {
+		_ = delResp.Body.Close()
+	}
+	dcancel()
 	return res, nil
 }

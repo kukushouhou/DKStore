@@ -464,7 +464,7 @@ func (p *ComposeStreamParser) parseLine(rawLine string) {
 	}
 
 	lower := strings.ToLower(clean)
-	// 检测明显的守护进程或仓库拉取致命错误
+	// 检测明显的守护进程、Compose CLI 校验或仓库拉取致命错误
 	if p.fatalErr == "" {
 		for _, marker := range []string{
 			"error response from daemon:",
@@ -473,11 +473,24 @@ func (p *ComposeStreamParser) parseLine(rawLine string) {
 			"manifest unknown",
 			"no matching manifest",
 			"failed to solve:",
+			"validating ",
+			"yaml: ",
+			"additional properties ",
+			"declared as external, but could not be found",
+			"bind source path does not exist",
+			"address already in use",
+			"port is already allocated",
+			"no space left on device",
+			"failed to create shim task",
+			"oci runtime create failed",
 		} {
 			if strings.Contains(lower, marker) {
 				p.fatalErr = clean
 				break
 			}
+		}
+		if p.fatalErr == "" && ((strings.HasPrefix(lower, "network ") || strings.HasPrefix(lower, "volume ")) && strings.Contains(lower, " not found")) {
+			p.fatalErr = clean
 		}
 	}
 

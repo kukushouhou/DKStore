@@ -6,6 +6,7 @@ import {
   classifyCredentialScopeKind,
   formatCredentialScopeDisplay,
   isBindMountPath,
+  isDsmStandaloneUnsupportedBindPath,
   isNamedComposeVolume,
   normalizeRestart,
   parseComposeServices,
@@ -366,4 +367,60 @@ test('parseComposeServices extracts container_name and validatePortRow selfRunni
   )
   assert.equal(changedOccupiedRes.isOccupied, true)
   assert.equal(changedOccupiedRes.hasError, true)
+})
+
+test('parseDockerRunCommand handles --platform/--pull/--mount and preserves volume modifiers & externalVolumes', () => {
+  const parsed = parseDockerRunCommand(
+    'docker run -d --name clouddrive --platform linux/amd64 --pull always --mount type=bind,source=/mnt/cd2,target=/CloudNAS,bind-propagation=rslave -v /srv/data:/data:ro,Z -v old_vol:/cache cloudnas/clouddrive2:latest',
+    'clouddrive',
+  )
+  assert.equal(parsed.image, 'cloudnas/clouddrive2:latest')
+  assert.deepEqual(parsed.cmdArgs, [])
+  assert.equal(parsed.volumes.length, 3)
+  assert.equal(parsed.volumes[0]?.hostPath, '/mnt/cd2')
+  assert.equal(parsed.volumes[0]?.containerPath, '/CloudNAS')
+  assert.equal(parsed.volumes[0]?.mode, 'rw,rslave')
+  assert.equal(parsed.volumes[1]?.mode, 'ro,Z')
+
+  const rebuiltCmd = buildDockerRunCommand(parsed)
+  assert.equal(rebuiltCmd.includes('-v /mnt/cd2:/CloudNAS:rslave'), true)
+  assert.equal(rebuiltCmd.includes('-v /srv/data:/data:ro,Z'), true)
+  assert.equal(rebuiltCmd.includes('--platform'), true)
+  assert.equal(rebuiltCmd.includes('linux/amd64'), true)
+
+  const migratedYaml = buildComposeYamlFromConfig('clouddrive', parsed, {
+    externalVolumes: new Set(['old_vol']),
+  })
+  assert.equal(migratedYaml.includes('/mnt/cd2:/CloudNAS:rslave'), true)
+  assert.equal(migratedYaml.includes('/srv/data:/data:ro,Z'), true)
+  assert.equal(migratedYaml.includes('  old_vol:\n    external: true'), true)
+})
+
+test('isDsmStandaloneUnsupportedBindPath and parseRegistryInputRef mirror domain isolation & /v2 stripping', () => {
+  assert.equal(isDsmStandaloneUnsupportedBindPath('/volume1/docker/app'), false)
+  assert.equal(isDsmStandaloneUnsupportedBindPath('/volume2/video'), false)
+  assert.equal(isDsmStandaloneUnsupportedBindPath('/var/run/docker.sock'), true)
+  assert.equal(isDsmStandaloneUnsupportedBindPath('/dev/dri'), true)
+  assert.equal(
+    isDsmStandaloneUnsupportedBindPath('/volumeUSB1/usbshare/media', ['/volume1/docker', '/volumeUSB1/usbshare']),
+    false,
+  )
+
+  // Official Docker Hub aliases normalize to docker.io, whereas third-party paid mirrors remain strictly isolated
+  assert.equal(parseRegistryInputRef('https://registry.hub.docker.com/v2/').domain, 'docker.io')
+  assert.deepEqual(parseRegistryInputRef('https://index.docker.io/v1/'), {
+    domain: 'docker.io',
+    segments: [],
+    sampleImage: '',
+  })
+  assert.deepEqual(parseRegistryInputRef('https://docker.1ms.run/v2/'), {
+    domain: 'docker.1ms.run',
+    segments: [],
+    sampleImage: '',
+  })
+  assert.equal(formatCredentialScopeDisplay('docker.1ms.run'), 'docker.1ms.run/*')
+  assert.equal(
+    parseRegistryInputRef('docker.1ms.run/library/nginx:alpine').domain,
+    'docker.1ms.run',
+  )
 })

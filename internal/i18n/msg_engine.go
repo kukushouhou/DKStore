@@ -64,6 +64,7 @@ const (
 	MsgDockerComposeRestored   = "docker.compose_restored"    // %s（已写回原 Compose 文件）
 	MsgDockerComposeRestoreErr = "docker.compose_restore_err" // %s（写回原 Compose 文件失败: %s）
 	MsgDockerComposeRebuildErr = "docker.compose_rebuild_err" // %s（已写回原 Compose 文件，但按原配置恢复运行失败: %s）
+	MsgDockerRollbackFailed    = "docker.rollback_failed"     // %s（自动回滚失败: %s）
 	MsgDockerHTTPStatus        = "docker.http_status"         // HTTP %s: %s
 	MsgDockerProbeFailed       = "docker.probe_failed"        // 读取 Docker /info 失败: %s
 	MsgDockerListFailed        = "docker.list_failed"         // 列出容器失败: %s
@@ -141,6 +142,7 @@ var engineMessages = map[string][2]string{
 	MsgDockerComposeRestored:   {"%s（已写回原 Compose 文件）", "%s (original Compose file restored)"},
 	MsgDockerComposeRestoreErr: {"%s（写回原 Compose 文件失败：%s）", "%s (failed to restore the original Compose file: %s)"},
 	MsgDockerComposeRebuildErr: {"%s（已写回原 Compose 文件，但按原配置恢复运行失败：%s）", "%s (original Compose file restored, but rebuilding with it failed: %s)"},
+	MsgDockerRollbackFailed:    {"%s（自动回滚失败：%s）", "%s (automatic rollback failed: %s)"},
 	MsgDockerHTTPStatus:        {"Docker 返回 HTTP %s：%s", "Docker returned HTTP %s: %s"},
 	MsgDockerProbeFailed:       {"读取 Docker /info 失败：%s", "Failed to read Docker /info: %s"},
 	MsgDockerListFailed:        {"列出容器失败：%s", "Failed to list containers: %s"},

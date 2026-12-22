@@ -128,15 +128,38 @@ func (a *Adapter) UpdateService(
 	)
 	if (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) &&
 		req.Project != nil && len(req.Project.ConfigFiles) > 0 {
+		var fallbackPath string
+		var fallbackBytes []byte
+		type readableCF struct {
+			full string
+			raw  []byte
+		}
+		var readableList []readableCF
 		for _, cf := range req.Project.ConfigFiles {
 			full := resolvePath(req.Project.WorkingDir, cf)
 			if b, err := a.tr.ReadFile(ctx, full); err == nil && len(b) > 0 {
-				composePath = full
-				composeBytes = b
-				sum := sha256.Sum256(b)
-				origComposeSHA = hex.EncodeToString(sum[:])
+				if fallbackPath == "" {
+					fallbackPath = full
+					fallbackBytes = b
+				}
+				readableList = append(readableList, readableCF{full: full, raw: b})
+			}
+		}
+		for i := len(readableList) - 1; i >= 0; i-- {
+			imgs := parseComposeImages(readableList[i].raw, nil)
+			if strings.TrimSpace(imgs[req.ServiceName]) != "" {
+				composePath = readableList[i].full
+				composeBytes = readableList[i].raw
 				break
 			}
+		}
+		if composePath == "" && fallbackPath != "" {
+			composePath = fallbackPath
+			composeBytes = fallbackBytes
+		}
+		if len(composeBytes) > 0 {
+			sum := sha256.Sum256(composeBytes)
+			origComposeSHA = hex.EncodeToString(sum[:])
 		}
 		svcEnvPath, _ = a.resolveProjectEnvFileAndContent(ctx, req.Project, composePath)
 		if svcEnvPath != "" {
@@ -182,20 +205,24 @@ func (a *Adapter) UpdateService(
 		}
 
 		retagRestored := false
+		// 若为浮动标签（如 :latest）更新，拉取阶段已覆盖本地标签，先将旧镜像重新打回原标签
+		if req.OldImageRef != "" && req.OldImageRef == req.TargetImageRef &&
+			curImageID != "" && curImageID != pulledImageID {
+			if err := a.retagLocalImage(rctx, execTr, curImageID, req.OldImageRef); err != nil {
+				addLog("retag previous image %s -> %s skipped/failed: %v", shortID(curImageID), req.OldImageRef, err)
+			} else {
+				retagRestored = true
+				addLog("retagged previous image %s -> %s for rollback", shortID(curImageID), req.OldImageRef)
+			}
+		}
 		if rebuildService && composePath != "" && req.Project != nil {
-			// 若为浮动标签（如 :latest）更新，拉取阶段已覆盖本地标签，先将旧镜像重新打回原标签再重建
-			if req.OldImageRef != "" && req.OldImageRef == req.TargetImageRef &&
-				curImageID != "" && curImageID != pulledImageID {
-				if err := a.retagLocalImage(rctx, execTr, curImageID, req.OldImageRef); err != nil {
-					addLog("retag previous image %s -> %s skipped/failed: %v", shortID(curImageID), req.OldImageRef, err)
-				} else {
-					retagRestored = true
-					addLog("retagged previous image %s -> %s for compose rollback", shortID(curImageID), req.OldImageRef)
-				}
+			rbWorkDir := strings.TrimSpace(req.Project.WorkingDir)
+			if rbWorkDir == "" {
+				rbWorkDir = posixDirOf(composePath)
 			}
 			if _, rbErr := execTr.ExecComposeService(
 				rctx,
-				req.Project.WorkingDir,
+				rbWorkDir,
 				req.Project.ConfigFiles,
 				req.Project.EnvFiles,
 				req.Project.Name,
@@ -208,25 +235,54 @@ func (a *Adapter) UpdateService(
 			addLog("restored compose service %s (wasRunning=%v)", req.ServiceName, wasRunning)
 		}
 
-		if filesRestored || retagRestored {
+		if filesRestored || (retagRestored && rebuildService) {
 			return i18n.EngineDetail(i18n.MsgDockerComposeRestored, detail)
 		}
 		return detail
 	}
 
-	// 2. 拉取目标镜像并流式解析分层进度（立项文档 §7.1 / §7.3 / A04 / 附录 E.1）
-	emit(platform.PullProgress{
-		Phase:      "pulling",
-		StatusText: "Pulling image " + req.TargetImageRef,
-		Percent:    0,
-		LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", req.TargetImageRef),
-	})
-	addLog("pulling image: %s", req.TargetImageRef)
-	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairs(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.LayerSizes, req.MirrorPairs, emit, req.TargetRepoDigest)
-	if err != nil {
-		return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
+	// 2. 拉取目标镜像并流式解析分层进度（或回退时直接复用宿主机本地旧镜像）
+	var newImageID, newRepoDigest string
+	if req.LocalImageOnly && strings.TrimSpace(req.LocalImageID) != "" {
+		if !a.HasLocalImage(ctx, req.LocalImageID) {
+			return nil, &platform.UpdateError{
+				Code:    "pull_failed",
+				Message: i18n.EngineDetail(i18n.MsgDockerInspectPulled, "local rollback image missing: "+shortID(req.LocalImageID)),
+			}
+		}
+		if tagErr := a.retagLocalImage(ctx, execTr, req.LocalImageID, req.TargetImageRef); tagErr != nil {
+			return nil, &platform.UpdateError{Code: "pull_failed", Message: tagErr.Error()}
+		}
+		newImageID = req.LocalImageID
+		var ii imageInspect
+		if a.getJSON(ctx, "/images/"+url.PathEscape(req.LocalImageID)+"/json", &ii) == nil {
+			if ii.ID != "" {
+				newImageID = ii.ID
+			}
+			fromImg, _ := splitPullImageAndTag(req.TargetImageRef)
+			newRepoDigest = pickDigestForRepo(fromImg, ii.RepoDigests)
+		}
+		emit(platform.PullProgress{
+			Phase:      "pulling",
+			StatusText: "Using local cached image " + shortID(newImageID),
+			Percent:    85,
+			LogChunk:   fmt.Sprintf("Using local image %s -> %s (skipping remote pull)\r\n", shortID(newImageID), req.TargetImageRef),
+		})
+		addLog("using local image for rollback: id=%s digest=%s", shortID(newImageID), newRepoDigest)
+	} else {
+		emit(platform.PullProgress{
+			Phase:      "pulling",
+			StatusText: "Pulling image " + req.TargetImageRef,
+			Percent:    0,
+			LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", req.TargetImageRef),
+		})
+		addLog("pulling image: %s", req.TargetImageRef)
+		newImageID, newRepoDigest, err = a.pullImageWithMirrorPairsAndAuth(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.MirrorAuths, req.LayerSizes, req.MirrorPairs, emit, req.TargetRepoDigest)
+		if err != nil {
+			return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
+		}
+		addLog("image pulled: id=%s digest=%s", shortID(newImageID), newRepoDigest)
 	}
-	addLog("image pulled: id=%s digest=%s", shortID(newImageID), newRepoDigest)
 
 	// 3. 重建指定服务（立项文档 §7.1 / §7.2 / A13）
 	emit(platform.PullProgress{
@@ -271,12 +327,16 @@ func (a *Adapter) UpdateService(
 			}
 		}
 
+		composeWorkDir := strings.TrimSpace(req.Project.WorkingDir)
+		if composeWorkDir == "" {
+			composeWorkDir = posixDirOf(composePath)
+		}
 		var out string
 		var cErr error
 		if streamTr, ok := execTr.(transport.StreamingComposeTransport); ok {
 			out, cErr = streamTr.ExecComposeServiceStream(
 				ctx,
-				req.Project.WorkingDir,
+				composeWorkDir,
 				req.Project.ConfigFiles,
 				req.Project.EnvFiles,
 				req.Project.Name,
@@ -294,7 +354,7 @@ func (a *Adapter) UpdateService(
 		} else {
 			out, cErr = execTr.ExecComposeService(
 				ctx,
-				req.Project.WorkingDir,
+				composeWorkDir,
 				req.Project.ConfigFiles,
 				req.Project.EnvFiles,
 				req.Project.Name,
@@ -357,7 +417,7 @@ func (a *Adapter) UpdateService(
 		if rollbackEngineOld != nil {
 			if rbErr := rollbackEngineOld(); rbErr != nil {
 				addLog("verify failed, rollback to previous backup container %s FAILED: %v", shortID(targetContainerID), rbErr)
-				detail = detail + " (rollback failed: " + rbErr.Error() + ")"
+				detail = i18n.EngineDetail(i18n.MsgDockerRollbackFailed, detail, rbErr.Error())
 			} else {
 				addLog("verify failed, rolled back to previous backup container %s", shortID(targetContainerID))
 			}
@@ -903,11 +963,55 @@ func ReplaceServiceImageInYAML(raw []byte, serviceName, newImage string) ([]byte
 // replaceServiceImageInYAML 精确替换 Compose YAML 中指定服务块下的 image: 行，完全保留原文件注释、缩进与其他服务配置。
 func replaceServiceImageInYAML(raw []byte, serviceName, newImage string) ([]byte, bool) {
 	lines := strings.Split(string(raw), "\n")
+	reImg := regexp.MustCompile(`^(\s*image\s*:\s*)("[^"]*"|'[^']*'|[^\s#]+)(.*)$`)
+
+	// 优先使用 yaml.v3 AST 精确定位 services.<serviceName>.image 所在行（自动兼容引号服务名并排除 labels 等子级 image 键）
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err == nil && len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode {
+		top := doc.Content[0]
+		for i := 0; i+1 < len(top.Content); i += 2 {
+			if top.Content[i].Value != "services" || top.Content[i+1].Kind != yaml.MappingNode {
+				continue
+			}
+			svcsMap := top.Content[i+1]
+			for j := 0; j+1 < len(svcsMap.Content); j += 2 {
+				if svcsMap.Content[j].Value != serviceName || svcsMap.Content[j+1].Kind != yaml.MappingNode {
+					continue
+				}
+				svcBody := svcsMap.Content[j+1]
+				for k := 0; k+1 < len(svcBody.Content); k += 2 {
+					imgKey := svcBody.Content[k]
+					imgVal := svcBody.Content[k+1]
+					if imgKey.Value == "image" && imgVal.Kind == yaml.ScalarNode && imgKey.Line == imgVal.Line &&
+						imgVal.Line >= 1 && imgVal.Line <= len(lines) {
+						idx := imgVal.Line - 1
+						cr := ""
+						lineNoCR := lines[idx]
+						if strings.HasSuffix(lineNoCR, "\r") {
+							cr = "\r"
+							lineNoCR = strings.TrimSuffix(lineNoCR, "\r")
+						}
+						if m := reImg.FindStringSubmatch(lineNoCR); m != nil {
+							replVal := newImage
+							if len(m[2]) >= 2 && ((m[2][0] == '"' && m[2][len(m[2])-1] == '"') || (m[2][0] == '\'' && m[2][len(m[2])-1] == '\'')) {
+								q := string(m[2][0])
+								replVal = q + newImage + q
+							}
+							lines[idx] = m[1] + replVal + m[3] + cr
+							return []byte(strings.Join(lines, "\n")), true
+						}
+					}
+				}
+			}
+		}
+		return raw, false
+	}
+
 	inServices := false
 	servicesIndent := -1
 	inTargetSvc := false
 	targetSvcIndent := -1
-	reImg := regexp.MustCompile(`^(\s*image\s*:\s*)([^\s#]+)(.*)$`)
+	svcDirectChildIndent := -1
 
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
@@ -933,21 +1037,32 @@ func replaceServiceImageInYAML(raw []byte, serviceName, newImage string) ([]byte
 
 		if inTargetSvc && indent <= targetSvcIndent {
 			inTargetSvc = false
+			svcDirectChildIndent = -1
 		}
 
 		if !inTargetSvc {
-			// 匹配服务名行，如 "  web:"
-			if strings.HasPrefix(trimmed, serviceName+":") {
-				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, serviceName+":"))
-				if rest == "" || strings.HasPrefix(rest, "#") {
-					inTargetSvc = true
-					targetSvcIndent = indent
+			for _, prefix := range []string{serviceName + ":", `"` + serviceName + `":`, `'` + serviceName + `':`} {
+				if strings.HasPrefix(trimmed, prefix) {
+					rest := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+					if rest == "" || strings.HasPrefix(rest, "#") {
+						inTargetSvc = true
+						targetSvcIndent = indent
+						svcDirectChildIndent = -1
+					}
+					break
 				}
 			}
 			continue
 		}
 
-		// 在目标服务块内查找 image:
+		if svcDirectChildIndent < 0 {
+			svcDirectChildIndent = indent
+		}
+		if indent != svcDirectChildIndent {
+			continue
+		}
+
+		// 在目标服务块直接子级查找 image:
 		cr := ""
 		lineNoCR := line
 		if strings.HasSuffix(line, "\r") {
@@ -1418,7 +1533,11 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	composePath := origComposePath
 
 	if customTarget != "" {
-		normTarget := normalizeComposePosixPath(customTarget)
+		cleanTarget, vErr := transport.ValidateFullWriteFilePath(customTarget)
+		if vErr != nil {
+			return vErr
+		}
+		normTarget := normalizeComposePosixPath(cleanTarget)
 		if normTarget == "" || normTarget == "/" || platform.IsProtectedHostPath(posixDirOf(normTarget)) {
 			return i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 		}
@@ -1661,7 +1780,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 					continue
 				}
 				seenRef[ref] = true
-				if _, _, pErr := a.pullImageWithMirrorPairs(ctx, execTr, ref, opts.RegistryAuths[ref], opts.LayerSizes, opts.MirrorPairs, emit); pErr != nil {
+				if _, _, pErr := a.pullImageWithMirrorPairsAndAuth(ctx, execTr, ref, opts.RegistryAuths[ref], opts.MirrorAuths, opts.LayerSizes, opts.MirrorPairs, emit); pErr != nil {
 					prePullOK = false
 					runErr = fmt.Errorf("compose pull: %w", pErr)
 					break

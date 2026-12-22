@@ -119,11 +119,12 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Lint & build embedded frontend
+      - name: Lint, test & build embedded frontend
         working-directory: web
         run: |
           npm ci
           npm run lint
+          npm test
           npm run build
 
       - name: Run Go vet & unit tests
@@ -158,14 +159,14 @@ jobs:
           git tag -a "${TAG_NAME}" "${GITHUB_SHA}" -m "Release ${TAG_NAME}"
           git push origin "${TAG_NAME}"
 
-      - name: Publish GitHub Release & upload packages
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.detect.outputs.version }}
           name: DKStore ${{ needs.detect.outputs.version }}
           body_path: dist/RELEASE_NOTES.md
+          draft: true
           prerelease: ${{ needs.detect.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ needs.detect.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: |
             dist/*.spk
             dist/*.fpk
@@ -176,6 +177,17 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS.txt
             dist/latest.json
+
+      - name: Publish GitHub Release after all assets uploaded
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRE: ${{ needs.detect.outputs.is_prerelease }}
+        run: |
+          if [[ "${IS_PRE}" != "true" ]]; then
+            gh release edit "${{ needs.detect.outputs.version }}" --repo "${{ github.repository }}" --draft=false --latest
+          else
+            gh release edit "${{ needs.detect.outputs.version }}" --repo "${{ github.repository }}" --draft=false --latest=false
+          fi
 
       - name: Update rolling prerelease manifest pointer for beta self-updates
         if: needs.detect.outputs.is_prerelease == 'true'
@@ -214,6 +226,7 @@ jobs:
           IS_PRE: ${{ needs.detect.outputs.is_prerelease }}
           PRE_CHAN: ${{ needs.detect.outputs.pre_channel }}
         run: |
+          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           {
             echo "tags<<EOF"
             echo "ghcr.io/${REPO_LOWER}:${VER_TAG}"
@@ -224,6 +237,7 @@ jobs:
               fi
             else
               echo "ghcr.io/${REPO_LOWER}:latest"
+              echo "ghcr.io/${REPO_LOWER}:beta"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -244,6 +258,6 @@ jobs:
           push: true
           build-args: |
             VERSION=${{ needs.detect.outputs.version }}
-            COMMIT=${{ github.sha }}
+            COMMIT=${{ steps.docker_tags.outputs.short_sha }}
             REPO=${{ github.repository }}
           tags: ${{ steps.docker_tags.outputs.tags }}

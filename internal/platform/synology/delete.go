@@ -42,6 +42,26 @@ type dsmDeletePlan struct {
 	shares           []dsmShareEntry
 }
 
+func normalizeAndClassifyDSMRealHostPath(shares []dsmShareEntry, rawHostPath string) (sharePath, normRealPath string, protected bool, reason string) {
+	trimmed := strings.TrimSpace(rawHostPath)
+	if trimmed == "" {
+		return "", "", true, "system_protected"
+	}
+	sp, rp, ok := resolveDSMRealHostPathWithShares(shares, trimmed)
+	if !ok {
+		norm := platform.NormalizeHostPath(trimmed)
+		if norm == "" || platform.IsProtectedHostPath(norm) {
+			return "", norm, true, "system_protected"
+		}
+		return "", norm, true, "dsm_api_host_path_unsupported"
+	}
+	norm := platform.NormalizeHostPath(rp)
+	if norm == "" || isDSMSharedFolderRoot(sp) || platform.IsProtectedHostPath(norm) {
+		return sp, norm, true, "system_protected"
+	}
+	return sp, norm, false, ""
+}
+
 func normalizeAndClassifyDSMPath(shares []dsmShareEntry, rawPath string) (sharePath, normRealPath string, protected bool, reason string) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
@@ -151,12 +171,17 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 	extractDetailedMounts := func(det dsmContainerDetailed, prof map[string]any) (hostPaths []string, volumes []string) {
 		seenP := make(map[string]bool)
 		seenV := make(map[string]bool)
-		addP := func(raw string) {
+		addP := func(raw string, fromEngine bool) {
 			trimmed := strings.TrimSpace(raw)
 			if trimmed == "" || trimmed == "/etc/localtime" || trimmed == "/etc/timezone" {
 				return
 			}
-			_, norm, _, _ := normalizeAndClassifyDSMPath(shares, trimmed)
+			var norm string
+			if fromEngine {
+				_, norm, _, _ = normalizeAndClassifyDSMRealHostPath(shares, trimmed)
+			} else {
+				_, norm, _, _ = normalizeAndClassifyDSMPath(shares, trimmed)
+			}
 			if norm == "" || norm == "/etc/localtime" || norm == "/etc/timezone" || seenP[norm] {
 				return
 			}
@@ -176,14 +201,14 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 				addV(m.Name)
 			case "bind", "":
 				if strings.TrimSpace(m.Source) != "" {
-					addP(m.Source)
+					addP(m.Source, true)
 				}
 			}
 		}
 		if prof != nil {
 			for _, vb := range extractDSMVolumes(prof) {
 				if vb.HostPath != "" {
-					addP(vb.HostPath)
+					addP(vb.HostPath, false)
 				}
 			}
 		}
@@ -310,16 +335,23 @@ func (a *Adapter) inspectDSMDeletePlan(
 	}
 
 	type rawBindItem struct {
-		src string
-		dst string
-		rw  bool
+		src        string
+		dst        string
+		rw         bool
+		fromEngine bool
 	}
 	addBind := func(b rawBindItem, isProj bool, normWorkDir string, workProtected bool) {
 		trimmed := strings.TrimSpace(b.src)
 		if trimmed == "" || trimmed == "/etc/localtime" || trimmed == "/etc/timezone" {
 			return
 		}
-		_, normSrc, prot, reason := normalizeAndClassifyDSMPath(shares, trimmed)
+		var normSrc, reason string
+		var prot bool
+		if b.fromEngine {
+			_, normSrc, prot, reason = normalizeAndClassifyDSMRealHostPath(shares, trimmed)
+		} else {
+			_, normSrc, prot, reason = normalizeAndClassifyDSMPath(shares, trimmed)
+		}
 		if normSrc == "" || normSrc == "/etc/localtime" || normSrc == "/etc/timezone" {
 			return
 		}
@@ -338,7 +370,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 			})
 			return
 		}
-		defaultSel := true
+		defaultSel := isProj
 		itemReason := ""
 		if !b.rw {
 			defaultSel = false
@@ -549,9 +581,10 @@ func (a *Adapter) inspectDSMDeletePlan(
 						}
 					case "bind", "":
 						rawBinds = append(rawBinds, rawBindItem{
-							src: m.Source,
-							dst: m.Destination,
-							rw:  rw,
+							src:        m.Source,
+							dst:        m.Destination,
+							rw:         rw,
+							fromEngine: true,
 						})
 					}
 				}
@@ -569,7 +602,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 								Protected:     false,
 							})
 						} else if strings.TrimSpace(m.Source) != "" {
-							rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw})
+							rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw, fromEngine: true})
 						}
 					}
 					for _, vb := range extractDSMVolumes(prof) {
@@ -633,10 +666,8 @@ func (a *Adapter) inspectDSMDeletePlan(
 			rawWorkDir = strings.TrimSpace(project.WorkingDir)
 		}
 		var rawBinds []rawBindItem
-		projMatchSet := map[string]bool{strings.ToLower(projName): true}
 		for _, c := range containers {
-			if !strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) &&
-				!docker.MatchesExemptContainerName(c.Name, projMatchSet) {
+			if c.IsPackage || !strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) {
 				continue
 			}
 			cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
@@ -665,7 +696,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 								Protected:     false,
 							})
 						} else if strings.TrimSpace(m.Source) != "" {
-							rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw})
+							rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw, fromEngine: true})
 						}
 					}
 					for _, vb := range extractDSMVolumes(prof) {
@@ -760,7 +791,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 				}
 			case "bind", "":
 				if strings.TrimSpace(m.Source) != "" {
-					rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw})
+					rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw, fromEngine: true})
 				}
 			}
 		}
@@ -1252,6 +1283,28 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 					res.RemovedFiles += len(selectedVolItems)
 				} else {
 					recordVolumeFailures(fbErr)
+				}
+			}
+		}
+		// 兜底清扫：若 cleanProject 部分失败导致项目容器残留，逐个停止并删除
+		if remList, lErr := a.dsmCli.ListContainers(ctx); lErr == nil && len(remList) > 0 {
+			wantNames := make(map[string]bool, len(prev.Containers))
+			for _, n := range prev.Containers {
+				wantNames[n] = true
+			}
+			for _, rc := range remList {
+				if rc.IsPackage {
+					continue
+				}
+				rcName := strings.TrimPrefix(strings.TrimSpace(rc.Name), "/")
+				if rcName == "" {
+					continue
+				}
+				if wantNames[rcName] || (plan.projectName != "" && strings.EqualFold(strings.TrimSpace(rc.Label("com.docker.compose.project")), plan.projectName)) {
+					if rc.IsRunning() {
+						_ = a.dsmCli.StopContainer(ctx, rcName)
+					}
+					_ = a.dsmCli.DeleteContainer(ctx, rcName)
 				}
 			}
 		}
@@ -1770,9 +1823,9 @@ func (c *dsmClient) DeleteImage(ctx context.Context, imageRef string) error {
 	primaryRepo := strippedRepo
 	fallbackRepo := repo
 	if regURL != "" {
-		// 第三方仓库（如 ghcr.io/foo/bar）在本地 Docker 中保留完整域名前缀，优先精确删除带域名的标签，避免误删同名 Docker Hub 镜像
+		// 第三方仓库（如 ghcr.io/foo/bar）在本地 Docker 中保留完整域名前缀，严禁回退删除剥离域名后的 strippedRepo，避免误删同名 Docker Hub 镜像
 		primaryRepo = repo
-		fallbackRepo = strippedRepo
+		fallbackRepo = ""
 	}
 	items := []map[string]string{
 		{

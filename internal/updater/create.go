@@ -368,12 +368,12 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 	svcKey := fmt.Sprintf("%s/%s", appKey, firstSvc)
 
 	s.mu.Lock()
-	if active, ok := s.activeJobs[svcKey]; ok && (active.Status == "running" || active.Status == "queued") {
+	if active, ok := s.findActiveJobLocked(svcKey, appKey); ok {
 		s.mu.Unlock()
 		loc := active.LocalizeFor(lang)
 		return &loc, nil
 	}
-	s.activeJobs[svcKey] = Job{ServiceKey: svcKey, Status: "queued", Phase: "precheck"}
+	s.activeJobs[svcKey] = Job{HostID: hostID, AppKey: appKey, ServiceKey: svcKey, Kind: "create", Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
 
 	cleanupPlaceholder := func() {
@@ -469,12 +469,12 @@ func (s *Service) StartCreateStandalone(ctx context.Context, req CreateStandalon
 	svcKey := appKey + "/main"
 
 	s.mu.Lock()
-	if active, ok := s.activeJobs[svcKey]; ok && (active.Status == "running" || active.Status == "queued") {
+	if active, ok := s.findActiveJobLocked(svcKey, appKey); ok {
 		s.mu.Unlock()
 		loc := active.LocalizeFor(lang)
 		return &loc, nil
 	}
-	s.activeJobs[svcKey] = Job{ServiceKey: svcKey, Status: "queued", Phase: "precheck"}
+	s.activeJobs[svcKey] = Job{HostID: hostID, AppKey: appKey, ServiceKey: svcKey, Kind: "create", Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
 
 	cleanupPlaceholder := func() {
@@ -662,6 +662,7 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 	}
 
 	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)
+	mirrorAuths := s.resolveMirrorAuths(ctx, mirrorPairs)
 	j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, j.TargetImageRef)
 
 	var layerSizes map[string]int64
@@ -697,6 +698,7 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 		LayerSizes:       layerSizes,
 		MirrorPairs:      mirrorPairs,
 		RegistryAuths:    regAuths,
+		MirrorAuths:      mirrorAuths,
 	}, func(p platform.PullProgress) {
 		tracker.handleProgress(ctx, &j, p)
 	})
@@ -773,11 +775,10 @@ func (s *Service) executeCreateStandaloneJob(j Job, req CreateStandaloneSubmitRe
 
 	var regAuth string
 	if s.reg != nil {
-		if pr, pErr := version.ParseImageRef(req.ImageRef); pErr == nil {
-			regAuth = s.reg.DockerAuthHeaderForRef(ctx, pr)
-		}
+		regAuth = s.reg.DockerAuthHeaderForImageRef(ctx, req.ImageRef)
 	}
 	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)
+	mirrorAuths := s.resolveMirrorAuths(ctx, mirrorPairs)
 	j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, req.ImageRef)
 	layerSizes := s.prefetchLayerSizes(ctx, "", h, req.ImageRef)
 
@@ -790,6 +791,7 @@ func (s *Service) executeCreateStandaloneJob(j Job, req CreateStandaloneSubmitRe
 		ContainerName:   req.ContainerName,
 		ImageRef:        req.ImageRef,
 		RegistryAuthB64: regAuth,
+		MirrorAuths:     mirrorAuths,
 		StartAfter:      startAfter,
 		LayerSizes:      layerSizes,
 		MirrorPairs:     mirrorPairs,

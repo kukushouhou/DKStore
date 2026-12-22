@@ -100,9 +100,9 @@ type cachedToken struct {
 }
 
 type flightCall struct {
-	wg  sync.WaitGroup
-	val any
-	err error
+	done chan struct{}
+	val  any
+	err  error
 }
 
 type flightGroup struct {
@@ -111,28 +111,50 @@ type flightGroup struct {
 }
 
 func (g *flightGroup) do(key string, fn func() (any, error)) (any, error) {
+	return g.doCtx(context.Background(), key, func(_ context.Context) (any, error) {
+		return fn()
+	})
+}
+
+func (g *flightGroup) doCtx(ctx context.Context, key string, fn func(context.Context) (any, error)) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g.mu.Lock()
 	if g.calls == nil {
 		g.calls = make(map[string]*flightCall)
 	}
 	if c, ok := g.calls[key]; ok {
 		g.mu.Unlock()
-		c.wg.Wait()
-		return c.val, c.err
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	c := &flightCall{}
-	c.wg.Add(1)
+	c := &flightCall{done: make(chan struct{})}
 	g.calls[key] = c
 	g.mu.Unlock()
 
-	defer func() {
-		g.mu.Lock()
-		delete(g.calls, key)
-		g.mu.Unlock()
-		c.wg.Done()
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+		defer cancel()
+		defer func() {
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn(bgCtx)
 	}()
-	c.val, c.err = fn()
-	return c.val, c.err
+
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 type checkSessionKey struct{}
@@ -295,8 +317,8 @@ func (c *Client) CheckManifestEx(ctx context.Context, ref version.ParsedRef, opt
 		}
 	}
 
-	val, err := c.flight.do("mf:"+sessKey, func() (any, error) {
-		return c.fetchManifestRemote(ctx, ref, tag, repoKey, cacheKey, localDig, opts)
+	val, err := c.flight.doCtx(ctx, "mf:"+sessKey, func(fCtx context.Context) (any, error) {
+		return c.fetchManifestRemote(fCtx, ref, tag, repoKey, cacheKey, localDig, opts)
 	})
 	if err != nil {
 		return nil, err
@@ -2528,6 +2550,7 @@ func (c *Client) fetchOCITagsList(ctx context.Context, reg, repo string, maxPage
 }
 
 func parseLinkNextURL(baseURL, linkHeader string) string {
+	baseU, baseErr := url.Parse(baseURL)
 	for _, part := range strings.Split(linkHeader, ",") {
 		part = strings.TrimSpace(part)
 		if !strings.Contains(strings.ToLower(part), `rel="next"`) && !strings.Contains(strings.ToLower(part), `rel=next`) {
@@ -2540,6 +2563,10 @@ func parseLinkNextURL(baseURL, linkHeader string) string {
 		}
 		raw := strings.TrimSpace(part[start+1 : end])
 		if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+			nextU, err := url.Parse(raw)
+			if err != nil || baseErr != nil || !strings.EqualFold(nextU.Host, baseU.Host) || !strings.EqualFold(nextU.Scheme, baseU.Scheme) {
+				return ""
+			}
 			return raw
 		}
 		if strings.HasPrefix(raw, "/") {
@@ -2552,7 +2579,7 @@ func parseLinkNextURL(baseURL, linkHeader string) string {
 
 func (c *Client) doRegistryRequest(ctx context.Context, reg, repo, method, targetURL, accept string) (*http.Response, []byte, error) {
 	creds, _ := c.getCredentialForRepo(ctx, reg, repo)
-	tokenKey := reg + "/" + repo
+	tokenKey := NormalizeCredentialRegistryHost(reg) + "/" + repo
 	tok := c.getCachedToken(tokenKey)
 
 	send := func(bearer string, basic *Creds) (*http.Response, []byte, error) {
@@ -2577,28 +2604,36 @@ func (c *Client) doRegistryRequest(ctx context.Context, reg, repo, method, targe
 		return resp, body, nil
 	}
 
-	resp, body, err := send(tok, creds)
+	// 首个请求仅携带已缓存的同作用域 Bearer Token，绝不预发明文 Basic Auth
+	resp, body, err := send(tok, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		www := resp.Header.Get("WWW-Authenticate")
-		flightKey := "tok:" + tokenKey + "|" + www
-		val, authErr := c.flight.do(flightKey, func() (any, error) {
-			if cur := c.getCachedToken(tokenKey); cur != "" && cur != tok {
-				return cur, nil
-			}
-			t, aErr := c.acquireBearerToken(ctx, www, creds)
-			if aErr == nil && t != "" {
-				c.setCachedToken(tokenKey, t)
-			}
-			return t, aErr
-		})
-		newTok, _ := val.(string)
-		if authErr == nil && newTok != "" {
-			resp, body, err = send(newTok, nil)
+		www := strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))
+		if strings.HasPrefix(strings.ToLower(www), "basic ") && creds != nil && creds.Username != "" {
+			resp, body, err = send("", creds)
 			if err != nil {
 				return nil, nil, err
+			}
+		} else if strings.HasPrefix(strings.ToLower(www), "bearer ") {
+			flightKey := "tok:" + tokenKey + "|" + www
+			val, authErr := c.flight.doCtx(ctx, flightKey, func(fCtx context.Context) (any, error) {
+				if cur := c.getCachedToken(tokenKey); cur != "" && cur != tok {
+					return cur, nil
+				}
+				t, ttl, aErr := c.acquireBearerTokenForTarget(fCtx, targetURL, www, creds)
+				if aErr == nil && t != "" {
+					c.setCachedTokenWithTTL(tokenKey, t, ttl)
+				}
+				return t, aErr
+			})
+			newTok, _ := val.(string)
+			if authErr == nil && newTok != "" {
+				resp, body, err = send(newTok, nil)
+				if err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 	}
@@ -2608,20 +2643,44 @@ func (c *Client) doRegistryRequest(ctx context.Context, reg, repo, method, targe
 	return resp, body, nil
 }
 
-// acquireBearerToken 解析 WWW-Authenticate: Bearer realm="...",service="...",scope="..." 并获取 token。
+// acquireBearerToken 兼容原有调用签名。
 func (c *Client) acquireBearerToken(ctx context.Context, header string, creds *Creds) (string, error) {
-	if !strings.HasPrefix(strings.ToLower(header), "bearer ") {
-		return "", errors.New("not bearer challenge")
+	tok, _, err := c.acquireBearerTokenForTarget(ctx, "", header, creds)
+	return tok, err
+}
+
+// acquireBearerTokenForTarget 解析 WWW-Authenticate: Bearer realm="...",service="...",scope="..." 并安全换取 token。
+func (c *Client) acquireBearerTokenForTarget(ctx context.Context, targetURL, header string, creds *Creds) (string, time.Duration, error) {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(header)), "bearer ") {
+		return "", 0, errors.New("not bearer challenge")
 	}
-	params := parseAuthHeaderParams(header[7:])
+	params := parseAuthHeaderParams(strings.TrimSpace(header)[7:])
 	realm := params["realm"]
 	if realm == "" {
-		return "", errors.New("missing realm")
+		return "", 0, errors.New("missing realm")
 	}
 	u, err := url.Parse(realm)
-	if err != nil {
-		return "", err
+	if err != nil || u.Host == "" {
+		return "", 0, errors.New("invalid realm url")
 	}
+	// 安全校验：携带凭据换票时，realm 必须使用 https://；仅当 realm 与原仓库同主机（如局域网无证书自建 HTTP 仓库或本地测试）时允许 http://。
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" {
+		allowPlainHTTP := false
+		if scheme == "http" {
+			if creds == nil || creds.Username == "" {
+				allowPlainHTTP = true
+			} else if targetURL != "" {
+				if tu, tErr := url.Parse(targetURL); tErr == nil && strings.EqualFold(tu.Hostname(), u.Hostname()) {
+					allowPlainHTTP = true
+				}
+			}
+		}
+		if !allowPlainHTTP {
+			return "", 0, errors.New("insecure non-https bearer realm rejected")
+		}
+	}
+
 	q := u.Query()
 	if s := params["service"]; s != "" {
 		q.Set("service", s)
@@ -2633,40 +2692,81 @@ func (c *Client) acquireBearerToken(ctx context.Context, header string, creds *C
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if creds != nil && creds.Username != "" {
 		req.SetBasicAuth(creds.Username, creds.Secret)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("token status %d", resp.StatusCode)
+		return "", 0, fmt.Errorf("token status %d", resp.StatusCode)
 	}
 	var payload struct {
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return "", err
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return "", 0, err
+	}
+	ttl := 4 * time.Minute
+	if payload.ExpiresIn > 0 {
+		candTTL := time.Duration(payload.ExpiresIn)*time.Second - 10*time.Second
+		if candTTL < 15*time.Second {
+			candTTL = 15 * time.Second
+		} else if candTTL > 10*time.Minute {
+			candTTL = 10 * time.Minute
+		}
+		ttl = candTTL
 	}
 	if payload.Token != "" {
-		return payload.Token, nil
+		return payload.Token, ttl, nil
 	}
-	return payload.AccessToken, nil
+	return payload.AccessToken, ttl, nil
 }
 
 func parseAuthHeaderParams(s string) map[string]string {
 	out := make(map[string]string)
-	for _, part := range strings.Split(s, ",") {
+	var parts []string
+	inQuote := false
+	escaped := false
+	start := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if ch == ',' && !inQuote {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	if start <= len(s) {
+		parts = append(parts, s[start:])
+	}
+	for _, part := range parts {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
 			continue
 		}
-		out[strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
+		val := strings.TrimSpace(v)
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			val = strings.ReplaceAll(val[1:len(val)-1], `\"`, `"`)
+		}
+		out[strings.ToLower(strings.TrimSpace(k))] = val
 	}
 	return out
 }
@@ -2792,10 +2892,10 @@ func (c *Client) isGitHubUpstreamNotFound(ctx context.Context, regLower, reposit
 		}
 	}
 
-	val, _ := c.flight.do("up404:"+cacheKey, func() (any, error) {
+	val, _ := c.flight.doCtx(ctx, "up404:"+cacheKey, func(fCtx context.Context) (any, error) {
 		allProbedOK := true
 		for _, target := range urls {
-			nf, reached := c.probeURLNotFound(ctx, target)
+			nf, reached := c.probeURLNotFound(fCtx, target)
 			if nf {
 				c.putCache(ctx, cacheKey, []byte("1"), 30*time.Minute)
 				return true, nil
@@ -2833,8 +2933,8 @@ func (c *Client) isDockerHubNamespaceNotFound(ctx context.Context, repository st
 	}
 
 	target := fmt.Sprintf("%s/v2/users/%s", strings.TrimRight(c.hubAPIBase(), "/"), url.PathEscape(owner))
-	val, _ := c.flight.do("up404:"+cacheKey, func() (any, error) {
-		nf, reached := c.probeURLNotFound(ctx, target)
+	val, _ := c.flight.doCtx(ctx, "up404:"+cacheKey, func(fCtx context.Context) (any, error) {
+		nf, reached := c.probeURLNotFound(fCtx, target)
 		if nf {
 			c.putCache(ctx, cacheKey, []byte("1"), 30*time.Minute)
 			return true, nil
@@ -2939,17 +3039,25 @@ func (c *Client) getCachedToken(key string) string {
 }
 
 func (c *Client) setCachedToken(key, tok string) {
+	c.setCachedTokenWithTTL(key, tok, 4*time.Minute)
+}
+
+func (c *Client) setCachedTokenWithTTL(key, tok string, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = 4 * time.Minute
+	}
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
-	c.tokens[key] = cachedToken{token: tok, expiresAt: time.Now().Add(4 * time.Minute)}
+	c.tokens[key] = cachedToken{token: tok, expiresAt: time.Now().Add(ttl)}
 }
 
 func (c *Client) clearCachedTokens(reg string) {
-	prefix := strings.ToLower(strings.TrimSpace(reg)) + "/"
+	norm := NormalizeCredentialRegistryHost(reg)
+	raw := strings.ToLower(strings.TrimSpace(reg))
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
 	for k := range c.tokens {
-		if strings.HasPrefix(k, prefix) {
+		if (norm != "" && strings.HasPrefix(k, norm+"/")) || (raw != "" && strings.HasPrefix(k, raw+"/")) {
 			delete(c.tokens, k)
 		}
 	}

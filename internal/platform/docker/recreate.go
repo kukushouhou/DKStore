@@ -94,7 +94,7 @@ func (a *Adapter) ReconcileBackupContainers(ctx context.Context) error {
 			continue
 		}
 		if live, exists := existingByName[origName]; exists {
-			if strings.EqualFold(live.State, "running") {
+			if strings.EqualFold(live.State, "running") || !wasRunning {
 				if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(c.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
 					_ = resp.Body.Close()
 				}
@@ -281,10 +281,20 @@ func diffConfigAgainstImage(payload, imageCfg map[string]any) {
 	}
 }
 
-// attachExistingVolumes 将旧容器上未在 HostConfig.Binds / HostConfig.Mounts 中声明的 volume 挂载（匿名卷）以同名卷追加到 Binds。
+// attachExistingVolumes 将旧容器上未在 HostConfig.Binds / HostConfig.Mounts 中声明的 volume 挂载以同名卷追加到 Binds。
 func attachExistingVolumes(hc map[string]any, mounts any) {
 	binds := toStringSlice(hc["Binds"])
-	extra := volumeBindsFromMounts(binds, hc["Mounts"], mounts)
+	extra := volumeBindsFromMountsFiltered(binds, hc["Mounts"], mounts, false)
+	if len(extra) == 0 {
+		return
+	}
+	hc["Binds"] = toAnySlice(append(append([]string(nil), binds...), extra...))
+}
+
+// attachExistingAnonymousVolumes 仅继承旧容器上未声明的 64 位匿名卷（避免用户在改配置中删改命名卷后被重新塞回）。
+func attachExistingAnonymousVolumes(hc map[string]any, mounts any) {
+	binds := toStringSlice(hc["Binds"])
+	extra := volumeBindsFromMountsFiltered(binds, hc["Mounts"], mounts, true)
 	if len(extra) == 0 {
 		return
 	}
@@ -292,6 +302,10 @@ func attachExistingVolumes(hc map[string]any, mounts any) {
 }
 
 func volumeBindsFromMounts(binds []string, hcMounts any, mounts any) []string {
+	return volumeBindsFromMountsFiltered(binds, hcMounts, mounts, false)
+}
+
+func volumeBindsFromMountsFiltered(binds []string, hcMounts any, mounts any, anonymousOnly bool) []string {
 	declared := make(map[string]bool)
 	for _, b := range binds {
 		parts := strings.Split(b, ":")
@@ -321,6 +335,9 @@ func volumeBindsFromMounts(binds []string, hcMounts any, mounts any) []string {
 		name, _ := mm["Name"].(string)
 		dest, _ := mm["Destination"].(string)
 		if typ != "volume" || name == "" || dest == "" || !IsValidContainerMountPath(dest) || declared[dest] {
+			continue
+		}
+		if anonymousOnly && !isAnonymousHexVolumeName(strings.TrimSpace(name)) {
 			continue
 		}
 		spec := name + ":" + dest
@@ -594,6 +611,9 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 							netName: cleanEP,
 						},
 					}
+					if hc, ok := createPayload["HostConfig"].(map[string]any); ok && hc != nil {
+						hc["NetworkMode"] = netName
+					}
 					firstPlaced = true
 				} else {
 					extraNetworks = append(extraNetworks, extraNet{name: netName, cfg: cleanEP})
@@ -742,13 +762,24 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 			"Container":      newID,
 			"EndpointConfig": en.cfg,
 		})
-		if r, e := execTr.RequestDocker(ctx, http.MethodPost,
+		r, e := execTr.RequestDocker(ctx, http.MethodPost,
 			"/networks/"+url.PathEscape(en.name)+"/connect",
 			bytes.NewReader(connBody),
 			map[string]string{"Content-Type": "application/json"},
-		); e == nil {
-			_ = r.Body.Close()
+		)
+		if e != nil {
+			rmErr := removeNew(newID)
+			rbErr := restoreOld()
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr("network connect "+en.name+": "+e.Error(), errors.Join(rmErr, rbErr)))
 		}
+		if r.StatusCode >= 300 {
+			msg := readBodyString(r.Body)
+			_ = r.Body.Close()
+			rmErr := removeNew(newID)
+			rbErr := restoreOld()
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr("network connect "+en.name+": "+dockerHTTPErr(r.StatusCode, msg), errors.Join(rmErr, rbErr)))
+		}
+		_ = r.Body.Close()
 	}
 
 	// 5. 按目标运行状态启动新容器（默认继承原容器运行状态，或按用户显式选择更新后启动/保持停止）
@@ -835,11 +866,24 @@ func (a *Adapter) verifyUpdatedService(
 				break waitLoop
 			case <-tick.C:
 			}
-			_, latestRaw, _, err := a.findTargetContainer(ctx, req)
+			cidCur, latestRaw, runningNow, err := a.findTargetContainer(ctx, req)
 			if err != nil {
-				break waitLoop
+				return nil, err
 			}
+			if cidCur == "" || !runningNow {
+				return nil, i18n.NewEngineError(i18n.MsgDockerNotRunning)
+			}
+			cid = cidCur
 			if st, ok := latestRaw["State"].(map[string]any); ok {
+				if s, ok := st["Status"].(string); ok && s != "" {
+					stateStr = s
+					if !strings.EqualFold(strings.TrimSpace(s), "running") {
+						return nil, i18n.NewEngineError(i18n.MsgDockerNotRunning)
+					}
+				}
+				if restarting, ok := st["Restarting"].(bool); ok && restarting {
+					return nil, i18n.NewEngineError(i18n.MsgDockerNotRunning)
+				}
 				if h, ok := st["Health"].(map[string]any); ok {
 					if hs, ok := h["Status"].(string); ok {
 						healthStr = hs

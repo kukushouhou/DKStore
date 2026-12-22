@@ -109,13 +109,13 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	}
 
 	overrideBin := OverrideBinaryPath(dataDir)
+	exePath, _ := os.Executable()
 	info, err := os.Stat(overrideBin)
 	if err != nil || info.IsDir() || info.Size() == 0 {
+		cleanupStaleOverrideStateIfUpgraded(dataDir, exePath)
 		return
 	}
-
-	exePath, err := os.Executable()
-	if err == nil && exePath != "" && sameFilePath(exePath, overrideBin) {
+	if exePath != "" && sameFilePath(exePath, overrideBin) {
 		return
 	}
 
@@ -202,6 +202,29 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	}
 }
 
+func cleanupStaleOverrideStateIfUpgraded(dataDir, exePath string) {
+	if dataDir == "" {
+		return
+	}
+	if exePath != "" {
+		_ = os.Remove(filepath.Join(filepath.Dir(exePath), ".dkstore-override"))
+	}
+	st, err := readOverrideState(dataDir)
+	if err != nil {
+		return
+	}
+	rolledVer := strings.TrimSpace(st.RolledBackVersion)
+	if rolledVer == "" {
+		_ = os.Remove(overrideStatePath(dataDir))
+		return
+	}
+	pOuter := version.ParseTag(version.Version)
+	pRolled := version.ParseTag(rolledVer)
+	if pOuter.Scheme != version.SchemeUnknown && pRolled.Scheme != version.SchemeUnknown && version.Compare(pOuter, pRolled) > 0 {
+		_ = os.Remove(overrideStatePath(dataDir))
+	}
+}
+
 // MarkBootHealthy 在数据库打开且 HTTP 服务成功监听后调用，清零启动失败计数、标记当前热更包健康并清理 Windows 旧版备份文件。
 func MarkBootHealthy(dataDir string) {
 	cleanupStaleOldBinary()
@@ -210,6 +233,8 @@ func MarkBootHealthy(dataDir string) {
 	}
 	overrideBin := OverrideBinaryPath(dataDir)
 	if _, err := os.Stat(overrideBin); err != nil {
+		exePath, _ := os.Executable()
+		cleanupStaleOverrideStateIfUpgraded(dataDir, exePath)
 		return
 	}
 	st, err := readOverrideState(dataDir)

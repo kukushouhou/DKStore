@@ -393,13 +393,13 @@ func (l *LocalTransport) WriteFileWithPerm(_ context.Context, filePath string, d
 	if err := os.MkdirAll(filepath.Dir(native), 0o755); err != nil {
 		return err
 	}
-	tmp := native + ".dkstore.tmp"
+	tmp := randomAtomicTmpPath(native)
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	_ = os.Chmod(tmp, perm)
-	if err := os.Rename(tmp, native); err != nil {
+	if err := atomicRenameLocal(tmp, native); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -698,7 +698,7 @@ func (t *SSHTransport) WriteFileWithPerm(ctx context.Context, filePath string, d
 		perm = 0o644
 	}
 	dir := path.Dir(clean)
-	tmp := clean + ".dkstore.tmp"
+	tmp := randomAtomicTmpPath(clean)
 	modeOctal := fmt.Sprintf("%04o", perm.Perm())
 	script := fmt.Sprintf(
 		"mkdir -p -- %s && umask 077 && { cat > %s && chmod %s -- %s && mv -f -- %s %s || { rm -f -- %s; exit 1; }; }",

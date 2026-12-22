@@ -7,6 +7,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -25,6 +26,10 @@ type Store struct {
 
 // Open 打开（或创建）数据目录下的 dkstore.db，并执行迁移。
 func Open(ctx context.Context, dataDir string) (*Store, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建数据目录失败: %w", err)
+	}
+	_ = os.Chmod(dataDir, 0o700)
 	path := filepath.Join(dataDir, "dkstore.db")
 	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", filepath.ToSlash(path))
 	db, err := sql.Open("sqlite", dsn)
@@ -37,6 +42,7 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("连接数据库失败: %w", err)
 	}
+	_ = os.Chmod(path, 0o600)
 	s := &Store{DB: db}
 	if err := s.migrate(ctx); err != nil {
 		db.Close()

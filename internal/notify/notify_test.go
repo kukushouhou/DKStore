@@ -1,8 +1,12 @@
 package notify
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -302,5 +306,134 @@ func TestMultiInstanceChannels_AllProvidersEncryptionRedactionAndMigration(t *te
 	}, i18n.ZhCN)
 	if dErr == nil || strings.Contains(dErr.Error(), "SuperSecretBotTokenXYZ") || !strings.Contains(dErr.Error(), "[已隐藏]") {
 		t.Fatalf("expected redacted token error, got: %v", dErr)
+	}
+}
+
+func TestSendToActiveChannels_LogsPartialFailureWhenAnotherChannelSucceeds(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var logBuf bytes.Buffer
+	svc := New(st)
+	svc.log = slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer okSrv.Close()
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer badSrv.Close()
+
+	if _, err := svc.CreateChannel(ctx, ChannelCreateInput{
+		Type:   "wecom",
+		Name:   "主企微群",
+		Config: map[string]any{"webhookUrl": okSrv.URL},
+	}, i18n.ZhCN); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateChannel(ctx, ChannelCreateInput{
+		Type:   "wecom",
+		Name:   "故障备用群",
+		Config: map[string]any{"webhookUrl": badSrv.URL},
+	}, i18n.ZhCN); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.SendMessage(ctx, "更新提醒", "正文", "Updates", "Body"); err != nil {
+		t.Fatalf("expected partial success to return nil, got %v", err)
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "故障备用群") || !strings.Contains(logged, "HTTP 500") {
+		t.Fatalf("expected warning log for failed channel '故障备用群' with HTTP 500, got log: %s", logged)
+	}
+}
+
+func TestCustomHTTP_MultilineURLHeaderAndJSONBodyEscaping(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := New(st)
+
+	var (
+		gotPath       string
+		gotQueryMsg   string
+		gotQueryExtra string
+		gotHdrTitle   string
+		gotHdrSummary string
+		gotBodyBytes  []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQueryMsg = r.URL.Query().Get("msg")
+		gotQueryExtra = r.URL.Query().Get("extra")
+		gotHdrTitle = r.Header.Get("X-Notify-Title")
+		gotHdrSummary = r.Header.Get("X-Notify-Body")
+		gotBodyBytes, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, err = svc.CreateChannel(ctx, ChannelCreateInput{
+		Type: "custom-http",
+		Name: "Multiline Hook",
+		Config: map[string]any{
+			"method":   "POST",
+			"url":      srv.URL + "/hook/{{title}}?msg={{body}}",
+			"bodyType": "json",
+			"queryParams": []map[string]any{
+				{"key": "extra", "value": "{{group}}"},
+			},
+			"headers": []map[string]any{
+				{"key": "X-Notify-Title", "value": "{{title}}"},
+				{"key": "X-Notify-Body", "value": "{{body}}"},
+			},
+			"bodyTemplate": `{"chatId":10019283746554321,"headline":"{{title}}","detail":"{{body}}"}`,
+		},
+	}, i18n.ZhCN)
+	if err != nil {
+		t.Fatalf("CreateChannel custom-http: %v", err)
+	}
+
+	multiTitle := "发现 2 项更新\r\n群晖 NAS"
+	multiBody := "1. nginx: 1.26.0 -> 1.27.0\n2. redis: 7.2 -> 7.4 (含 \"引号\" & 符号)\r单回车"
+	if err := svc.SendMessage(ctx, multiTitle, multiBody, multiTitle, multiBody); err != nil {
+		t.Fatalf("SendMessage multiline custom-http failed: %v", err)
+	}
+
+	if gotQueryMsg != multiBody {
+		t.Fatalf("expected URL query msg=%q, got %q", multiBody, gotQueryMsg)
+	}
+	if gotQueryExtra == "" || !strings.HasPrefix(gotPath, "/hook/") {
+		t.Fatalf("unexpected path=%q extra=%q", gotPath, gotQueryExtra)
+	}
+	if gotHdrTitle != "发现 2 项更新 群晖 NAS" {
+		t.Fatalf("expected sanitized X-Notify-Title without CR/LF, got %q", gotHdrTitle)
+	}
+	if strings.ContainsAny(gotHdrSummary, "\r\n") || !strings.Contains(gotHdrSummary, "1. nginx: 1.26.0 -> 1.27.0 2. redis:") {
+		t.Fatalf("expected sanitized X-Notify-Body without CR/LF, got %q", gotHdrSummary)
+	}
+
+	var parsedBody map[string]any
+	dec := json.NewDecoder(bytes.NewReader(gotBodyBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&parsedBody); err != nil {
+		t.Fatalf("expected valid JSON request body, err=%v raw=%s", err, string(gotBodyBytes))
+	}
+	if parsedBody["detail"] != multiBody || parsedBody["headline"] != multiTitle {
+		t.Fatalf("unexpected JSON fields: %+v", parsedBody)
+	}
+	if fmtNum, _ := parsedBody["chatId"].(json.Number); fmtNum.String() != "10019283746554321" {
+		t.Fatalf("expected exact large integer chatId preserved, got %v", parsedBody["chatId"])
 	}
 }

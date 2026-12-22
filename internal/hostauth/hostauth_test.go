@@ -231,8 +231,16 @@ func TestOpenWrtVerify(t *testing.T) {
 	if len(fr.calls) != n {
 		t.Fatal("invalid sid must not exec")
 	}
-	if res := v.Verify(ctx, reqWithCookies(nil)); res.OK || res.Reason != ReasonNoCookie {
-		t.Fatalf("no cookie: %+v", res)
+	if res := v.Verify(ctx, reqWithCookies(nil)); res.OK || res.Reason != ReasonUnavailable {
+		t.Fatalf("no cookie without luci-app-dkstore: %+v", res)
+	}
+	vWithPlugin := New(ModeOpenWrt, fr.run, fakeFS{files: map[string]string{
+		"/bin/ubus":                       "",
+		"/www/luci-static":                "",
+		"/usr/libexec/rpcd/luci.dkstore":  "",
+	}})
+	if res := vWithPlugin.Verify(ctx, reqWithCookies(nil)); res.OK || res.Reason != ReasonNoOpenWrtLuCI {
+		t.Fatalf("no cookie with luci-app-dkstore: %+v", res)
 	}
 }
 

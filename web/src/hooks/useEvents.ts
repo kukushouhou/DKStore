@@ -25,6 +25,7 @@ export function useEvents(enabled: boolean) {
     let retryTimer: ReturnType<typeof setTimeout> | null = null
     let probingAuth = false
     let reconcilingJobs = false
+    let pendingReconcile = false
 
     const invalidateAfterJobFinish = () => {
       qc.invalidateQueries({ queryKey: ['overview'] })
@@ -35,8 +36,12 @@ export function useEvents(enabled: boolean) {
     }
 
     const reconcileActiveUpdateJobs = async () => {
-      if (disposed || reconcilingJobs) return
-      const pending = Object.values(useUIStore.getState().activeUpdateJobs)
+      if (disposed) return
+      if (reconcilingJobs) {
+        pendingReconcile = true
+        return
+      }
+      const pending = Object.values(useUIStore.getState().activeUpdateJobs).filter((j) => Boolean(j.id))
       if (pending.length === 0) return
       reconcilingJobs = true
       try {
@@ -69,6 +74,10 @@ export function useEvents(enabled: boolean) {
         // 网络抖动时忽略，下次重连或切回前台再对账
       } finally {
         reconcilingJobs = false
+        if (pendingReconcile && !disposed) {
+          pendingReconcile = false
+          void reconcileActiveUpdateJobs()
+        }
       }
     }
 

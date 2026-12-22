@@ -246,7 +246,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.d.Auth.Status(r.Context(), r)
 	var hasLocalHost, canAddLocal bool
 	localStatus := "socket_missing"
-	if s.d.Hosts != nil {
+	if s.d.Hosts != nil && (st.Authenticated || st.Mode == auth.ModeSetupRequired) {
 		if st.Authenticated {
 			if added, _ := s.d.Hosts.EnsureLocalHostAdded(r.Context()); added != nil && s.d.Checker != nil {
 				s.d.Checker.Trigger("auto_local", added.ID, false)
@@ -353,11 +353,23 @@ func (s *Server) handleLoginChallenge(w http.ResponseWriter, r *http.Request) {
 	chal := hex.EncodeToString(buf[:])
 
 	s.loginLimitMu.Lock()
-	if len(s.loginChallenges) > 1024 {
+	// 同一客户端 IP 重新申请挑战时清理其旧挑战与已过期记录，防止单 IP 刷挑战挤占全局容量
+	for k, v := range s.loginChallenges {
+		if now.After(v.expiresAt) || v.clientKey == key {
+			delete(s.loginChallenges, k)
+		}
+	}
+	if len(s.loginChallenges) >= 1024 {
+		var oldestKey string
+		var oldestExp time.Time
 		for k, v := range s.loginChallenges {
-			if now.After(v.expiresAt) {
-				delete(s.loginChallenges, k)
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
 			}
+		}
+		if oldestKey != "" {
+			delete(s.loginChallenges, oldestKey)
 		}
 	}
 	diff := loginChallengeDifficulty(s.currentLoginFailsLocked(key, now))
@@ -458,6 +470,11 @@ func (s *Server) recordLoginResult(r *http.Request, ok bool) {
 	s.loginFails[key] = rec
 }
 
+func limitAuthJSONBody(w http.ResponseWriter, r *http.Request) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	key, reqDiff, allowed := s.acquireLoginSlot(r)
 	if !allowed {
@@ -466,6 +483,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.releaseLoginSlot(key)
 
+	limitAuthJSONBody(w, r)
 	var body struct {
 		Password  string `json:"password"`
 		Challenge string `json:"challenge"`
@@ -518,6 +536,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.langOf(r), http.StatusUnauthorized, "unauthorized", "")
 		return
 	}
+	limitAuthJSONBody(w, r)
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -535,6 +554,7 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.langOf(r), http.StatusTooManyRequests, "too_many_requests", "")
 		return
 	}
+	limitAuthJSONBody(w, r)
 	var body struct {
 		OldPassword string `json:"oldPassword"`
 		NewPassword string `json:"newPassword"`
@@ -720,6 +740,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch, unsub := s.d.Checker.Subscribe()
 	defer unsub()
@@ -754,6 +775,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, "event: update_job\ndata: %s\n\n", string(b))
 			flusher.Flush()
 		case <-keepAlive.C:
+			if s.d.Auth != nil && !s.d.Auth.IsAuthenticated(r.Context(), r) {
+				return
+			}
 			_, _ = fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
 		}
@@ -1967,7 +1991,7 @@ func (s *Server) handleUploadSelfUpdate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		defer f.Close()
-		job, err := s.d.SelfUpdate.ApplyUploadWithOptions(f, hdr.Filename, lang, force)
+		job, err := s.d.SelfUpdate.ApplyUploadWithContext(r.Context(), f, hdr.Filename, lang, force)
 		if err != nil {
 			if errors.Is(err, selfupdate.ErrTasksBusy) {
 				writeError(w, lang, http.StatusConflict, "busy_tasks", strings.TrimPrefix(err.Error(), selfupdate.ErrTasksBusy.Error()+": "))
@@ -1981,7 +2005,7 @@ func (s *Server) handleUploadSelfUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	filename := strings.TrimSpace(r.Header.Get("X-File-Name"))
-	job, err := s.d.SelfUpdate.ApplyUploadWithOptions(r.Body, filename, lang, force)
+	job, err := s.d.SelfUpdate.ApplyUploadWithContext(r.Context(), r.Body, filename, lang, force)
 	if err != nil {
 		if errors.Is(err, selfupdate.ErrTasksBusy) {
 			writeError(w, lang, http.StatusConflict, "busy_tasks", strings.TrimPrefix(err.Error(), selfupdate.ErrTasksBusy.Error()+": "))
@@ -2052,6 +2076,32 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func extractHostnameOnly(hostPort string) string {
+	h := strings.TrimSpace(hostPort)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(h, "[]")
+}
+
+func hasNonSimpleMutationHeader(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("X-DKStore-Lang")) != "" {
+		return true
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	return strings.HasPrefix(ct, "application/json")
+}
+
 func isMutatingMethod(method string) bool {
 	switch method {
 	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
@@ -2081,6 +2131,10 @@ func isSameOriginMutation(r *http.Request) bool {
 	if !isMutatingMethod(r.Method) || !strings.HasPrefix(r.URL.Path, "/api/") {
 		return true
 	}
+	// 受信任本机 root 网关一次性票据签发接口无浏览器来源
+	if hostauth.IsTrustedRootGateway(r.Context()) && r.URL.Path == "/api/v1/auth/device-ticket" {
+		return true
+	}
 	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if sfs != "" && sfs != "same-origin" && sfs != "none" {
 		return false
@@ -2097,28 +2151,30 @@ func isSameOriginMutation(r *http.Request) bool {
 		return false
 	}
 	rHost := strings.TrimSpace(r.Host)
-	if strings.EqualFold(u.Host, rHost) {
+	hasCustomHdr := hasNonSimpleMutationHeader(r)
+
+	// 严格直连同源（协议端外带完全相同的 host:port 且非本地反代重写 Host）
+	if strings.EqualFold(u.Host, rHost) && !hostauth.IsTrustedGateway(r.Context()) {
 		return true
 	}
-	// 标准反向代理（如 Docker 网桥中的 Nginx / NPM / 1Panel，默认 proxy_set_header Host $host 不带非标端口）：
-	// 浏览器对同主机不同端口请求强制发送 Sec-Fetch-Site: same-site（已在上方拦截），仅真实同源才发 same-origin。
-	if sfs == "same-origin" && rHost != "" {
-		if _, _, splitErr := net.SplitHostPort(rHost); splitErr != nil {
-			if strings.EqualFold(u.Hostname(), strings.Trim(rHost, "[]")) {
-				return true
-			}
-		}
+	// 跨端口或经反向代理转发时：HTTPS 下浏览器已通过 Sec-Fetch-Site: same-origin 证实同源，
+	// HTTP 局域网（无 Sec-Fetch-Site）则必须携带无法免预检跨域伪造的自定义请求头（X-DKStore-Lang 或 application/json），
+	// 同时阻断同机其他端口网页的 <form> 跨端口 CSRF，并放行局域网非 80 端口 HTTP 反向代理。
+	if sfs != "same-origin" && !hasCustomHdr {
+		return false
 	}
-	if isTrustedLocalReverseProxy(r) {
-		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-			first, _, _ := strings.Cut(xfh, ",")
-			if strings.EqualFold(u.Host, strings.TrimSpace(first)) {
-				return true
-			}
-		}
-		if hostauth.IsTrustedGateway(r.Context()) && strings.EqualFold(rHost, "localhost") {
+	if rHost != "" && strings.EqualFold(u.Hostname(), extractHostnameOnly(rHost)) {
+		return true
+	}
+	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+		first, _, _ := strings.Cut(xfh, ",")
+		first = strings.TrimSpace(first)
+		if strings.EqualFold(u.Host, first) || strings.EqualFold(u.Hostname(), extractHostnameOnly(first)) {
 			return true
 		}
+	}
+	if isTrustedLocalReverseProxy(r) && (strings.EqualFold(rHost, "localhost") || strings.HasPrefix(strings.ToLower(rHost), "127.0.0.1")) {
+		return true
 	}
 	return false
 }

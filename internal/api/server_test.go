@@ -435,6 +435,33 @@ func TestCSRFAndSecurityHeadersAndRateLimiting(t *testing.T) {
 		t.Fatalf("expected 200 for fnOS trusted gateway same-origin mutation, got %d %s", fnOSRec.Code, fnOSRec.Body.String())
 	}
 
+	// 4b. Plain HTTP LAN non-80 reverse proxy (no Sec-Fetch-Site, Host without port, X-DKStore-Lang present) succeeds
+	httpProxyReq := httptest.NewRequest(http.MethodPost, "http://192.168.31.8/api/v1/hosts/keygen", strings.NewReader(`{}`))
+	httpProxyReq.Header.Set("Origin", "http://192.168.31.8:8088")
+	httpProxyReq.Header.Set("X-DKStore-Lang", "zh-CN")
+	for _, ck := range cookies {
+		httpProxyReq.AddCookie(ck)
+	}
+	httpProxyRec := httptest.NewRecorder()
+	srv.ServeHTTP(httpProxyRec, httpProxyReq)
+	if httpProxyRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for HTTP non-80 reverse proxy with X-DKStore-Lang, got %d %s", httpProxyRec.Code, httpProxyRec.Body.String())
+	}
+
+	// 4c. Plain HTTP cross-port <form> CSRF (no Sec-Fetch-Site, no X-DKStore-Lang, form Content-Type) against fnOS gateway is rejected (403)
+	csrfFormReq := httptest.NewRequest(http.MethodPost, "http://localhost/app/dkstore/api/v1/hosts/keygen", strings.NewReader(`a=1`))
+	csrfFormReq = csrfFormReq.WithContext(hostauth.WithTrustedGatewayPeer(csrfFormReq.Context(), false))
+	csrfFormReq.Header.Set("Origin", "http://192.168.31.18:9999")
+	csrfFormReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, ck := range cookies {
+		csrfFormReq.AddCookie(ck)
+	}
+	csrfFormRec := httptest.NewRecorder()
+	srv.ServeHTTP(csrfFormRec, csrfFormReq)
+	if csrfFormRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for plain HTTP cross-port form CSRF without custom header, got %d", csrfFormRec.Code)
+	}
+
 	// 5. Non-root trusted gateway peer (e.g. fnOS www-data) MUST still be rejected (403) on root-only /api/v1/auth/device-ticket
 	nonRootTicketReq := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/auth/device-ticket", strings.NewReader(`{}`))
 	nonRootTicketReq = nonRootTicketReq.WithContext(hostauth.WithTrustedGatewayPeer(nonRootTicketReq.Context(), false))

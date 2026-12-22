@@ -714,11 +714,47 @@ func extractDigestHash(s string) string {
 	return ""
 }
 
+func lookupMirrorAuthB64(mirrorURL string, mirrorAuths map[string]string) string {
+	if len(mirrorAuths) == 0 {
+		return ""
+	}
+	clean := NormalizeMirrorURL(mirrorURL)
+	if clean == "" {
+		return ""
+	}
+	if v := strings.TrimSpace(mirrorAuths[clean]); v != "" {
+		return v
+	}
+	u, err := url.Parse(clean)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	if v := strings.TrimSpace(mirrorAuths[host]); v != "" {
+		return v
+	}
+	return ""
+}
+
 func (a *Adapter) pullImageWithMirrorPairs(
 	ctx context.Context,
 	execTr transport.ExecutableTransport,
 	targetRef string,
 	registryAuthB64 string,
+	layerSizes map[string]int64,
+	mirrorPairs []platform.MirrorPair,
+	emit func(platform.PullProgress),
+	expectedDigests ...string,
+) (imageID, repoDigest string, err error) {
+	return a.pullImageWithMirrorPairsAndAuth(ctx, execTr, targetRef, registryAuthB64, nil, layerSizes, mirrorPairs, emit, expectedDigests...)
+}
+
+func (a *Adapter) pullImageWithMirrorPairsAndAuth(
+	ctx context.Context,
+	execTr transport.ExecutableTransport,
+	targetRef string,
+	registryAuthB64 string,
+	mirrorAuths map[string]string,
 	layerSizes map[string]int64,
 	mirrorPairs []platform.MirrorPair,
 	emit func(platform.PullProgress),
@@ -755,7 +791,8 @@ func (a *Adapter) pullImageWithMirrorPairs(
 					LogChunk:   fmt.Sprintf("Using mirror %s -> %s ...\r\n", regHost, mClean),
 				})
 			}
-			_, mPulledDigest, mErr := a.pullImageStreamWithSizes(ctx, execTr, mirrorRef, "", layerSizes, emit)
+			mAuth := lookupMirrorAuthB64(mClean, mirrorAuths)
+			_, mPulledDigest, mErr := a.pullImageStreamWithSizes(ctx, execTr, mirrorRef, mAuth, layerSizes, emit)
 			if mErr == nil {
 				pulledDigestHash := extractDigestHash(mPulledDigest)
 				if pulledDigestHash == "" {

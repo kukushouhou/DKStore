@@ -438,12 +438,15 @@ function ProjectUpdateModalBody({
     deleteRemovedImages?: boolean
     deleteRemovedFileIds?: string[]
   }) => {
+    if (submittingYaml) return
+    setSubmittingYaml(true)
     const targetImages = resolveComposeServiceImages(yamlText, parseDotEnvText(envText))
     if (app.hostId && targetImages.length > 0) {
       try {
         const authCheck = await api.checkImagesAuth(app.hostId, targetImages)
         const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
         if (missingAuth) {
+          setSubmittingYaml(false)
           setPendingAuthCtx({ image: missingAuth.image, opts })
           return
         }
@@ -453,6 +456,7 @@ function ProjectUpdateModalBody({
     }
     const stoppedAll = services.filter(isSvcStopped)
     if (stoppedAll.length > 0) {
+      setSubmittingYaml(false)
       const allStopped = stoppedAll.length === services.length
       const names = joinNames(stoppedAll)
       setStoppedModal({
@@ -468,7 +472,6 @@ function ProjectUpdateModalBody({
       })
       return
     }
-    setSubmittingYaml(true)
     try {
       await submitComposeWithOptions(opts)
     } catch (e) {

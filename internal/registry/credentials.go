@@ -31,13 +31,65 @@ type ImageAuthCheckItem struct {
 	MatchedScope string `json:"matchedScope,omitempty"`
 }
 
+// NormalizeCredentialRegistryHost 规范化仓库凭证所属的真实仓库域名：
+// 仅将 Docker Hub 官方域名别名归一为 "docker.io"，严禁把第三方公共/付费加速站（如 docker.1ms.run、docker.m.daocloud.io、ghcr.m.daocloud.io）
+// 映射为官方域名，确保官方私有令牌与加速站会员凭证严格按实际请求域名隔离存储、互不覆盖、绝不串发。
+func NormalizeCredentialRegistryHost(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if idx := strings.IndexByte(s, '/'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSpace(s)
+	switch s {
+	case "index.docker.io", "registry-1.docker.io", "registry.hub.docker.com", "docker.io":
+		return "docker.io"
+	default:
+		return s
+	}
+}
+
+// SplitActualRegistryAndRepo 从原始镜像引用中拆分「实际请求仓库域名」与「仓库路径」（不做第三方加速源到上游的域名归并）。
+func SplitActualRegistryAndRepo(rawImageRef string) (regHost, repoPath string) {
+	s := strings.TrimSpace(rawImageRef)
+	if s == "" {
+		return "", ""
+	}
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		s = strings.TrimSpace(s[:at])
+	}
+	lastSlash := strings.LastIndexByte(s, '/')
+	lastColon := strings.LastIndexByte(s, ':')
+	if lastColon > lastSlash {
+		s = strings.TrimSpace(s[:lastColon])
+	}
+	if s == "" {
+		return "", ""
+	}
+	first, rest, hasSlash := strings.Cut(s, "/")
+	if !hasSlash {
+		return "docker.io", "library/" + strings.ToLower(s)
+	}
+	if strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost") {
+		host := NormalizeCredentialRegistryHost(first)
+		rest = strings.Trim(rest, "/")
+		if host == "docker.io" && !strings.Contains(rest, "/") {
+			rest = "library/" + rest
+		}
+		return host, rest
+	}
+	return "docker.io", strings.Trim(s, "/")
+}
+
 // NormalizeCredentialScope 将用户输入的仓库域名、命名空间路径、完整镜像引用或 docker pull 命令
-// 规范化为统一的凭证作用范围键（如 "ghcr.io/kukushouhou"、"ghcr.io/author/app"、"harbor.local:8443"）。
+// 规范化为统一的凭证作用范围键（如 "ghcr.io/kukushouhou"、"docker.1ms.run"、"harbor.local:8443"）。
 func NormalizeCredentialScope(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
+	hadHTTPPrefix := false
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "docker ") {
 		fields := strings.Fields(s)
@@ -46,6 +98,9 @@ func NormalizeCredentialScope(raw string) string {
 		}
 	}
 	s = strings.TrimSpace(s)
+	if strings.HasPrefix(strings.ToLower(s), "https://") || strings.HasPrefix(strings.ToLower(s), "http://") {
+		hadHTTPPrefix = true
+	}
 	s = strings.TrimPrefix(s, "https://")
 	s = strings.TrimPrefix(s, "HTTPS://")
 	s = strings.TrimPrefix(s, "http://")
@@ -65,7 +120,7 @@ func NormalizeCredentialScope(raw string) string {
 	firstSlash := strings.IndexByte(s, '/')
 	if firstSlash < 0 {
 		if strings.HasPrefix(s, "[") {
-			return version.NormalizeRegistry(s)
+			return NormalizeCredentialRegistryHost(s)
 		}
 		if colon := strings.IndexByte(s, ':'); colon > 0 {
 			hostPart := strings.TrimSpace(s[:colon])
@@ -84,7 +139,7 @@ func NormalizeCredentialScope(raw string) string {
 		} else if !strings.Contains(s, ".") && !strings.EqualFold(s, "localhost") {
 			return "docker.io/library/" + strings.ToLower(s)
 		}
-		return version.NormalizeRegistry(s)
+		return NormalizeCredentialRegistryHost(s)
 	}
 
 	first := strings.TrimSpace(s[:firstSlash])
@@ -94,7 +149,7 @@ func NormalizeCredentialScope(raw string) string {
 		regHost = "docker.io"
 		rest = strings.Trim(s, "/")
 	} else {
-		regHost = version.NormalizeRegistry(first)
+		regHost = NormalizeCredentialRegistryHost(first)
 	}
 	if regHost == "" {
 		return ""
@@ -116,6 +171,10 @@ func NormalizeCredentialScope(raw string) string {
 			continue
 		}
 		cleanSegs = append(cleanSegs, seg)
+	}
+	// 兼容用户从 ~/.docker/config.json 或浏览器复制的 https://index.docker.io/v1/、https://mirror.example.com/v2/ 端点地址
+	if len(cleanSegs) == 1 && (cleanSegs[0] == "v1" || cleanSegs[0] == "v2") && (hadHTTPPrefix || regHost == "docker.io") {
+		return regHost
 	}
 	if len(cleanSegs) == 0 {
 		return regHost
@@ -169,7 +228,7 @@ func (c *Client) getCredentialForRepo(ctx context.Context, reg, repo string) (*C
 	if c == nil || c.st == nil || c.box == nil {
 		return nil, nil
 	}
-	normReg := version.NormalizeRegistry(reg)
+	normReg := NormalizeCredentialRegistryHost(reg)
 	rawReg := strings.ToLower(strings.TrimSpace(reg))
 	cleanRepo := strings.ToLower(strings.Trim(strings.TrimSpace(repo), "/"))
 
@@ -239,11 +298,20 @@ func (c *Client) getCredentialForRepo(ctx context.Context, reg, repo string) (*C
 var sqlErrNoRows = errors.New("no matching registry credential")
 
 // CredentialForRef 返回指定镜像引用按最长前缀匹配的仓库凭证（未配置时返回 nil）。
+// 若 ref.Raw 带有显式第三方/付费加速域名（如 docker.1ms.run/...），严格按实际请求域名匹配，不误用 docker.io 官方凭证。
 func (c *Client) CredentialForRef(ctx context.Context, ref version.ParsedRef) *Creds {
 	if c == nil {
 		return nil
 	}
-	cr, err := c.getCredentialForRepo(ctx, ref.Registry, ref.Repository)
+	regHost := ref.Registry
+	repoPath := ref.Repository
+	if strings.TrimSpace(ref.Raw) != "" {
+		if actualHost, actualRepo := SplitActualRegistryAndRepo(ref.Raw); actualHost != "" {
+			regHost = actualHost
+			repoPath = actualRepo
+		}
+	}
+	cr, err := c.getCredentialForRepo(ctx, regHost, repoPath)
 	if err != nil || cr == nil || cr.Username == "" {
 		return nil
 	}
@@ -252,11 +320,30 @@ func (c *Client) CredentialForRef(ctx context.Context, ref version.ParsedRef) *C
 
 // DockerAuthHeaderForRef 生成供 Docker Engine POST /images/create 使用的按镜像精确匹配 X-Registry-Auth 头。
 func (c *Client) DockerAuthHeaderForRef(ctx context.Context, ref version.ParsedRef) string {
+	if strings.TrimSpace(ref.Raw) != "" {
+		return c.DockerAuthHeaderForImageRef(ctx, ref.Raw)
+	}
 	creds := c.CredentialForRef(ctx, ref)
 	if creds == nil {
 		return ""
 	}
 	return encodeDockerAuthHeader(ref.Registry, creds.Username, creds.Secret)
+}
+
+// DockerAuthHeaderForImageRef 按原始镜像引用的真实请求域名（支持付费加速站与自建镜像站）查找凭证并生成 X-Registry-Auth 头。
+func (c *Client) DockerAuthHeaderForImageRef(ctx context.Context, rawImageRef string) string {
+	if c == nil {
+		return ""
+	}
+	actualHost, actualRepo := SplitActualRegistryAndRepo(rawImageRef)
+	if actualHost == "" {
+		return ""
+	}
+	creds, err := c.getCredentialForRepo(ctx, actualHost, actualRepo)
+	if err != nil || creds == nil || creds.Username == "" {
+		return ""
+	}
+	return encodeDockerAuthHeader(actualHost, creds.Username, creds.Secret)
 }
 
 // DockerAuthHeadersForImages 批量为一组已展开具体镜像引用生成匹配的 X-Registry-Auth 映射表。
@@ -270,11 +357,7 @@ func (c *Client) DockerAuthHeadersForImages(ctx context.Context, imageRefs []str
 		if trimmed == "" || strings.Contains(trimmed, "$") {
 			continue
 		}
-		pr, err := version.ParseImageRef(trimmed)
-		if err != nil {
-			continue
-		}
-		auth := c.DockerAuthHeaderForRef(ctx, pr)
+		auth := c.DockerAuthHeaderForImageRef(ctx, trimmed)
 		if auth == "" {
 			continue
 		}
@@ -347,8 +430,9 @@ func (c *Client) TestCredential(ctx context.Context, in Creds, sampleImage strin
 	// 若带有具体镜像（如从“立即安装”触发）或范围已精确到 owner/repo，直接对该仓库发起真实鉴权探针
 	var probeRepo, probeRef string
 	if strings.TrimSpace(sampleImage) != "" {
-		if pr, err := version.ParseImageRef(sampleImage); err == nil && pr.Registry == regHost {
-			probeRepo = pr.Repository
+		actualHost, actualRepo := SplitActualRegistryAndRepo(sampleImage)
+		if pr, err := version.ParseImageRef(sampleImage); err == nil && actualHost == regHost && actualRepo != "" {
+			probeRepo = actualRepo
 			probeRef = pr.Tag
 			if pr.Digest != "" {
 				probeRef = pr.Digest
@@ -366,7 +450,7 @@ func (c *Client) TestCredential(ctx context.Context, in Creds, sampleImage strin
 		if err != nil {
 			return err
 		}
-		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		if status < 200 || status >= 300 {
 			return classifyHTTPStatus(regHost, status)
 		}
 		return nil
@@ -377,7 +461,7 @@ func (c *Client) TestCredential(ctx context.Context, in Creds, sampleImage strin
 		if err != nil {
 			return err
 		}
-		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		if status < 200 || status >= 300 {
 			return classifyHTTPStatus(regHost, status)
 		}
 		return nil
@@ -392,7 +476,7 @@ func (c *Client) TestCredential(ctx context.Context, in Creds, sampleImage strin
 	if err != nil {
 		return err
 	}
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+	if status < 200 || status >= 300 {
 		return classifyHTTPStatus(regHost, status)
 	}
 	return nil
@@ -426,21 +510,35 @@ func (c *Client) probeWithExplicitCred(
 		return resp, nil
 	}
 
-	resp, err := send("", cred)
+	// 第一包绝不盲发 Basic Auth，待服务端返回 401 挑战后再按 Bearer / Basic 认证协议应答
+	resp, err := send("", nil)
 	if err != nil {
 		return 0, err
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
+		// 若匿名访问 /v2/ 直接返回 200（如部分无需登录即可读 /v2/ 的仓库），但用户正在实测账号密码，尝试看是否能通过 Basic Auth 访问 /v2/ 校验凭据
+		if resp.StatusCode == http.StatusOK && strings.HasSuffix(targetURL, "/v2/") && cred != nil && cred.Username != "" {
+			if rBasic, bErr := send("", cred); bErr == nil {
+				return rBasic.StatusCode, nil
+			}
+		}
 		return resp.StatusCode, nil
 	}
-	www := resp.Header.Get("WWW-Authenticate")
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(www)), "bearer ") {
+	www := strings.TrimSpace(resp.Header.Get("WWW-Authenticate"))
+	if strings.HasPrefix(strings.ToLower(www), "basic ") || www == "" {
+		respBasic, bErr := send("", cred)
+		if bErr != nil {
+			return 0, bErr
+		}
+		return respBasic.StatusCode, nil
+	}
+	if !strings.HasPrefix(strings.ToLower(www), "bearer ") {
 		return resp.StatusCode, nil
 	}
 	if fallbackBearerScope != "" && !strings.Contains(strings.ToLower(www), "scope=") {
 		www = www + fmt.Sprintf(`,scope="%s"`, fallbackBearerScope)
 	}
-	tok, tokErr := c.acquireBearerToken(ctx, www, cred)
+	tok, _, tokErr := c.acquireBearerTokenForTarget(ctx, targetURL, www, cred)
 	if tokErr != nil || tok == "" {
 		return http.StatusUnauthorized, classifyHTTPStatus(regHost, http.StatusUnauthorized)
 	}
@@ -452,7 +550,7 @@ func (c *Client) probeWithExplicitCred(
 		}
 		if resp2.StatusCode == http.StatusUnauthorized || resp2.StatusCode == http.StatusForbidden {
 			// 部分 Registry（如 GHCR）对带特定 repo scope 的 Token 访问 /v2/ 仍返回 200；若返回 401 则再不带 scope 复核一次 /v2/
-			tokPlain, errPlain := c.acquireBearerToken(ctx, resp.Header.Get("WWW-Authenticate"), cred)
+			tokPlain, _, errPlain := c.acquireBearerTokenForTarget(ctx, targetURL, resp.Header.Get("WWW-Authenticate"), cred)
 			if errPlain == nil && tokPlain != "" {
 				if r3, e3 := send(tokPlain, nil); e3 == nil {
 					return r3.StatusCode, nil
@@ -502,12 +600,17 @@ func (c *Client) CheckImagesAuth(ctx context.Context, images []string, skipIfCac
 				results[idx] = ImageAuthCheckItem{Image: rawImg}
 				return
 			}
+			actualHost, actualRepo := SplitActualRegistryAndRepo(rawImg)
+			if actualHost == "" {
+				actualHost = pr.Registry
+				actualRepo = pr.Repository
+			}
 			item := ImageAuthCheckItem{
 				Image:      rawImg,
-				Registry:   pr.Registry,
-				Repository: pr.Repository,
+				Registry:   actualHost,
+				Repository: actualRepo,
 			}
-			if matched := c.CredentialForRef(pCtx, pr); matched != nil {
+			if matched, mErr := c.getCredentialForRepo(pCtx, actualHost, actualRepo); mErr == nil && matched != nil && matched.Username != "" {
 				item.HasSavedCred = true
 				item.MatchedScope = matched.Registry
 			}
@@ -518,8 +621,8 @@ func (c *Client) CheckImagesAuth(ctx context.Context, images []string, skipIfCac
 			if refOrDig == "" {
 				refOrDig = "latest"
 			}
-			targetURL := fmt.Sprintf("%s/v2/%s/manifests/%s", c.registryAPIBase(pr.Registry), pr.Repository, refOrDig)
-			_, _, reqErr := c.doRegistryRequest(pCtx, pr.Registry, pr.Repository, http.MethodHead, targetURL, manifestProbeAccept)
+			targetURL := fmt.Sprintf("%s/v2/%s/manifests/%s", c.registryAPIBase(actualHost), actualRepo, refOrDig)
+			_, _, reqErr := c.doRegistryRequest(pCtx, actualHost, actualRepo, http.MethodHead, targetURL, manifestProbeAccept)
 			var re *RegistryError
 			if errors.As(reqErr, &re) && re.Kind == ErrAuthRequired {
 				item.AuthRequired = true

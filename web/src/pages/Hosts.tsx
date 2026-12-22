@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
@@ -295,7 +295,9 @@ export default function HostsPage() {
     setModalOpen(true)
   }
 
+  const testSeqRef = useRef(0)
   const runTest = async (extraOtp?: string) => {
+    const seq = ++testSeqRef.current
     const vals = { ...(form.getFieldsValue(true) as HostInput) }
     if (extraOtp?.trim()) {
       vals.dsmOtpCode = extraOtp.trim()
@@ -304,6 +306,7 @@ export default function HostsPage() {
     setTestResult(null)
     try {
       const res = await api.testHost(editing ? { ...vals, hostId: editing.id } : vals)
+      if (seq !== testSeqRef.current) return
       setTestResult(res)
       if (res.needOtp) {
         setOtpTrigger('test')
@@ -313,6 +316,7 @@ export default function HostsPage() {
         setOtpModalOpen(false)
       }
     } catch (e) {
+      if (seq !== testSeqRef.current) return
       if (e instanceof ApiError && (e.code === 'need_otp' || e.testResult?.needOtp)) {
         if (e.testResult) setTestResult(e.testResult)
         setOtpTrigger('test')
@@ -322,7 +326,9 @@ export default function HostsPage() {
       }
       showApiError(e)
     } finally {
-      setTesting(false)
+      if (seq === testSeqRef.current) {
+        setTesting(false)
+      }
     }
   }
 

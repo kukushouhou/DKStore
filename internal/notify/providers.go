@@ -637,14 +637,29 @@ func serviceRejectErr(msg any, lang i18n.Lang, fallbackZh, fallbackEn string) er
 	return notifyValidationErr(lang, fallbackZh, fallbackEn)
 }
 
-func renderTemplateVars(tpl string, vars map[string]string) string {
+func sanitizeHeaderValue(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	return s
+}
+
+func renderTemplateVarsWith(tpl string, vars map[string]string, transform func(string) string) string {
 	return placeholderRe.ReplaceAllStringFunc(tpl, func(match string) string {
 		sub := placeholderRe.FindStringSubmatch(match)
 		if len(sub) >= 2 {
-			return vars[sub[1]]
+			val := vars[sub[1]]
+			if transform != nil {
+				return transform(val)
+			}
+			return val
 		}
 		return ""
 	})
+}
+
+func renderTemplateVars(tpl string, vars map[string]string) string {
+	return renderTemplateVarsWith(tpl, vars, nil)
 }
 
 func renderJSONTemplateValue(v any, vars map[string]string) any {
@@ -1004,28 +1019,32 @@ func (s *Service) sendProviderMessage(
 			"appName": "DKStore",
 		}
 		method := strField(parsed, "method")
-		u, uErr := url.Parse(renderTemplateVars(strField(parsed, "url"), vars))
+		u, uErr := url.Parse(renderTemplateVarsWith(strField(parsed, "url"), vars, url.QueryEscape))
 		if uErr != nil {
 			sendErr = notifyValidationErr(lang, "自定义推送 URL 格式错误", "Invalid custom HTTP URL")
 			break
 		}
-		q := u.Query()
-		for _, p := range decodePairs(parsed["queryParams"]) {
-			q.Add(p.Key, renderTemplateVars(p.Value, vars))
-		}
+		extraQuery := decodePairs(parsed["queryParams"])
 		params := decodePairs(parsed["parameters"])
-		if method == "GET" {
-			for _, p := range params {
+		if len(extraQuery) > 0 || (method == "GET" && len(params) > 0) {
+			q := u.Query()
+			for _, p := range extraQuery {
 				q.Add(p.Key, renderTemplateVars(p.Value, vars))
 			}
+			if method == "GET" {
+				for _, p := range params {
+					q.Add(p.Key, renderTemplateVars(p.Value, vars))
+				}
+			}
+			u.RawQuery = q.Encode()
 		}
-		u.RawQuery = q.Encode()
 
 		hdrMap := map[string]string{}
 		hasCT := false
 		for _, h := range decodePairs(parsed["headers"]) {
-			hdrMap[h.Key] = renderTemplateVars(h.Value, vars)
-			if strings.EqualFold(h.Key, "Content-Type") {
+			hdrKey := sanitizeHeaderValue(h.Key)
+			hdrMap[hdrKey] = sanitizeHeaderValue(renderTemplateVarsWith(h.Value, vars, sanitizeHeaderValue))
+			if strings.EqualFold(hdrKey, "Content-Type") {
 				hasCT = true
 			}
 		}
@@ -1037,7 +1056,9 @@ func (s *Service) sendProviderMessage(
 			if strings.TrimSpace(bodyTpl) != "" {
 				if bodyType == "json" {
 					var obj any
-					_ = json.Unmarshal([]byte(bodyTpl), &obj)
+					dec := json.NewDecoder(strings.NewReader(bodyTpl))
+					dec.UseNumber()
+					_ = dec.Decode(&obj)
 					b, _ := json.Marshal(renderJSONTemplateValue(obj, vars))
 					if !hasCT {
 						hdrMap["Content-Type"] = "application/json; charset=utf-8"

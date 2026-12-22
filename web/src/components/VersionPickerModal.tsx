@@ -23,6 +23,7 @@ import {
 } from 'antd'
 import {
   CheckOutlined,
+  FolderOpenOutlined,
   PlusOutlined,
 } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -50,9 +51,13 @@ import {
   detectComposeOverwriteRisks,
   replaceComposeImageTagOrEnv,
 } from './composeGuard'
-import ComposeSaveLocationBar, { type ComposeSaveMode } from './ComposeSaveLocationBar'
+import ComposeSaveLocationBar, {
+  HostFolderPickerModal,
+  type ComposeSaveMode,
+} from './ComposeSaveLocationBar'
 import ConfigVisualEditor from './ConfigVisualEditor'
 import {
+  buildComposeYamlFromConfig,
   buildDockerRunCommand,
   cloneEditableConfig,
   editableConfigFromApi,
@@ -342,7 +347,7 @@ function VersionPickerModalBody({
   onMarkIgnoreDirty: () => void
 }) {
   const { token } = theme.useToken()
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const screens = Grid.useBreakpoint()
   const qc = useQueryClient()
   const upsertUpdateJob = useUIStore((s) => s.upsertUpdateJob)
@@ -351,6 +356,19 @@ function VersionPickerModalBody({
     queryFn: api.listRegCreds,
     staleTime: 30000,
   })
+  const hostsQuery = useQuery({
+    queryKey: ['hosts', locale],
+    queryFn: api.listHosts,
+    enabled: Boolean(app?.hostId),
+    staleTime: 30000,
+  })
+  const targetHost = useMemo(
+    () => (hostsQuery.data?.items ?? []).find((h) => h.id === app?.hostId),
+    [app?.hostId, hostsQuery.data?.items],
+  )
+  const isDsmApiHost = Boolean(
+    targetHost?.kind === 'synology' && targetHost?.transport === 'dsm_api',
+  )
   const userPickedVersionRef = useRef<boolean>(false)
   const userChangedPolicyRef = useRef<boolean>(false)
 
@@ -397,10 +415,20 @@ function VersionPickerModalBody({
   const userToggledPreRef = useRef(false)
   const listBoxRef = useRef<HTMLDivElement | null>(null)
 
-  // 按配置更新 —— 分支 A：单容器 YAML 项目编辑状态
-  const isStandaloneConfigMode = Boolean(
+  // 按配置更新 —— 分支 A：单容器 YAML 项目编辑状态（或独立单容器一键切换为 Compose 项目迁移状态）
+  const isRawStandaloneApp = Boolean(
     app && !app.composeEditable && app.source === 'standalone',
   )
+  const [migratedToCompose, setMigratedToCompose] = useState(false)
+  const [migratedComposeDir, setMigratedComposeDir] = useState('')
+  const [migratedFolderPickerOpen, setMigratedFolderPickerOpen] = useState(false)
+  const isStandaloneConfigMode = isRawStandaloneApp && !migratedToCompose
+  const hostCreateEnvQuery = useQuery({
+    queryKey: ['host-create-env', app?.hostId],
+    queryFn: () => api.getHostCreateEnv(app!.hostId),
+    enabled: Boolean(app?.hostId && tab === 'config' && isRawStandaloneApp),
+    staleTime: 30000,
+  })
   const [yamlLoaded, setYamlLoaded] = useState(false)
   const [yamlEditable, setYamlEditable] = useState(true)
   const [yamlReason, setYamlReason] = useState('')
@@ -531,7 +559,7 @@ function VersionPickerModalBody({
       setYamlText(updated.yaml)
       setEnvText(updated.env)
     }
-    if (standaloneLoaded && standaloneEditable && cmdCfg) {
+    if (standaloneEditable && cmdCfg) {
       const nextCfg = cloneEditableConfig(cmdCfg)
       nextCfg.image = replaceImageTagInRef(nextCfg.image || service.imageRef, tag)
       setCmdCfg(nextCfg)
@@ -568,7 +596,6 @@ function VersionPickerModalBody({
     if (tagsLoadedForKeyRef.current === fetchKey) {
       return
     }
-    tagsLoadedForKeyRef.current = fetchKey
 
     let cancelled = false
     const initTag = cleanInitialTag(service, initialSelectedTag)
@@ -581,6 +608,7 @@ function VersionPickerModalBody({
           remote: true,
         })
         if (cancelled) return
+        tagsLoadedForKeyRef.current = fetchKey
         if (res.currentPrerelease && !userToggledPreRef.current && !showPrereleaseRef.current) {
           setShowPrerelease(true)
         }
@@ -627,9 +655,9 @@ function VersionPickerModalBody({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [service, initialSelectedTag, tab])
 
-  // 加载单容器 YAML 配置（Case A）
+  // 加载单容器 YAML 配置（Case A，排除由独立单容器临时切换过来的内存迁移态）
   useEffect(() => {
-    if (tab !== 'config' || !app || isStandaloneConfigMode || yamlLoaded) return
+    if (tab !== 'config' || !app || isRawStandaloneApp || yamlLoaded) return
     let cancelled = false
     ;(async () => {
       try {
@@ -675,7 +703,43 @@ function VersionPickerModalBody({
     return () => {
       cancelled = true
     }
-  }, [tab, app, isStandaloneConfigMode, yamlLoaded, service.imageRef, selectedTag])
+  }, [tab, app, isRawStandaloneApp, yamlLoaded, service.imageRef, selectedTag])
+
+  const cleanMigratedDir = migratedComposeDir.trim().replace(/\/+$/, '')
+
+  const handleSwitchStandaloneToComposeMigration = () => {
+    if (!cmdCfg) return
+    const entity = (app?.name || appName || cmdCfg.name || 'my-app').trim() || 'my-app'
+    const existingVolSet = new Set<string>(hostCreateEnvQuery.data?.volumes ?? [])
+    for (const ov of origCmdCfg?.volumes ?? []) {
+      const hp = ov.hostPath.trim()
+      if (hp && !hp.startsWith('/')) {
+        existingVolSet.add(hp)
+      }
+    }
+    let nextDir = cleanMigratedDir
+    if (!nextDir || !nextDir.startsWith('/')) {
+      const root = (hostCreateEnvQuery.data?.suggestedDirs?.[0]?.path || '/volume1/docker')
+        .trim()
+        .replace(/\/+$/, '')
+      nextDir = `${root || '/volume1/docker'}/${entity}`
+      setMigratedComposeDir(nextDir)
+    }
+    const genYaml = buildComposeYamlFromConfig(entity, cmdCfg, {
+      externalVolumes: existingVolSet,
+    })
+    setOrigYaml(genYaml)
+    setYamlText(genYaml)
+    setOrigEnvText('')
+    setEnvText('')
+    setEnvPath(`${nextDir}/.env`)
+    setYamlEditable(true)
+    setYamlLoaded(true)
+    setMigratedToCompose(true)
+    setEditorHasBlockers(false)
+    setEditorBlockerSummary('')
+    message.success(t.createContainer.switchedToComposeToast)
+  }
 
   // 加载独立容器命令配置（Case B）
   useEffect(() => {
@@ -1038,14 +1102,19 @@ function VersionPickerModalBody({
     void doSubmitVersion()
   }
 
-  const needYamlSaveChoice = !isStandaloneConfigMode && (yamlPathMissing || yamlPathReadOnly)
-  const effectiveYamlTargetFile = needYamlSaveChoice
-    ? yamlSaveMode === 'orig'
-      ? yamlOrigWritable
-        ? yamlComposePath
-        : ''
-      : yamlPickedNewFile
-    : ''
+  const needYamlSaveChoice =
+    !isStandaloneConfigMode && !migratedToCompose && (yamlPathMissing || yamlPathReadOnly)
+  const effectiveYamlTargetFile = migratedToCompose
+    ? cleanMigratedDir && cleanMigratedDir.startsWith('/')
+      ? `${cleanMigratedDir}/compose.yaml`
+      : ''
+    : needYamlSaveChoice
+      ? yamlSaveMode === 'orig'
+        ? yamlOrigWritable
+          ? yamlComposePath
+          : ''
+        : yamlPickedNewFile
+      : ''
   const composeBaseDir = useMemo(() => {
     const targetFile = effectiveYamlTargetFile || yamlComposePath
     if (!targetFile) return ''
@@ -1071,7 +1140,8 @@ function VersionPickerModalBody({
     const res = await api.updateAppCompose({
       appKey: app.key,
       content: yamlText,
-      targetComposePath: needYamlSaveChoice ? effectiveYamlTargetFile || undefined : undefined,
+      targetComposePath:
+        migratedToCompose || needYamlSaveChoice ? effectiveYamlTargetFile || undefined : undefined,
       envPath: shouldSendEnv ? finalEnvPath : undefined,
       envContent: shouldSendEnv ? envText : undefined,
       serviceKey: service.key,
@@ -1102,6 +1172,12 @@ function VersionPickerModalBody({
     deleteRemovedImages?: boolean
     deleteRemovedFileIds?: string[]
   }) => {
+    if (submittingConfig) return
+    if (migratedToCompose && (!cleanMigratedDir || !cleanMigratedDir.startsWith('/'))) {
+      message.warning(t.createContainer.step3MissingDirErr)
+      return
+    }
+    setSubmittingConfig(true)
     if (app?.hostId) {
       const targetImages = resolveComposeServiceImages(yamlText, parseDotEnvText(envText))
       if (targetImages.length > 0) {
@@ -1109,6 +1185,7 @@ function VersionPickerModalBody({
           const authCheck = await api.checkImagesAuth(app.hostId, targetImages)
           const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
           if (missingAuth) {
+            setSubmittingConfig(false)
             setPendingAuthResume({
               image: missingAuth.image,
               resume: () => void executeYamlConfigOrPrompt(opts),
@@ -1121,10 +1198,10 @@ function VersionPickerModalBody({
       }
     }
     if (isSvcStopped) {
+      setSubmittingConfig(false)
       setStoppedPending({ kind: 'yaml', opts })
       return
     }
-    setSubmittingConfig(true)
     try {
       await submitYamlConfigWithOptions(opts)
     } catch (e) {
@@ -1177,7 +1254,8 @@ function VersionPickerModalBody({
         message.warning(t.projectUpdate.yamlEmptyError)
         return
       }
-      if (overwriteRisks.missingServices.length > 0) {
+      if (submittingConfig) return
+      if (!migratedToCompose && overwriteRisks.missingServices.length > 0) {
         setPendingRemovalConfirm({
           removedServices: overwriteRisks.missingServices,
           addedServices: overwriteRisks.addedServices,
@@ -1284,11 +1362,14 @@ function VersionPickerModalBody({
       cmd: cmdCfg.cmdArgs,
     }
 
+    if (submittingConfig) return
+    setSubmittingConfig(true)
     if (app.hostId && targetImg) {
       try {
         const authCheck = await api.checkImagesAuth(app.hostId, [targetImg])
         const missingAuth = (authCheck.items ?? []).find((it) => it.authRequired)
         if (missingAuth) {
+          setSubmittingConfig(false)
           setPendingAuthResume({
             image: missingAuth.image,
             resume: () => void handleSubmitConfig(),
@@ -1301,6 +1382,7 @@ function VersionPickerModalBody({
     }
 
     if (isSvcStopped) {
+      setSubmittingConfig(false)
       setStoppedPending({ kind: 'standalone', payload: basePayload })
       return
     }
@@ -2045,8 +2127,65 @@ function VersionPickerModalBody({
               }
             />
           ) : !isStandaloneConfigMode ? (
-            /* Case A：单容器 YAML 项目（上方 compose.yaml 与下方表单实时双向同步） */
+            /* Case A：单容器 YAML 项目（或独立容器一键切换为 Compose 项目迁移态） */
             <>
+              {migratedToCompose && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: token.borderRadiusLG,
+                    border: `1px solid ${token.colorBorderSecondary}`,
+                    background: token.colorFillAlter,
+                  }}
+                >
+                  <Flex align="center" justify="space-between" gap={10} wrap="wrap">
+                    <Flex align="center" gap={8} style={{ flex: '1 1 320px', minWidth: 0 }}>
+                      <Typography.Text
+                        type="secondary"
+                        style={{ fontSize: 12.5, fontWeight: 500, flexShrink: 0 }}
+                      >
+                        {t.createContainer.composeDirLabel}
+                      </Typography.Text>
+                      <Input
+                        size="small"
+                        value={migratedComposeDir}
+                        onChange={(e) => {
+                          const v = e.target.value
+                          setMigratedComposeDir(v)
+                          const clean = v.trim().replace(/\/+$/, '')
+                          if (clean.startsWith('/')) {
+                            setEnvPath(`${clean}/.env`)
+                          }
+                        }}
+                        status={
+                          !cleanMigratedDir || !cleanMigratedDir.startsWith('/')
+                            ? 'error'
+                            : undefined
+                        }
+                        placeholder={t.createContainer.composeDirPlaceholder}
+                        style={{ flex: 1, minWidth: 0, fontFamily: token.fontFamilyCode }}
+                        suffix={
+                          app?.hostId ? (
+                            <Tooltip title={t.createContainer.composeDirBrowseTip}>
+                              <FolderOpenOutlined
+                                onClick={() => setMigratedFolderPickerOpen(true)}
+                                style={{ color: token.colorTextSecondary, cursor: 'pointer' }}
+                              />
+                            </Tooltip>
+                          ) : null
+                        }
+                      />
+                    </Flex>
+                    <Typography.Link
+                      style={{ fontSize: 12.5, flexShrink: 0 }}
+                      onClick={() => setMigratedToCompose(false)}
+                    >
+                      {t.createContainer.migratedComposeBackBtn}
+                    </Typography.Link>
+                  </Flex>
+                </div>
+              )}
+
               {app && needYamlSaveChoice && (
                 <ComposeSaveLocationBar
                   appKey={app.key}
@@ -2109,7 +2248,7 @@ function VersionPickerModalBody({
                 }}
               />
 
-              {overwriteRisks.missingServices.length > 0 && (
+              {!migratedToCompose && overwriteRisks.missingServices.length > 0 && (
                 <Alert
                   type="warning"
                   showIcon
@@ -2158,6 +2297,8 @@ function VersionPickerModalBody({
                 scene="update"
                 hostId={app?.hostId}
                 hostName={app?.hostName}
+                dsmStandaloneRestricted={isDsmApiHost}
+                onSwitchToCompose={handleSwitchStandaloneToComposeMigration}
                 excludeAppKey={app?.key}
                 defaultServiceRunning={(service.state || '').trim().toLowerCase() === 'running'}
                 defaultUploadDir={`/volume1/docker/${app?.name || appName || 'app'}`}
@@ -2229,7 +2370,7 @@ function VersionPickerModalBody({
                   loadingConfig ||
                   editorHasBlockers ||
                   (!isStandaloneConfigMode && !yamlText.trim()) ||
-                  (needYamlSaveChoice && !effectiveYamlTargetFile) ||
+                  ((migratedToCompose || needYamlSaveChoice) && !effectiveYamlTargetFile) ||
                   (isStandaloneConfigMode && !cmdText.trim())
                 }
                 loading={submittingConfig}
@@ -2315,6 +2456,28 @@ function VersionPickerModalBody({
         }}
         onCancel={() => setStoppedPending(null)}
       />
+
+      {app?.hostId && migratedFolderPickerOpen && (
+        <HostFolderPickerModal
+          open={migratedFolderPickerOpen}
+          hostId={app.hostId}
+          pickMode="composeFile"
+          hostName={app.hostName}
+          projectName={app.name || appName}
+          suggestedDirs={hostCreateEnvQuery.data?.suggestedDirs ?? []}
+          initialFile={cleanMigratedDir ? `${cleanMigratedDir}/compose.yaml` : undefined}
+          onClose={() => setMigratedFolderPickerOpen(false)}
+          onConfirmFile={(filePath) => {
+            const dir =
+              filePath
+                .replace(/\/compose\.ya?ml$/i, '')
+                .replace(/\/docker-compose\.ya?ml$/i, '') || '/'
+            setMigratedComposeDir(dir)
+            setEnvPath(`${dir.replace(/\/+$/, '')}/.env`)
+            setMigratedFolderPickerOpen(false)
+          }}
+        />
+      )}
 
       <RegistryCredentialModal
         open={Boolean(pendingAuthResume)}

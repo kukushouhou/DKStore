@@ -40,6 +40,7 @@ const (
 	ReasonUnavailable     = "host_auth_unavailable" // 宿主核验程序不存在（如未安装 LuCI / 非标准 DSM）
 	ReasonSessionInvalid  = "host_session_invalid"  // 宿主会话无效或已过期
 	ReasonNotAdmin        = "host_not_admin"        // 登录用户不是宿主管理员
+	ReasonNoOpenWrtLuCI   = "no_openwrt_luci"       // OpenWrt 已安装 LuCI 插件但请求未携带设备会话/Cookie
 )
 
 type trustedGatewayKey struct{}
@@ -300,10 +301,24 @@ func (v *Verifier) cached(key string, fn func() Result) Result {
 }
 
 func cookieValue(r *http.Request, name string) string {
-	if c, err := r.Cookie(name); err == nil {
-		return c.Value
+	vals := cookieValues(r, name)
+	if len(vals) > 0 {
+		return vals[0]
 	}
 	return ""
+}
+
+func cookieValues(r *http.Request, name string) []string {
+	if r == nil {
+		return nil
+	}
+	var out []string
+	for _, c := range r.Cookies() {
+		if c != nil && c.Name == name && c.Value != "" {
+			out = append(out, c.Value)
+		}
+	}
+	return out
 }
 
 func rawRemoteHost(r *http.Request) string {
@@ -341,9 +356,23 @@ func EffectiveClientIP(ctx context.Context, r *http.Request) string {
 			return xrip
 		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if first = strings.TrimSpace(first); net.ParseIP(first) != nil {
-				return first
+			parts := strings.Split(xff, ",")
+			var fallbackIP string
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				parsed := net.ParseIP(cand)
+				if parsed == nil {
+					continue
+				}
+				if fallbackIP == "" {
+					fallbackIP = cand
+				}
+				if !parsed.IsLoopback() {
+					return cand
+				}
+			}
+			if fallbackIP != "" {
+				return fallbackIP
 			}
 		}
 	}
@@ -356,8 +385,8 @@ func EffectiveClientIP(ctx context.Context, r *http.Request) string {
 // ---------- 群晖 DSM ----------
 
 func (v *Verifier) verifySynology(ctx context.Context, r *http.Request) Result {
-	id := cookieValue(r, "id")
-	if id == "" {
+	ids := cookieValues(r, "id")
+	if len(ids) == 0 {
 		return Result{Reason: ReasonNoCookie}
 	}
 	// SynoToken 是否必需待实机验证：DSM 开启“CSRF 保护”时 authenticate.cgi 可能要求附带 SynoToken。
@@ -369,7 +398,7 @@ func (v *Verifier) verifySynology(ctx context.Context, r *http.Request) Result {
 	if token == "" {
 		token = cookieValue(r, "SynoToken")
 	}
-	if !ValidToken(id) || (token != "" && !ValidToken(token)) {
+	if token != "" && !ValidToken(token) {
 		return Result{Reason: ReasonInvalidCookie}
 	}
 	ip := EffectiveClientIP(ctx, r)
@@ -380,8 +409,19 @@ func (v *Verifier) verifySynology(ctx context.Context, r *http.Request) Result {
 		isHTTPS = strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Real-HTTPS")), "on") ||
 			strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 	}
-	key := "syno|" + id + "|" + token + "|" + ip + "|" + srvPort
-	return v.cached(key, func() Result { return v.checkSynology(ctx, id, token, ip, srvPort, isHTTPS) })
+	lastRes := Result{Reason: ReasonInvalidCookie}
+	for _, id := range ids {
+		if !ValidToken(id) {
+			continue
+		}
+		key := "syno|" + id + "|" + token + "|" + ip + "|" + srvPort
+		res := v.cached(key, func() Result { return v.checkSynology(ctx, id, token, ip, srvPort, isHTTPS) })
+		if res.OK {
+			return res
+		}
+		lastRes = res
+	}
+	return lastRes
 }
 
 func (v *Verifier) checkSynology(ctx context.Context, id, token, ip, srvPort string, isHTTPS bool) Result {
@@ -678,20 +718,38 @@ func groupHasMember(groupFile []byte, group, user string) bool {
 var openwrtCookieNames = []string{"sysauth_https", "sysauth_http", "sysauth"}
 
 func (v *Verifier) verifyOpenWrt(ctx context.Context, r *http.Request) Result {
-	var sid string
+	if v.ubusPath() == "" || !v.hasLuCI() {
+		return Result{Reason: ReasonUnavailable}
+	}
+	var sids []string
+	seen := make(map[string]bool)
 	for _, n := range openwrtCookieNames {
-		if s := cookieValue(r, n); s != "" {
-			sid = s
-			break
+		for _, s := range cookieValues(r, n) {
+			if !seen[s] {
+				seen[s] = true
+				sids = append(sids, s)
+			}
 		}
 	}
-	if sid == "" {
-		return Result{Reason: ReasonNoCookie}
+	if len(sids) == 0 {
+		// 若未安装 luci-app-dkstore 菜单插件（如独立安装主程序或 HTTPS LuCI 下无菜单票据入口），回退至常规首次密码初始化。
+		if !v.fs.Exists("/usr/libexec/rpcd/luci.dkstore") {
+			return Result{Reason: ReasonUnavailable}
+		}
+		return Result{Reason: ReasonNoOpenWrtLuCI}
 	}
-	if !ValidToken(sid) {
-		return Result{Reason: ReasonInvalidCookie}
+	lastRes := Result{Reason: ReasonInvalidCookie}
+	for _, sid := range sids {
+		if !ValidToken(sid) {
+			continue
+		}
+		res := v.cached("owrt|"+sid, func() Result { return v.checkOpenWrt(ctx, sid) })
+		if res.OK {
+			return res
+		}
+		lastRes = res
 	}
-	return v.cached("owrt|"+sid, func() Result { return v.checkOpenWrt(ctx, sid) })
+	return lastRes
 }
 
 func (v *Verifier) ubusPath() string {

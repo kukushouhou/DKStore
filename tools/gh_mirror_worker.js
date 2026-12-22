@@ -34,7 +34,32 @@ export default {
       });
     }
 
-    if (!url.pathname.toLowerCase().startsWith(ALLOWED_PREFIX)) {
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(url.pathname);
+    } catch {
+      return new Response('Bad Request: Invalid URL encoding.', {
+        status: 400,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+
+    if (
+      url.pathname.includes('..') ||
+      decodedPath.includes('..') ||
+      decodedPath.includes('\\') ||
+      decodedPath.toLowerCase().includes('%2e')
+    ) {
+      return new Response('Bad Request: Path traversal is not allowed.', {
+        status: 400,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+
+    if (
+      !url.pathname.toLowerCase().startsWith(ALLOWED_PREFIX) ||
+      !decodedPath.toLowerCase().startsWith(ALLOWED_PREFIX)
+    ) {
       return new Response('Forbidden: Only kukushouhou/DKStore releases are allowed.', {
         status: 403,
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },

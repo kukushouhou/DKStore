@@ -99,8 +99,8 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const err = body?.error
     const apiErr = new ApiError(
       res.status,
-      err?.code ?? 'http_error',
-      err?.message ?? `HTTP ${res.status}`,
+      err?.code || 'http_error',
+      err?.message || `HTTP ${res.status}`,
       body?.testResult,
       Array.isArray(body?.removedServices) ? body.removedServices : undefined,
       Array.isArray(body?.addedServices) ? body.addedServices : undefined,

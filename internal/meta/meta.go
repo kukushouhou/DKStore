@@ -191,12 +191,19 @@ func ListAll(ctx context.Context, st *store.Store) (map[string]*platform.LocalMe
 	return out, allTags, rows.Err()
 }
 
+var likeEscapeReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	`%`, `\%`,
+	`_`, `\_`,
+)
+
 // DeleteByApp 清理指定应用及其所属子容器的本地元数据。
 func DeleteByApp(ctx context.Context, st *store.Store, appKey string) error {
 	appKey = strings.TrimSpace(appKey)
 	if st == nil || st.DB == nil || appKey == "" {
 		return nil
 	}
-	_, err := st.DB.ExecContext(ctx, `DELETE FROM local_meta WHERE target_key = ? OR target_key LIKE ?`, appKey, appKey+"/%")
+	childPattern := likeEscapeReplacer.Replace(appKey) + "/%"
+	_, err := st.DB.ExecContext(ctx, `DELETE FROM local_meta WHERE target_key = ? OR target_key LIKE ? ESCAPE '\'`, appKey, childPattern)
 	return err
 }

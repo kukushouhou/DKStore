@@ -85,6 +85,27 @@ func (s *Service) saveHostInventory(ctx context.Context, hostID string, info *pl
 		return err
 	}
 
+	type prevSvcSnapshot struct {
+		imageRef   string
+		imageID    string
+		repoDigest string
+		gone       bool
+	}
+	prevSvcs := make(map[string]prevSvcSnapshot)
+	if pRows, pErr := tx.QueryContext(ctx, `
+		SELECT s.key, COALESCE(s.image_ref,''), COALESCE(s.image_id,''), COALESCE(s.repo_digest,''), s.gone_at IS NOT NULL
+		FROM service s JOIN app a ON s.app_key=a.key
+		WHERE a.host_id=?`, hostID); pErr == nil {
+		for pRows.Next() {
+			var k, ir, iid, rd string
+			var gone bool
+			if pRows.Scan(&k, &ir, &iid, &rd, &gone) == nil {
+				prevSvcs[k] = prevSvcSnapshot{imageRef: ir, imageID: iid, repoDigest: rd, gone: gone}
+			}
+		}
+		pRows.Close()
+	}
+
 	seenApps := make(map[string]bool, len(apps))
 	seenSvcs := make(map[string]bool)
 
@@ -157,6 +178,20 @@ func (s *Service) saveHostInventory(ctx context.Context, hostID string, info *pl
 				svc.Key, a.Key, svc.Name, svc.ImageRef, svc.ImageID, repoDigest, platStr, svc.State, labelsJSON, portsJSON, now,
 			); err != nil {
 				return err
+			}
+			if prev, existed := prevSvcs[svc.Key]; existed {
+				imageChanged := prev.gone ||
+					prev.imageRef != svc.ImageRef ||
+					(prev.imageID != "" && svc.ImageID != "" && prev.imageID != svc.ImageID) ||
+					(prev.repoDigest != "" && repoDigest != "" && prev.repoDigest != repoDigest)
+				if imageChanged {
+					_, _ = tx.ExecContext(ctx, `
+						UPDATE finding
+						SET kind='none', target_version='', target_resolved_tag='', target_ref='', target_digest='', checked_at=?
+						WHERE service_key=? AND kind <> 'none'`,
+						now, svc.Key,
+					)
+				}
 			}
 		}
 	}
