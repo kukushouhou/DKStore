@@ -2,11 +2,44 @@ package platform
 
 import (
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
-var reWinDriveRoot = regexp.MustCompile(`^[a-zA-Z]:/$`)
+var (
+	reWinDriveRoot = regexp.MustCompile(`^[a-zA-Z]:/$`)
+
+	localSelfDataDirMu sync.RWMutex
+	localSelfDataDir   string
+)
+
+// SetLocalSelfDataDir 注册本机运行中 DKStore 自身的数据目录（由 main.go 启动时调用）。
+// 在 ModeLocal 本机模式下，用于确定性阻止任何目录清理或卸载误删活跃的 dkstore.db 与 secret.key。
+func SetLocalSelfDataDir(dir string) {
+	trimmed := strings.TrimSpace(dir)
+	var norm string
+	if trimmed != "" {
+		if strings.HasPrefix(trimmed, "/") || (len(trimmed) >= 2 && trimmed[1] == ':') {
+			norm = NormalizeHostPath(trimmed)
+		} else if abs, err := filepath.Abs(trimmed); err == nil {
+			norm = NormalizeHostPath(abs)
+		} else {
+			norm = NormalizeHostPath(trimmed)
+		}
+	}
+	localSelfDataDirMu.Lock()
+	localSelfDataDir = norm
+	localSelfDataDirMu.Unlock()
+}
+
+// LocalSelfDataDir 返回已注册的本机 DKStore 数据目录归一化路径（未注册时为空串）。
+func LocalSelfDataDir() string {
+	localSelfDataDirMu.RLock()
+	defer localSelfDataDirMu.RUnlock()
+	return localSelfDataDir
+}
 
 // NormalizeHostPath 归一化宿主机路径（转为正斜杠并清理冗余分隔符）。
 func NormalizeHostPath(raw string) string {

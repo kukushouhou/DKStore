@@ -15,14 +15,15 @@ import (
 )
 
 type inspectedDeletePlan struct {
-	preview            *platform.DeleteAppPreview
-	containerIDs       []string
-	imageRefs          []string
-	projectName        string
-	workDir            string
-	configFiles        []string
-	envFiles           []string
-	resolvedCfgPaths   []string
+	preview          *platform.DeleteAppPreview
+	containerIDs     []string
+	imageRefs        []string
+	projectName      string
+	workDir          string
+	configFiles      []string
+	envFiles         []string
+	resolvedCfgPaths []string
+	hasSelfContainer bool
 }
 
 // PreviewDeleteApp 采集独立容器或整个 Compose 项目关联的容器、镜像、数据卷与挂载路径清单。
@@ -79,13 +80,16 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 
 	res := &platform.DeleteAppResult{}
 
-	// 1. 停止并移除容器（若为项目则连带清理整个项目容器与专属网络）
+	// 1. 停止并移除容器（若为项目且不含 DKStore 自身容器，则连带清理整个项目容器与专属网络；
+	// 若同项目内包含 dkstore.self=true 自身容器，则跳过整项目 down 与网络删除，仅移除非自身容器）
 	if plan.preview.IsProject {
-		if cleanTr, ok := a.tr.(transport.CleanupTransport); ok && plan.projectName != "" {
-			_, _ = cleanTr.ExecComposeDown(ctx, plan.workDir, plan.configFiles, plan.envFiles, plan.projectName, false)
+		if !plan.hasSelfContainer {
+			if cleanTr, ok := a.tr.(transport.CleanupTransport); ok && plan.projectName != "" {
+				_, _ = cleanTr.ExecComposeDown(ctx, plan.workDir, plan.configFiles, plan.envFiles, plan.projectName, false)
+			}
 		}
-		// 兜底确保该项目标签下的全部残留容器与专属网络均通过 Docker Engine API 彻底移除
-		removedEngine, err := a.removeComposeContainersAndNetworks(ctx, execTr, plan.projectName, plan.containerIDs)
+		// 兜底确保该项目标签下的全部非自身残留容器（及无自身容器时的专属网络）均通过 Docker Engine API 彻底移除
+		removedEngine, err := a.removeComposeContainersAndNetworks(ctx, execTr, plan.projectName, plan.containerIDs, plan.hasSelfContainer)
 		if err != nil {
 			return nil, err
 		}
@@ -269,6 +273,7 @@ func (a *Adapter) removeComposeContainersAndNetworks(
 	execTr transport.ExecutableTransport,
 	projectName string,
 	knownIDs []string,
+	preserveProjectNetworks bool,
 ) (int, error) {
 	targetIDs := make(map[string]bool, len(knownIDs))
 	for _, id := range knownIDs {
@@ -276,10 +281,16 @@ func (a *Adapter) removeComposeContainersAndNetworks(
 			targetIDs[id] = true
 		}
 	}
+	hasSelf := preserveProjectNetworks
 	var list []containerSummary
 	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err == nil {
 		for _, cs := range list {
 			if projectName != "" && cs.Labels["com.docker.compose.project"] == projectName {
+				if cs.Labels["dkstore.self"] == "true" {
+					hasSelf = true
+					delete(targetIDs, cs.ID)
+					continue
+				}
 				targetIDs[cs.ID] = true
 			}
 		}
@@ -300,7 +311,7 @@ func (a *Adapter) removeComposeContainersAndNetworks(
 		removed++
 	}
 
-	if projectName != "" {
+	if projectName != "" && !hasSelf {
 		var nets []struct {
 			ID     string            `json:"Id"`
 			Name   string            `json:"Name"`
@@ -351,21 +362,35 @@ func (a *Adapter) inspectDeletePlan(
 	}
 
 	var matchedSummaries []containerSummary
+	hasSelfContainer := false
 	for _, cs := range list {
-		if cs.Labels["dkstore.self"] == "true" {
-			continue
-		}
 		if isProject {
 			if cs.Labels["com.docker.compose.project"] == projName {
+				if cs.Labels["dkstore.self"] == "true" {
+					hasSelfContainer = true
+					continue
+				}
 				matchedSummaries = append(matchedSummaries, cs)
 			}
 			continue
 		}
 		for _, n := range cs.Names {
 			if strings.TrimPrefix(n, "/") == appName {
+				if cs.Labels["dkstore.self"] == "true" {
+					return nil, &platform.UpdateError{
+						Code:    "vendor_managed_readonly",
+						Message: i18n.EngineDetail(i18n.MsgDockerVendorReadonly),
+					}
+				}
 				matchedSummaries = append(matchedSummaries, cs)
 				break
 			}
+		}
+	}
+	if hasSelfContainer && len(matchedSummaries) == 0 {
+		return nil, &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: i18n.EngineDetail(i18n.MsgDockerVendorReadonly),
 		}
 	}
 
@@ -447,6 +472,14 @@ func (a *Adapter) inspectDeletePlan(
 		}
 		if len(labels) == 0 {
 			labels = cs.Labels
+		}
+		if labels["dkstore.self"] == "true" {
+			hasSelfContainer = true
+			containerIDs = containerIDs[:len(containerIDs)-1]
+			if len(containerNames) > 0 && cName != "" && containerNames[len(containerNames)-1] == cName {
+				containerNames = containerNames[:len(containerNames)-1]
+			}
+			continue
 		}
 		if isProject {
 			if workDir == "" {
@@ -752,9 +785,12 @@ func (a *Adapter) inspectDeletePlan(
 	for _, cid := range containerIDs {
 		matchedIDSet[cid] = true
 	}
-	otherRefs := a.collectOtherContainerMountRefs(ctx, list, func(cs containerSummary) bool {
+	otherRefs, refErr := a.collectOtherContainerMountRefsStrict(ctx, list, func(cs containerSummary) bool {
 		return matchedIDSet[cs.ID]
 	})
+	if refErr != nil {
+		return nil, refErr
+	}
 	applyMountReferenceProtection(files, otherRefs)
 
 	sortDeleteFileItems(files)
@@ -775,6 +811,7 @@ func (a *Adapter) inspectDeletePlan(
 		configFiles:      cfgFiles,
 		envFiles:         envFiles,
 		resolvedCfgPaths: resolvedCfgPaths,
+		hasSelfContainer: hasSelfContainer,
 	}, nil
 }
 
@@ -862,14 +899,67 @@ func (a *Adapter) collectOtherContainerMountRefs(
 	list []containerSummary,
 	skip func(cs containerSummary) bool,
 ) []externalMountRef {
+	refs, _ := a.collectOtherContainerMountRefsStrict(ctx, list, skip)
+	return refs
+}
+
+// collectOtherContainerMountRefsStrict 采集同主机其余容器的挂载路径、Compose 编排文件路径与数据卷引用；
+// 若任一容器详情接口出现非 404 错误且摘要不含 Mounts，直接返回错误（失败关闭，防止误删共用目录或卷）。
+func (a *Adapter) collectOtherContainerMountRefsStrict(
+	ctx context.Context,
+	list []containerSummary,
+	skip func(cs containerSummary) bool,
+) ([]externalMountRef, error) {
 	var out []externalMountRef
+	if a.tr != nil && a.tr.Mode() == transport.ModeLocal {
+		if selfDir := platform.LocalSelfDataDir(); selfDir != "" {
+			out = append(out, externalMountRef{
+				label:     "dkstore",
+				hostPaths: []string{selfDir},
+			})
+		}
+	}
 	for _, cs := range list {
 		if isDKStoreBackupContainer(cs.Names, "") || (skip != nil && skip(cs)) {
 			continue
 		}
+		var paths, vols []string
+		seenP := make(map[string]bool)
+		seenV := make(map[string]bool)
+		addP := func(src string) {
+			norm := platform.NormalizeHostPath(src)
+			if norm == "" || norm == "/etc/localtime" || norm == "/etc/timezone" || seenP[norm] {
+				return
+			}
+			seenP[norm] = true
+			paths = append(paths, norm)
+		}
+		addV := func(name string) {
+			name = strings.TrimSpace(name)
+			if name != "" && !seenV[name] {
+				seenV[name] = true
+				vols = append(vols, name)
+			}
+		}
+		for _, m := range cs.Mounts {
+			switch strings.ToLower(strings.TrimSpace(m.Type)) {
+			case "volume":
+				addV(m.Name)
+			case "bind", "":
+				addP(m.Source)
+			}
+		}
+
 		raw := make(map[string]any)
 		if err := a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &raw); err != nil {
-			continue
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			lowErr := strings.ToLower(err.Error())
+			isNotFound := strings.Contains(lowErr, "http 404") || strings.Contains(lowErr, "no such container")
+			if !isNotFound && len(cs.Mounts) == 0 {
+				return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+			}
 		}
 		cName, _ := raw["Name"].(string)
 		cName = strings.TrimPrefix(cName, "/")
@@ -895,7 +985,27 @@ func (a *Adapter) collectOtherContainerMountRefs(
 		if label == "" {
 			label = shortID(cs.ID)
 		}
-		paths, vols := extractMountsFromRawInspect(raw)
+		if len(raw) > 0 {
+			rPaths, rVols := extractMountsFromRawInspect(raw)
+			for _, p := range rPaths {
+				addP(p)
+			}
+			for _, v := range rVols {
+				addV(v)
+			}
+		}
+		// 同步保护其他 Compose 项目的配置文件与环境文件路径（即使该项目仅用命名卷而无 bind mount）
+		cWorkRaw := strings.TrimSpace(labels["com.docker.compose.project.working_dir"])
+		cCfgFiles := splitFiles(labels["com.docker.compose.project.config_files"])
+		for _, cf := range cCfgFiles {
+			addP(resolvePath(cWorkRaw, cf))
+		}
+		for _, ef := range splitFiles(labels["com.docker.compose.project.environment_file"]) {
+			addP(resolvePath(cWorkRaw, ef))
+		}
+		if len(cCfgFiles) == 0 && cWorkRaw != "" {
+			addP(resolvePath(cWorkRaw, "compose.yaml"))
+		}
 		if len(paths) > 0 || len(vols) > 0 {
 			out = append(out, externalMountRef{
 				label:     label,
@@ -904,7 +1014,7 @@ func (a *Adapter) collectOtherContainerMountRefs(
 			})
 		}
 	}
-	return out
+	return out, nil
 }
 
 func applyMountReferenceProtection(files []platform.DeleteFileItem, refs []externalMountRef) {
@@ -1019,7 +1129,9 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 
 	var list []containerSummary
 	if a.tr != nil {
-		_ = a.getJSON(ctx, "/containers/json?all=1", &list)
+		if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
+			return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+		}
 	}
 
 	var matchedSummaries []containerSummary
@@ -1302,7 +1414,10 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 	for _, cid := range containerIDs {
 		removedIDSet[cid] = true
 	}
-	otherLiveRefs := a.collectOtherContainerMountRefs(ctx, list, func(cs containerSummary) bool {
+	otherLiveRefs, refErr := a.collectOtherContainerMountRefsStrict(ctx, list, func(cs containerSummary) bool {
+		if cs.Labels["dkstore.self"] == "true" {
+			return false
+		}
 		if removedIDSet[cs.ID] {
 			return true
 		}
@@ -1311,6 +1426,9 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 		}
 		return false
 	})
+	if refErr != nil {
+		return nil, refErr
+	}
 	refs = append(refs, otherLiveRefs...)
 
 	files := make([]platform.DeleteFileItem, 0, len(fileOrder))
@@ -1356,6 +1474,9 @@ func (a *Adapter) ensureRemovedComposeServicesDeleted(
 		return
 	}
 	for _, cs := range list {
+		if cs.Labels["dkstore.self"] == "true" {
+			continue
+		}
 		if cs.Labels["com.docker.compose.project"] == projectName &&
 			removedSet[strings.TrimSpace(cs.Labels["com.docker.compose.service"])] {
 			if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(cs.ID)+"?force=1&v=0", nil, nil); err == nil {
@@ -1376,12 +1497,17 @@ func (a *Adapter) executeComposeRemovalCleanup(
 		return
 	}
 
-	// 在新配置容器启动完成后，再次扫描当前存活/存在的全部容器引用，双重确保绝不删除任何仍在被引用的路径或卷
+	// 在新配置容器启动完成后，再次扫描当前存活/存在的全部容器引用，双重确保绝不删除任何仍在被引用的路径或卷；
+	// 若扫描或引用采集失败，安全中止文件与卷清理（失败关闭）。
 	var liveList []containerSummary
-	if a.getJSON(ctx, "/containers/json?all=1", &liveList) == nil && len(liveList) > 0 {
-		liveRefs := a.collectOtherContainerMountRefs(ctx, liveList, nil)
-		applyMountReferenceProtection(plan.preview.Files, liveRefs)
+	if err := a.getJSON(ctx, "/containers/json?all=1", &liveList); err != nil {
+		return
 	}
+	liveRefs, refErr := a.collectOtherContainerMountRefsStrict(ctx, liveList, nil)
+	if refErr != nil {
+		return
+	}
+	applyMountReferenceProtection(plan.preview.Files, liveRefs)
 
 	selectedSet := make(map[string]bool, len(selectedFileIDs))
 	for _, id := range selectedFileIDs {

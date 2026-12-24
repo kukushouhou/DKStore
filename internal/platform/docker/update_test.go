@@ -511,6 +511,12 @@ func TestUpdateProjectCompose_ServiceRemovalGuardAndMultiFileAndRepoSwap(t *test
 			files: map[string][]byte{
 				"/opt/stack/compose.yaml": []byte(origPrimary),
 			},
+			doHandler: func(path string) (*http.Response, error) {
+				if path == "/containers/json?all=1" {
+					return jsonResp(http.StatusOK, []map[string]any{}), nil
+				}
+				return jsonResp(http.StatusNotFound, map[string]any{}), nil
+			},
 		},
 	}
 	ad := New("h1", tr)

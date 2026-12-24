@@ -24,6 +24,7 @@ import (
 	"github.com/kukushouhou/DKStore/internal/ignore"
 	"github.com/kukushouhou/DKStore/internal/inventory"
 	"github.com/kukushouhou/DKStore/internal/notify"
+	"github.com/kukushouhou/DKStore/internal/platform"
 	"github.com/kukushouhou/DKStore/internal/registry"
 	"github.com/kukushouhou/DKStore/internal/secret"
 	"github.com/kukushouhou/DKStore/internal/selfupdate"
@@ -54,6 +55,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	platform.SetLocalSelfDataDir(cfg.DataDir)
 	log := newLogger(cfg.LogLevel)
 	selfupdate.MaybeBootstrap(cfg.DataDir, log)
 	log.Info("DKStore 启动", "version", version.Version, "commit", version.Commit, "data", cfg.DataDir)

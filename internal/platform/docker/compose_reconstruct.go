@@ -73,8 +73,8 @@ func (a *Adapter) resolveExistingOrDefaultComposeFile(ctx context.Context, proje
 	return resolvePath(project.WorkingDir, "compose.yaml")
 }
 
-// resolveProjectEnvFileAndContent 读取项目当前生效的主 .env 文件路径与现有内容（若文件尚未创建则返回默认 <workDir>/.env 路径与空内容）。
-func (a *Adapter) resolveProjectEnvFileAndContent(ctx context.Context, project *platform.ProjectInfo, composePath string) (string, string) {
+// resolveProjectEnvFileAndContent 读取项目当前生效的主 .env 文件路径与现有内容（若文件尚未创建则返回默认 <workDir>/.env 路径与空内容；非 NotExist 读取错误直接返回）。
+func (a *Adapter) resolveProjectEnvFileAndContent(ctx context.Context, project *platform.ProjectInfo, composePath string) (string, string, error) {
 	workDir := ""
 	if project != nil && strings.TrimSpace(project.WorkingDir) != "" {
 		workDir = normalizeComposePosixPath(project.WorkingDir)
@@ -97,14 +97,18 @@ func (a *Adapter) resolveProjectEnvFileAndContent(ctx context.Context, project *
 		candidates = append(candidates, defaultEnvPath)
 	}
 	for _, cand := range candidates {
-		if b, err := a.tr.ReadFile(ctx, cand); err == nil {
-			return cand, string(b)
+		b, err := a.tr.ReadFile(ctx, cand)
+		if err == nil {
+			return cand, string(b), nil
+		}
+		if !transport.IsNotExistError(err) {
+			return "", "", err
 		}
 	}
 	if len(candidates) > 0 {
-		return candidates[0], ""
+		return candidates[0], "", nil
 	}
-	return defaultEnvPath, ""
+	return defaultEnvPath, "", nil
 }
 
 // InspectProjectComposeEdit 预检项目配置文件的存在性与读写权限；若原文件缺失或不可读，自动从当前容器运行参数反推生成等效 compose.yaml。
@@ -119,12 +123,15 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	if composePath != "" {
 		if fsTr, ok := a.tr.(transport.HostFSTransport); ok {
 			st, err := fsTr.ProbeFileAccess(ctx, composePath)
-			if err == nil {
-				access = st
+			if err != nil {
+				return nil, err
 			}
+			access = st
 		} else {
 			if _, err := a.tr.ReadFile(ctx, composePath); err == nil {
 				access = transport.FileAccessState{Exists: true, Readable: true, Writable: true}
+			} else if !transport.IsNotExistError(err) {
+				return nil, err
 			}
 		}
 	}
@@ -132,30 +139,34 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	extraSvcs := a.readExtraComposeServiceNames(ctx, project)
 	liveSvcs := a.listLiveComposeServiceNames(ctx, projName)
 
-	// 1. 原文件存在且可读
+	// 1. 原文件存在且可读：读取失败必须直接返回错误，严禁跌落反推后以 PathMissing=false 诱使覆盖原文件
 	if composePath != "" && access.Exists && access.Readable {
 		b, err := a.tr.ReadFile(ctx, composePath)
-		if err == nil {
-			primarySvcs, _ := ParseComposeServiceNames(string(b))
-			var suggested []platform.SuggestedComposeDir
-			if !access.Writable {
-				suggested = a.collectSuggestedComposeDirs(ctx, projName)
-			}
-			envPath, envContent := a.resolveProjectEnvFileAndContent(ctx, project, composePath)
-			return &platform.ProjectComposeInspection{
-				ComposePath:       composePath,
-				ProjectName:       projName,
-				Content:           string(b),
-				EnvPath:           envPath,
-				EnvContent:        envContent,
-				PathMissing:       false,
-				PathReadOnly:      !access.Writable,
-				OrigWritable:      access.Writable,
-				SuggestedDirs:     suggested,
-				EffectiveServices: unionOrderedStrings(primarySvcs, extraSvcs, liveSvcs),
-				ExtraFileServices: extraSvcs,
-			}, nil
+		if err != nil {
+			return nil, err
 		}
+		primarySvcs, _ := ParseComposeServiceNames(string(b))
+		var suggested []platform.SuggestedComposeDir
+		if !access.Writable {
+			suggested = a.collectSuggestedComposeDirs(ctx, projName)
+		}
+		envPath, envContent, envErr := a.resolveProjectEnvFileAndContent(ctx, project, composePath)
+		if envErr != nil {
+			return nil, envErr
+		}
+		return &platform.ProjectComposeInspection{
+			ComposePath:       composePath,
+			ProjectName:       projName,
+			Content:           string(b),
+			EnvPath:           envPath,
+			EnvContent:        envContent,
+			PathMissing:       false,
+			PathReadOnly:      !access.Writable,
+			OrigWritable:      access.Writable,
+			SuggestedDirs:     suggested,
+			EffectiveServices: unionOrderedStrings(primarySvcs, extraSvcs, liveSvcs),
+			ExtraFileServices: extraSvcs,
+		}, nil
 	}
 
 	// 2. 原文件缺失或无权读取：从运行中的项目容器反推生成等效 compose.yaml
@@ -167,7 +178,10 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	origWritable := composePath != "" && access.Writable
 	pathReadOnly := !pathMissing && !origWritable
 
-	envPath, envContent := a.resolveProjectEnvFileAndContent(ctx, project, composePath)
+	envPath, envContent, envErr := a.resolveProjectEnvFileAndContent(ctx, project, composePath)
+	if envErr != nil {
+		return nil, envErr
+	}
 	return &platform.ProjectComposeInspection{
 		ComposePath:       composePath,
 		ProjectName:       projName,
@@ -191,7 +205,17 @@ type dirOccupant struct {
 }
 
 func (a *Adapter) collectContainerDirOccupants(ctx context.Context, list []containerSummary) []dirOccupant {
-	out := make([]dirOccupant, 0, len(list))
+	out := make([]dirOccupant, 0, len(list)+1)
+	if a.tr != nil && a.tr.Mode() == transport.ModeLocal {
+		if selfDir := platform.LocalSelfDataDir(); selfDir != "" {
+			out = append(out, dirOccupant{
+				label:   "dkstore",
+				running: true,
+				workDir: selfDir,
+				mounts:  []string{selfDir},
+			})
+		}
+	}
 	for _, cs := range list {
 		if isDKStoreBackupContainer(cs.Names, "") {
 			continue
@@ -327,8 +351,11 @@ func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*pla
 	}
 
 	var list []containerSummary
-	_ = a.getJSON(ctx, "/containers/json?all=1", &list)
-	occupants := a.collectContainerDirOccupants(ctx, list)
+	listErr := a.getJSON(ctx, "/containers/json?all=1", &list)
+	var occupants []dirOccupant
+	if listErr == nil {
+		occupants = a.collectContainerDirOccupants(ctx, list)
+	}
 
 	entries := make([]platform.ComposeDirEntry, len(res.Dirs))
 	var probePaths []string
@@ -337,7 +364,8 @@ func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*pla
 		subFull := path.Join(res.Path, d)
 		owner, st := matchDirOccupant(subFull, occupants)
 		protected := platform.IsProtectedHostPath(subFull)
-		canDel := !protected && owner == ""
+		// 容器占用列表查询失败时禁止将任何目录标记为可删除（失败关闭）
+		canDel := listErr == nil && !protected && owner == ""
 		entries[i] = platform.ComposeDirEntry{
 			Name:       d,
 			InUseBy:    owner,
@@ -504,7 +532,9 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 	}
 
 	var list []containerSummary
-	_ = a.getJSON(ctx, "/containers/json?all=1", &list)
+	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
+		return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+	}
 
 	var runningOwners []string
 	var stoppedOwners []string
@@ -513,6 +543,13 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 	curProjServices := make(map[string]bool)
 	curProjRepos := make(map[string]bool)
 	sameByWorkDir := false
+
+	if a.tr != nil && a.tr.Mode() == transport.ModeLocal {
+		if selfDir := platform.LocalSelfDataDir(); selfDir != "" && platform.PathsOverlap(targetDir, selfDir) {
+			seenRunning["dkstore"] = true
+			runningOwners = append(runningOwners, "dkstore")
+		}
+	}
 
 	for _, cs := range list {
 		if isDKStoreBackupContainer(cs.Names, "") {
@@ -541,11 +578,11 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 			}
 		}
 
-		if project != nil && project.MigratingStandalone && cProj == "" && curProj != "" && strings.EqualFold(dispName, curProj) {
+		if cs.Labels["dkstore.self"] != "true" && project != nil && project.MigratingStandalone && cProj == "" && curProj != "" && strings.EqualFold(dispName, curProj) {
 			continue
 		}
 
-		if project != nil && !project.MigratingStandalone && cProj != "" && cProj == curProj {
+		if cs.Labels["dkstore.self"] != "true" && project != nil && !project.MigratingStandalone && cProj != "" && cProj == curProj {
 			if cSvc != "" {
 				curProjServices[cSvc] = true
 			}
@@ -633,7 +670,17 @@ func (a *Adapter) CheckComposeSaveDir(ctx context.Context, appName string, proje
 		}, nil
 	}
 
-	orphanVols := a.discoverResidualOrphanVolumes(ctx, targetDir, curProj, fileDeclProj, existingYAMLBytes, envMap, list)
+	isSameDirForCurProj := sameByWorkDir ||
+		(fileDeclProj != "" && curProj != "" && strings.EqualFold(fileDeclProj, curProj)) ||
+		(curProj != "" && strings.EqualFold(path.Base(targetDir), curProj))
+	orphanCurProj := ""
+	if isSameDirForCurProj {
+		orphanCurProj = curProj
+	}
+	orphanVols, orphanErr := a.discoverResidualOrphanVolumes(ctx, targetDir, orphanCurProj, fileDeclProj, existingYAMLBytes, envMap, list)
+	if orphanErr != nil {
+		return nil, orphanErr
+	}
 
 	if !hasCompose && !hasEnv && len(orphanVols) == 0 {
 		return &platform.ComposeDirCheckResult{
@@ -682,7 +729,7 @@ func (a *Adapter) discoverResidualOrphanVolumes(
 	yamlBytes []byte,
 	envMap map[string]string,
 	containers []containerSummary,
-) []platform.DeleteFileItem {
+) ([]platform.DeleteFileItem, error) {
 	var volResp struct {
 		Volumes []struct {
 			Name   string            `json:"Name"`
@@ -750,11 +797,14 @@ func (a *Adapter) discoverResidualOrphanVolumes(
 	}
 
 	if len(items) > 0 {
-		refs := a.collectOtherContainerMountRefs(ctx, containers, nil)
+		refs, refErr := a.collectOtherContainerMountRefsStrict(ctx, containers, nil)
+		if refErr != nil {
+			return nil, refErr
+		}
 		applyMountReferenceProtection(items, refs)
 		sortDeleteFileItems(items)
 	}
-	return items
+	return items, nil
 }
 
 // CleanHostResidualDir 清理未被任何容器占用的闲置残留项目目录及其关联的命名数据卷。
@@ -783,7 +833,10 @@ func (a *Adapter) CleanHostResidualDir(ctx context.Context, dirPath string, volu
 
 	res := &platform.DeleteAppResult{}
 	if len(volumeNames) > 0 {
-		refs := a.collectOtherContainerMountRefs(ctx, list, nil)
+		refs, refErr := a.collectOtherContainerMountRefsStrict(ctx, list, nil)
+		if refErr != nil {
+			return nil, refErr
+		}
 		volItems := make([]platform.DeleteFileItem, 0, len(volumeNames))
 		seenV := make(map[string]bool, len(volumeNames))
 		for _, rawV := range volumeNames {

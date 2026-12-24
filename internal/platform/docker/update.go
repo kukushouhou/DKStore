@@ -161,7 +161,14 @@ func (a *Adapter) UpdateService(
 			sum := sha256.Sum256(composeBytes)
 			origComposeSHA = hex.EncodeToString(sum[:])
 		}
-		svcEnvPath, _ = a.resolveProjectEnvFileAndContent(ctx, req.Project, composePath)
+		var envErr error
+		svcEnvPath, _, envErr = a.resolveProjectEnvFileAndContent(ctx, req.Project, composePath)
+		if envErr != nil {
+			return nil, &platform.UpdateError{
+				Code:    "recreate_failed",
+				Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, svcEnvPath, envErr.Error()),
+			}
+		}
 		if svcEnvPath != "" {
 			if eb, eErr := a.tr.ReadFile(ctx, svcEnvPath); eErr == nil {
 				svcOrigEnvBytes = eb
@@ -1551,11 +1558,17 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			relocated = true
 		}
 		composePath = normTarget
-		// 服务端二次校验：严禁覆盖其他正在运行中容器使用的配置目录
-		if chk, cErr := a.CheckComposeSaveDir(ctx, appName, project, posixDirOf(normTarget), ""); cErr == nil && chk != nil && chk.ExistKind == "other_running" {
-			return &platform.UpdateError{
-				Code:    "external_conflict",
-				Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+		// 服务端二次校验：严禁覆盖其他正在运行中容器使用的配置目录（失败关闭）
+		if _, hasFS := a.tr.(transport.HostFSTransport); hasFS {
+			chk, cErr := a.CheckComposeSaveDir(ctx, appName, project, posixDirOf(normTarget), "")
+			if cErr != nil {
+				return cErr
+			}
+			if chk != nil && chk.ExistKind == "other_running" {
+				return &platform.UpdateError{
+					Code:    "external_conflict",
+					Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+				}
 			}
 		}
 	} else if composePath == "" {
@@ -1728,6 +1741,21 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	}
 
 	removeOrphans := len(removedSvcs) > 0 && opts.ConfirmRemoveServices
+	if removeOrphans {
+		var curProjList []containerSummary
+		if err := a.getJSON(ctx, "/containers/json?all=1", &curProjList); err != nil {
+			// 容器列表查询失败时失败关闭，禁用 --remove-orphans 交由后续定向清理逻辑处理，防止误删 dkstore.self
+			removeOrphans = false
+		} else {
+			for _, cs := range curProjList {
+				if cs.Labels["dkstore.self"] == "true" && strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
+					// 同项目内包含 DKStore 自身容器时禁用 --remove-orphans，防止自删，交由定向清理跳过自身容器
+					removeOrphans = false
+					break
+				}
+			}
+		}
+	}
 	preserveStopped := opts.StartAfter != nil && !*opts.StartAfter
 	var beforeRunningSvcs []string
 	if preserveStopped {

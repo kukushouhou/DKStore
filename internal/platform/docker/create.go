@@ -498,27 +498,63 @@ func (a *Adapter) CreateComposeProject(
 		LogChunk:   fmt.Sprintf("Preparing Compose project %s at %s ...\r\n", projName, composePath),
 	})
 
-	// 检查是否已存在同名 Compose 项目或目标目录正被其他运行中容器占用
+	defaultEnvPath := path.Join(workDir, ".env")
+	targetEnvPath := defaultEnvPath
+	if strings.TrimSpace(req.EnvPath) != "" {
+		cleanEnv, vErr := transport.ValidateFullWriteFilePath(req.EnvPath)
+		if vErr != nil {
+			return nil, vErr
+		}
+		targetEnvPath = cleanEnv
+	}
+
+	// 检查是否已存在同名 Compose 项目或目标目录正被其他运行中容器占用（失败关闭，绝不跳过预检直接执行清理）
 	var existingList []containerSummary
-	if a.getJSON(ctx, "/containers/json?all=1", &existingList) == nil {
-		for _, cs := range existingList {
-			if matchesProjLabel(cs.Labels["com.docker.compose.project"]) {
-				return nil, &platform.UpdateError{
-					Code:    "external_conflict",
-					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
-				}
+	if err := a.getJSON(ctx, "/containers/json?all=1", &existingList); err != nil {
+		return nil, &platform.UpdateError{
+			Code:    "precheck_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerListFailed, i18n.DetailOf(err)),
+		}
+	}
+	for _, cs := range existingList {
+		if matchesProjLabel(cs.Labels["com.docker.compose.project"]) {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
 			}
 		}
 	}
-	if chk, cErr := a.CheckComposeSaveDir(ctx, "", nil, workDir, ""); cErr == nil && chk != nil && (chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
-		return nil, &platform.UpdateError{
-			Code:    "external_conflict",
-			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+	if _, hasFS := a.tr.(transport.HostFSTransport); hasFS {
+		chk, cErr := a.CheckComposeSaveDir(ctx, "", nil, workDir, "")
+		if cErr != nil {
+			return nil, &platform.UpdateError{
+				Code:    "precheck_failed",
+				Message: i18n.DetailOf(cErr),
+			}
+		}
+		if chk != nil && (chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+			}
+		}
+		if req.CleanResiduals && chk != nil && !chk.Writable {
+			return nil, &platform.UpdateError{
+				Code:    "precheck_failed",
+				Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, "target directory is not writable"),
+			}
 		}
 	}
 
 	// 若用户选择“清理旧残留并全新安装”，在写入新配置前先清理旧残留文件与指定的孤立命名卷
 	if req.CleanResiduals {
+		occupants := a.collectContainerDirOccupants(ctx, existingList)
+		if owner, _ := matchDirOccupant(workDir, occupants); owner != "" {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, owner),
+			}
+		}
 		emit(platform.PullProgress{
 			Phase:      "precheck",
 			StatusText: "Cleaning residual files and orphan volumes",
@@ -526,7 +562,13 @@ func (a *Adapter) CreateComposeProject(
 			LogChunk:   "Cleaning residual files and orphan volumes before clean install...\r\n",
 		})
 		if len(req.CleanVolumeNames) > 0 {
-			refs := a.collectOtherContainerMountRefs(ctx, existingList, nil)
+			refs, refErr := a.collectOtherContainerMountRefsStrict(ctx, existingList, nil)
+			if refErr != nil {
+				return nil, &platform.UpdateError{
+					Code:    "precheck_failed",
+					Message: i18n.DetailOf(refErr),
+				}
+			}
 			volItems := make([]platform.DeleteFileItem, 0, len(req.CleanVolumeNames))
 			seenV := make(map[string]bool, len(req.CleanVolumeNames))
 			for _, rawV := range req.CleanVolumeNames {
@@ -602,15 +644,6 @@ func (a *Adapter) CreateComposeProject(
 		}
 	}
 
-	defaultEnvPath := path.Join(workDir, ".env")
-	targetEnvPath := defaultEnvPath
-	if strings.TrimSpace(req.EnvPath) != "" {
-		cleanEnv, vErr := transport.ValidateFullWriteFilePath(req.EnvPath)
-		if vErr != nil {
-			return nil, vErr
-		}
-		targetEnvPath = cleanEnv
-	}
 	var (
 		wroteEnvFile     bool
 		envExistedBefore bool
@@ -1097,22 +1130,38 @@ func (a *Adapter) MigrateStandaloneToCompose(
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: i18n.DetailOf(err)}
 	}
 
+	// 迁移既有单容器时强制禁止整目录清理残留，防止误删原单容器挂载数据
+	req.CleanResiduals = false
+	req.CleanVolumeNames = nil
+
 	var preList []containerSummary
-	if a.getJSON(ctx, "/containers/json?all=1", &preList) == nil {
-		for _, cs := range preList {
-			if matchesProjLabel(cs.Labels["com.docker.compose.project"]) {
-				return nil, &platform.UpdateError{
-					Code:    "external_conflict",
-					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
-				}
+	if err := a.getJSON(ctx, "/containers/json?all=1", &preList); err != nil {
+		return nil, &platform.UpdateError{
+			Code:    "precheck_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerListFailed, i18n.DetailOf(err)),
+		}
+	}
+	for _, cs := range preList {
+		if matchesProjLabel(cs.Labels["com.docker.compose.project"]) {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
 			}
 		}
 	}
-	if chk, cErr := a.CheckComposeSaveDir(ctx, cName, &platform.ProjectInfo{Name: cName, MigratingStandalone: true}, workDir, ""); cErr == nil && chk != nil &&
-		(chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
-		return nil, &platform.UpdateError{
-			Code:    "external_conflict",
-			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+	if _, hasFS := a.tr.(transport.HostFSTransport); hasFS {
+		chk, cErr := a.CheckComposeSaveDir(ctx, cName, &platform.ProjectInfo{Name: cName, MigratingStandalone: true}, workDir, "")
+		if cErr != nil {
+			return nil, &platform.UpdateError{
+				Code:    "precheck_failed",
+				Message: i18n.DetailOf(cErr),
+			}
+		}
+		if chk != nil && chk.ExistKind == "other_running" {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
+			}
 		}
 	}
 
@@ -1145,9 +1194,9 @@ func (a *Adapter) MigrateStandaloneToCompose(
 		_ = resp.Body.Close()
 	}
 
-	stateTag := "s"
+	stateTag := "ms"
 	if wasRunning {
-		stateTag = "r"
+		stateTag = "mr"
 	}
 	backupName := cName + dkstoreBackupNameMarker + stateTag + "-" + strconv.FormatInt(time.Now().Unix()%10000, 10)
 	renResp, rErr := execTr.RequestDocker(ctx, http.MethodPost,

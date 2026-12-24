@@ -37,6 +37,7 @@ export type ComposeSaveMode = 'orig' | 'new'
 
 interface ComposeSaveLocationBarProps {
   appKey: string
+  hostId?: string
   hostName?: string
   projectName?: string
   composePath?: string
@@ -65,6 +66,7 @@ function parentPosixDir(dir: string): string {
 
 export default function ComposeSaveLocationBar({
   appKey,
+  hostId,
   hostName,
   projectName,
   composePath,
@@ -294,6 +296,7 @@ export default function ComposeSaveLocationBar({
       <HostFolderPickerModal
         open={pickerOpen}
         appKey={appKey}
+        hostId={hostId}
         hostName={hostName}
         projectName={projectName}
         suggestedDirs={suggestedDirs}
@@ -509,9 +512,22 @@ function HostFolderPickerBody({
       selectedVolumes: [],
     })
     try {
-      const res = useAppApi
-        ? await api.checkAppComposeDir(appKey!, targetSubDir, '')
-        : await api.checkHostComposeDir(hostId || '', subName, targetSubDir, '')
+      // 清理无关子目录时优先使用 hostId 按子目录名 subName 做主机级预检，绝不将当前编辑项目的未挂载卷关联到无关目录
+      const res = hostId
+        ? await api.checkHostComposeDir(hostId, subName, targetSubDir, '')
+        : useAppApi
+          ? await api.checkAppComposeDir(appKey!, targetSubDir, '')
+          : await api.checkHostComposeDir('', subName, targetSubDir, '')
+      if (res.existKind === 'other_running' || res.existKind === 'other_stopped') {
+        const owner = res.owner || subName
+        setCleanTarget(null)
+        setErrorNotice(
+          res.existKind === 'other_running'
+            ? t.composeSaveLocation.errInUseRunning.replace('{owner}', owner)
+            : `${t.composeSaveLocation.promptOverwriteStoppedBefore}${owner}${t.composeSaveLocation.promptOverwriteStoppedAfter}`,
+        )
+        return
+      }
       const vols = res.orphanVolumes ?? []
       const defaults = vols.filter((v) => !v.protected && v.defaultSelect).map((v) => v.path)
       setCleanTarget((prev) =>
@@ -524,10 +540,9 @@ function HostFolderPickerBody({
             }
           : prev,
       )
-    } catch {
-      setCleanTarget((prev) =>
-        prev && prev.dirPath === targetSubDir ? { ...prev, loading: false } : prev,
-      )
+    } catch (e) {
+      setCleanTarget(null)
+      setErrorNotice((e as Error).message)
     }
   }
 

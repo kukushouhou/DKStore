@@ -24,33 +24,49 @@ const restoreTimeout = 60 * time.Second
 
 const dkstoreBackupNameMarker = "-dkstore-bak-"
 
-// parseDKStoreBackupContainerName 解析临时回滚备份容器名：
-//   - 新格式：<orig>-dkstore-bak-r-<digits>（原运行中）或 <orig>-dkstore-bak-s-<digits>（原已停止）
+// parseDKStoreBackupContainerNameEx 解析临时回滚备份容器名：
+//   - 迁移格式：<orig>-dkstore-bak-mr-<digits>（单容器迁 Compose 原运行中）或 <orig>-dkstore-bak-ms-<digits>（原已停止）
+//   - 重建格式：<orig>-dkstore-bak-r-<digits>（原运行中）或 <orig>-dkstore-bak-s-<digits>（原已停止）
 //   - 兼容旧格式：<orig>-dkstore-bak-<digits>（默认按原已停止处理）
-func parseDKStoreBackupContainerName(name string) (origName string, wasRunning bool, ok bool) {
+func parseDKStoreBackupContainerNameEx(name string) (origName string, wasRunning bool, isMigration bool, ok bool) {
 	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
 	idx := strings.LastIndex(clean, dkstoreBackupNameMarker)
 	if idx <= 0 {
-		return "", false, false
+		return "", false, false, false
 	}
 	origName = clean[:idx]
 	suffix := clean[idx+len(dkstoreBackupNameMarker):]
-	if strings.HasPrefix(suffix, "r-") {
+	switch {
+	case strings.HasPrefix(suffix, "mr-"):
+		wasRunning = true
+		isMigration = true
+		suffix = suffix[3:]
+	case strings.HasPrefix(suffix, "ms-"):
+		wasRunning = false
+		isMigration = true
+		suffix = suffix[3:]
+	case strings.HasPrefix(suffix, "r-"):
 		wasRunning = true
 		suffix = suffix[2:]
-	} else if strings.HasPrefix(suffix, "s-") {
+	case strings.HasPrefix(suffix, "s-"):
 		wasRunning = false
 		suffix = suffix[2:]
 	}
 	if len(suffix) == 0 {
-		return "", false, false
+		return "", false, false, false
 	}
 	for i := 0; i < len(suffix); i++ {
 		if suffix[i] < '0' || suffix[i] > '9' {
-			return "", false, false
+			return "", false, false, false
 		}
 	}
-	return origName, wasRunning, true
+	return origName, wasRunning, isMigration, true
+}
+
+// parseDKStoreBackupContainerName 解析临时回滚备份容器名。
+func parseDKStoreBackupContainerName(name string) (origName string, wasRunning bool, ok bool) {
+	origName, wasRunning, _, ok = parseDKStoreBackupContainerNameEx(name)
+	return origName, wasRunning, ok
 }
 
 // isDKStoreBackupContainerName 判断容器名是否为引擎重建与健康核验窗口期内暂留的旧回滚容器。
@@ -59,44 +75,129 @@ func isDKStoreBackupContainerName(name string) bool {
 	return ok
 }
 
-// ReconcileBackupContainers 在当前主机无活跃更新任务时，清扫因断电、重启或网络中断残留的 -dkstore-bak- 备份容器：
-//   - 若同名正式容器已不存在：将备份容器改回原名，并按备份名中记录的更新前状态（r=运行中 / s=已停止）决定是否自动启动；
-//   - 若同名正式容器已存在且正在运行：安全删除残留备份容器（不删任何卷）。
+// ReconcileBackupContainers 在当前主机无活跃更新任务时，清扫因断电、重启或网络中断残留的 -dkstore-bak- 备份容器。
 func (a *Adapter) ReconcileBackupContainers(ctx context.Context) error {
+	return a.ReconcileBackupContainersIfIdle(ctx, nil)
+}
+
+// ReconcileBackupContainersIfIdle 在网络往返后与每次删除/改名前复核 isBusy，防止与刚启动的并发更新任务撞车：
+//   - 若同名正式容器已不存在（且对单容器迁 Compose 备份，目标 Compose 项目也无已落定容器）：改回原名并按 r/s 决定是否启动；
+//   - 若正式容器或迁移目标 Compose 项目已落定：安全删除残留备份容器（不删任何卷）。
+func (a *Adapter) ReconcileBackupContainersIfIdle(ctx context.Context, isBusy func() bool) error {
 	execTr, ok := a.tr.(transport.ExecutableTransport)
 	if !ok {
+		return nil
+	}
+	if isBusy != nil && isBusy() {
 		return nil
 	}
 	var list []containerSummary
 	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
 		return err
 	}
+	if isBusy != nil && isBusy() {
+		return nil
+	}
 	existingByName := make(map[string]containerSummary, len(list))
+	composeByProj := make(map[string][]containerSummary)
 	for _, c := range list {
+		isBakEntry := isDKStoreBackupContainer(c.Names, "")
 		for _, raw := range c.Names {
 			clean := strings.TrimPrefix(strings.TrimSpace(raw), "/")
 			if clean != "" {
 				existingByName[clean] = c
 			}
 		}
+		if !isBakEntry {
+			if p := strings.TrimSpace(c.Labels["com.docker.compose.project"]); p != "" {
+				lp := strings.ToLower(p)
+				composeByProj[lp] = append(composeByProj[lp], c)
+				if norm := NormalizeComposeProjectPrefix(p); norm != "" && norm != lp {
+					composeByProj[norm] = append(composeByProj[norm], c)
+				}
+			}
+		}
 	}
 	for _, c := range list {
+		if isBusy != nil && isBusy() {
+			return nil
+		}
 		var origName string
 		var wasRunning bool
+		var isMigration bool
 		var isBak bool
 		for _, raw := range c.Names {
-			if o, r, ok := parseDKStoreBackupContainerName(raw); ok {
-				origName, wasRunning, isBak = o, r, true
+			if o, r, mig, ok := parseDKStoreBackupContainerNameEx(raw); ok {
+				origName, wasRunning, isMigration, isBak = o, r, mig, true
 				break
 			}
 		}
 		if !isBak {
 			continue
 		}
+
+		// 若属于单容器迁 Compose 的备份（显式 -mr-/-ms- 标记，或旧格式无 compose.project 标签的独立备份），
+		// 先检查是否存在项目名匹配 origName / NormalizeComposeProjectPrefix(origName) 的已落定 Compose 项目容器，
+		// 避免断电发生在 compose up 成功、删备份之前时误复活旧单容器导致双实例并发写坏挂载数据。
+		if isMigration || strings.TrimSpace(c.Labels["com.docker.compose.project"]) == "" {
+			var migratedLive []containerSummary
+			seenMigID := make(map[string]bool)
+			for _, key := range []string{strings.ToLower(origName), NormalizeComposeProjectPrefix(origName)} {
+				if key == "" {
+					continue
+				}
+				for _, mc := range composeByProj[key] {
+					if mc.ID != c.ID && !seenMigID[mc.ID] {
+						seenMigID[mc.ID] = true
+						migratedLive = append(migratedLive, mc)
+					}
+				}
+			}
+			if len(migratedLive) > 0 {
+				allCreated := true
+				for _, mc := range migratedLive {
+					if !strings.EqualFold(strings.TrimSpace(mc.State), "created") {
+						allCreated = false
+						break
+					}
+				}
+				if wasRunning && allCreated {
+					allDelOK := true
+					for _, mc := range migratedLive {
+						if isBusy != nil && isBusy() {
+							return nil
+						}
+						delOK := false
+						if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(mc.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
+							delOK = resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound
+							_ = resp.Body.Close()
+						}
+						if !delOK {
+							allDelOK = false
+						}
+					}
+					if !allDelOK {
+						continue
+					}
+				} else {
+					if isBusy != nil && isBusy() {
+						return nil
+					}
+					if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(c.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
+						_ = resp.Body.Close()
+					}
+					continue
+				}
+			}
+		}
+
 		if live, exists := existingByName[origName]; exists {
 			// 若断电发生在同名新容器刚 create 但尚未 start 的瞬间，且更新前原容器处于运行态：
 			// 移除未启动的半成品空壳容器，并继续往下将原备份容器改回原名并重新拉起。
 			if wasRunning && strings.EqualFold(strings.TrimSpace(live.State), "created") {
+				if isBusy != nil && isBusy() {
+					return nil
+				}
 				delOK := false
 				if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(live.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
 					delOK = resp.StatusCode < 300 || resp.StatusCode == http.StatusNotFound
@@ -107,12 +208,18 @@ func (a *Adapter) ReconcileBackupContainers(ctx context.Context) error {
 				}
 				delete(existingByName, origName)
 			} else {
+				if isBusy != nil && isBusy() {
+					return nil
+				}
 				// 正式容器已落定（正在运行、更新前本就停止、或已运行后正常退出）：清理遗留的隐藏备份容器（保留全部数据卷）。
 				if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(c.ID)+"?force=1&v=0", nil, nil); err == nil && resp != nil {
 					_ = resp.Body.Close()
 				}
 				continue
 			}
+		}
+		if isBusy != nil && isBusy() {
+			return nil
 		}
 		renResp, err := execTr.RequestDocker(ctx, http.MethodPost,
 			"/containers/"+url.PathEscape(c.ID)+"/rename?name="+url.QueryEscape(origName), nil, nil)
@@ -126,6 +233,9 @@ func (a *Adapter) ReconcileBackupContainers(ctx context.Context) error {
 		}
 		existingByName[origName] = c
 		if wasRunning && !strings.EqualFold(c.State, "running") {
+			if isBusy != nil && isBusy() {
+				return nil
+			}
 			if stResp, stErr := execTr.RequestDocker(ctx, http.MethodPost,
 				"/containers/"+url.PathEscape(c.ID)+"/start", nil, nil); stErr == nil && stResp != nil {
 				_ = stResp.Body.Close()
@@ -153,10 +263,12 @@ func (a *Adapter) findTargetContainer(ctx context.Context, req platform.UpdateRe
 		return "", nil, false, err
 	}
 	var matchedID string
+	var fallbackID string
 	for _, cs := range list {
-		if isDKStoreBackupContainer(cs.Names, "") {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
+		isHit := false
 		if req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject {
 			projName := req.AppName
 			if req.Project != nil && req.Project.Name != "" {
@@ -164,21 +276,30 @@ func (a *Adapter) findTargetContainer(ctx context.Context, req platform.UpdateRe
 			}
 			if cs.Labels["com.docker.compose.project"] == projName &&
 				cs.Labels["com.docker.compose.service"] == req.ServiceName {
-				matchedID = cs.ID
-				break
+				isHit = true
 			}
 		} else {
 			for _, n := range cs.Names {
 				clean := strings.TrimPrefix(n, "/")
 				if clean == req.ServiceName || clean == req.AppName {
-					matchedID = cs.ID
+					isHit = true
 					break
 				}
 			}
-			if matchedID != "" {
-				break
-			}
 		}
+		if !isHit {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(cs.State), "running") {
+			matchedID = cs.ID
+			break
+		}
+		if fallbackID == "" {
+			fallbackID = cs.ID
+		}
+	}
+	if matchedID == "" {
+		matchedID = fallbackID
 	}
 	if matchedID == "" {
 		return "", nil, false, i18n.NewEngineError(i18n.MsgDockerContainerNotFound, req.AppName, req.ServiceName)
@@ -188,11 +309,21 @@ func (a *Adapter) findTargetContainer(ctx context.Context, req platform.UpdateRe
 	if err := a.getJSON(ctx, "/containers/"+url.PathEscape(matchedID)+"/json", &raw); err != nil {
 		return "", nil, false, err
 	}
+	if cfgMap, _ := raw["Config"].(map[string]any); cfgMap != nil {
+		if rawLabels, _ := cfgMap["Labels"].(map[string]any); rawLabels != nil {
+			if v, _ := rawLabels["dkstore.self"].(string); v == "true" {
+				return "", nil, false, i18n.NewEngineError(i18n.MsgDockerContainerNotFound, req.AppName, req.ServiceName)
+			}
+		}
+	}
 	running := false
 	if st, ok := raw["State"].(map[string]any); ok {
-		if r, ok := st["Running"].(bool); ok && r {
-			running = true
-		} else if status, _ := st["Status"].(string); status == "running" {
+		restarting, _ := st["Restarting"].(bool)
+		status, _ := st["Status"].(string)
+		statusTrim := strings.ToLower(strings.TrimSpace(status))
+		if statusTrim != "" {
+			running = statusTrim == "running" && !restarting
+		} else if r, ok := st["Running"].(bool); ok && r && !restarting {
 			running = true
 		}
 	}
@@ -853,14 +984,26 @@ func (a *Adapter) verifyUpdatedService(
 
 	stateStr := "stopped"
 	healthStr := "none"
+	restartingNow := false
 	if st, ok := raw["State"].(map[string]any); ok {
 		if s, ok := st["Status"].(string); ok && s != "" {
 			stateStr = s
+		}
+		if r, ok := st["Restarting"].(bool); ok && r {
+			restartingNow = true
 		}
 		if h, ok := st["Health"].(map[string]any); ok {
 			if hs, ok := h["Status"].(string); ok && hs != "" {
 				healthStr = hs
 			}
+		}
+	}
+	if wasRunning {
+		if restartingNow || !strings.EqualFold(strings.TrimSpace(stateStr), "running") {
+			return nil, i18n.NewEngineError(i18n.MsgDockerNotRunning)
+		}
+		if strings.EqualFold(strings.TrimSpace(healthStr), "unhealthy") {
+			return nil, i18n.NewEngineError(i18n.MsgDockerUnhealthy)
 		}
 	}
 

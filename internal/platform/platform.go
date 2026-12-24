@@ -711,6 +711,11 @@ type BackupContainerReconciler interface {
 	ReconcileBackupContainers(ctx context.Context) error
 }
 
+// BusyAwareBackupReconciler 允许在列表网络往返后与每次改名/删除前二次复核宿主忙碌状态，防止与并发更新撞车。
+type BusyAwareBackupReconciler interface {
+	ReconcileBackupContainersIfIdle(ctx context.Context, isBusy func() bool) error
+}
+
 // HealthProbeLogEntry 描述 Docker State.Health.Log 中的单条探活执行记录。
 type HealthProbeLogEntry struct {
 	ExitCode int    `json:"ExitCode"`

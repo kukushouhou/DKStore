@@ -854,6 +854,7 @@ function ProjectUpdateModalBody({
                 {needYamlSaveChoice && (
                   <ComposeSaveLocationBar
                     appKey={app.key}
+                    hostId={app.hostId}
                     hostName={yamlHostName || app.hostName}
                     projectName={yamlProjectName || app.projectName || app.name}
                     composePath={yamlComposePath}

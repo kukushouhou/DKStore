@@ -78,8 +78,14 @@ func (s *Service) SyncHost(ctx context.Context, hostID string) ([]platform.App, 
 		markFail(err)
 		return nil, nil, err
 	}
-	if rec, ok := ad.(platform.BackupContainerReconciler); ok && (s.isHostBusy == nil || !s.isHostBusy(hostID)) {
-		_ = rec.ReconcileBackupContainers(ctx)
+	if s.isHostBusy == nil || !s.isHostBusy(hostID) {
+		if rec, ok := ad.(platform.BusyAwareBackupReconciler); ok {
+			_ = rec.ReconcileBackupContainersIfIdle(ctx, func() bool {
+				return s.isHostBusy != nil && s.isHostBusy(hostID)
+			})
+		} else if rec, ok := ad.(platform.BackupContainerReconciler); ok {
+			_ = rec.ReconcileBackupContainers(ctx)
+		}
 	}
 	apps, err := ad.ListApps(ctx)
 	if err != nil {

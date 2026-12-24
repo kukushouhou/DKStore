@@ -26,7 +26,7 @@ func (a *Adapter) listRunningComposeServiceNames(ctx context.Context, projectNam
 	var out []string
 	seen := make(map[string]bool)
 	for _, cs := range list {
-		if isDKStoreBackupContainer(cs.Names, "") {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projectName) {
@@ -91,28 +91,70 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	}
 
 	var list []containerSummary
-	_ = a.getJSON(ctx, "/containers/json?all=1", &list)
+	listErr := a.getJSON(ctx, "/containers/json?all=1", &list)
+	if listErr != nil {
+		return listErr
+	}
 	var projContainerIDs []string
+	var nonSelfServices []string
+	seenSvc := make(map[string]bool)
+	hasSelfContainer := false
 	for _, cs := range list {
 		if isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
-			projContainerIDs = append(projContainerIDs, cs.ID)
+		if !strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
+			continue
+		}
+		if cs.Labels["dkstore.self"] == "true" {
+			hasSelfContainer = true
+			continue
+		}
+		projContainerIDs = append(projContainerIDs, cs.ID)
+		if svc := strings.TrimSpace(cs.Labels["com.docker.compose.service"]); svc != "" && !seenSvc[svc] {
+			seenSvc[svc] = true
+			nonSelfServices = append(nonSelfServices, svc)
+		}
+	}
+	if hasSelfContainer && len(projContainerIDs) == 0 && len(nonSelfServices) == 0 {
+		return &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: i18n.EngineDetail(i18n.MsgDockerVendorReadonly),
 		}
 	}
 
+	var composeErr error
 	if lcTr, ok := execTr.(transport.ComposeLifecycleTransport); ok && req.Project != nil && (len(req.Project.ConfigFiles) > 0 || req.Project.WorkingDir != "") {
-		if action == string(platform.ActionStart) && len(projContainerIDs) == 0 {
-			if _, err := lcTr.ExecComposeAction(ctx, req.Project.WorkingDir, req.Project.ConfigFiles, req.Project.EnvFiles, projName, "up", nil); err == nil {
+		var targetServices []string
+		if hasSelfContainer {
+			// 多服务 Compose 项目包含 DKStore 自身容器时，仅对非自身服务执行启停，严禁整项目停服自杀
+			targetServices = nonSelfServices
+		}
+		if !hasSelfContainer || len(targetServices) > 0 {
+			if action == string(platform.ActionStart) && listErr == nil && len(projContainerIDs) == 0 && !hasSelfContainer {
+				if _, err := lcTr.ExecComposeAction(ctx, req.Project.WorkingDir, req.Project.ConfigFiles, req.Project.EnvFiles, projName, "up", nil); err == nil {
+					return nil
+				} else {
+					composeErr = err
+				}
+			} else if _, err := lcTr.ExecComposeAction(ctx, req.Project.WorkingDir, req.Project.ConfigFiles, req.Project.EnvFiles, projName, action, targetServices); err == nil {
 				return nil
+			} else {
+				composeErr = err
 			}
-		} else if _, err := lcTr.ExecComposeAction(ctx, req.Project.WorkingDir, req.Project.ConfigFiles, req.Project.EnvFiles, projName, action, nil); err == nil {
-			return nil
 		}
 	}
 
 	if len(projContainerIDs) == 0 {
+		if composeErr != nil {
+			return &platform.UpdateError{
+				Code:    "lifecycle_failed",
+				Message: i18n.DetailOf(composeErr),
+			}
+		}
+		if listErr != nil {
+			return listErr
+		}
 		return i18n.NewEngineError(i18n.MsgDockerContainerNotFound, req.AppName, projName)
 	}
 	for _, cid := range projContainerIDs {
@@ -136,11 +178,26 @@ func (a *Adapter) findLifecycleContainerID(ctx context.Context, req platform.Lif
 		projName = strings.TrimSpace(req.Project.Name)
 	}
 
+	isProjectScope := req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject
+	matchesScope := func(cs containerSummary) bool {
+		cProj := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
+		if isProjectScope {
+			return cProj != "" && strings.EqualFold(cProj, projName)
+		}
+		if req.Source == platform.SourceStandalone {
+			return cProj == ""
+		}
+		return true
+	}
+
 	for _, cs := range list {
-		if wantID != "" && (cs.ID == wantID || strings.HasPrefix(cs.ID, wantID) || strings.HasPrefix(wantID, cs.ID)) {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
+			continue
+		}
+		if wantID != "" && (cs.ID == wantID || (len(wantID) >= 6 && strings.HasPrefix(cs.ID, wantID)) || (len(wantID) >= 6 && strings.HasPrefix(wantID, cs.ID))) {
 			return cs.ID, nil
 		}
-		if wantName != "" {
+		if wantName != "" && matchesScope(cs) {
 			for _, n := range cs.Names {
 				if strings.TrimPrefix(n, "/") == wantName {
 					return cs.ID, nil
@@ -150,14 +207,18 @@ func (a *Adapter) findLifecycleContainerID(ctx context.Context, req platform.Lif
 	}
 
 	for _, cs := range list {
-		if isDKStoreBackupContainer(cs.Names, "") {
+		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
-		if (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) && wantSvc != "" {
+		if isProjectScope && wantSvc != "" {
 			if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) &&
 				strings.TrimSpace(cs.Labels["com.docker.compose.service"]) == wantSvc {
 				return cs.ID, nil
 			}
+			continue
+		}
+		if !matchesScope(cs) {
+			continue
 		}
 		for _, n := range cs.Names {
 			clean := strings.TrimPrefix(n, "/")

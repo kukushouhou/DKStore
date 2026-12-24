@@ -2195,6 +2195,7 @@ function VersionPickerModalBody({
               {app && needYamlSaveChoice && (
                 <ComposeSaveLocationBar
                   appKey={app.key}
+                  hostId={app.hostId}
                   hostName={yamlHostName || app.hostName}
                   projectName={yamlProjectName || app.projectName || app.name}
                   composePath={yamlComposePath}
@@ -2470,6 +2471,7 @@ function VersionPickerModalBody({
         <HostFolderPickerModal
           open={migratedFolderPickerOpen}
           appKey={app.key}
+          hostId={app.hostId}
           pickMode="composeFile"
           allowCleanResiduals={false}
           hostName={app.hostName}
