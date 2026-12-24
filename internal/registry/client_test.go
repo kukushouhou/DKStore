@@ -825,3 +825,180 @@ func TestLookupTagsByDigestOrConfig_MergesPartialCacheAndSyncsConfigDigest(t *te
 		t.Fatalf("expected ConfigDigest-only lookup to retain 8.4.13.1 after remote tag moved, got %v", localOnly)
 	}
 }
+
+func TestLookupTagsByDigestOrConfig_OCIProbeNotBlockedByRollingOrFloatingCache(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	box, err := secret.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		repoDig = "sha256:d3e29e74867967c2d57d29feb81fe13ac44cc70644f2b79f3c68b8a326aff79d"
+		platDig = "sha256:30e12f35956da854aa39947c59e69ce03eefa93e6ccde27abc9a6ee5a877dea6"
+		cfgDig  = "sha256:5f49ab44099f5d12d84233f253e5e8444f745df83478e1a670e40371e99f7493"
+		oldDig  = "sha256:dc92bbaba4f43e8f9a12429938f725edc02974330ac012561f0379dd79e41e64"
+	)
+
+	var headCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/stackia/rtp2httpd/manifests/latest", "/v2/stackia/rtp2httpd/manifests/3.18":
+			if r.Method == http.MethodHead {
+				headCount.Add(1)
+				w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+				w.Header().Set("Docker-Content-Digest", repoDig)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+			w.Header().Set("Docker-Content-Digest", repoDig)
+			_, _ = w.Write([]byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"` + platDig + `","platform":{"os":"linux","architecture":"amd64"}}]}`))
+		case "/v2/stackia/rtp2httpd/manifests/" + platDig:
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			w.Header().Set("Docker-Content-Digest", platDig)
+			_, _ = w.Write([]byte(`{"schemaVersion":2,"config":{"digest":"` + cfgDig + `"},"layers":[]}`))
+		case "/v2/stackia/rtp2httpd/manifests/3.18.0":
+			if r.Method == http.MethodHead {
+				headCount.Add(1)
+				w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+				w.Header().Set("Docker-Content-Digest", repoDig)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case "/v2/stackia/rtp2httpd/manifests/3.17.2":
+			if r.Method == http.MethodHead {
+				headCount.Add(1)
+				w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+				w.Header().Set("Docker-Content-Digest", oldDig)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := New(st, box)
+	cli.BaseURLOverride = map[string]string{
+		"ghcr.nju.edu.cn": srv.URL,
+		"ghcr.io":         srv.URL,
+	}
+
+	recent := []TagDigestEntry{
+		{Name: "latest"},
+		{Name: "3.18.0"},
+		{Name: "3.18"},
+		{Name: "3.17.2"},
+	}
+
+	// 1. 拉取 latest 的多架构 Manifest 不应把 rolling tag "latest" 写入 ConfigDigest 反查缓存
+	refLatest, _ := version.ParseImageRef("ghcr.nju.edu.cn/stackia/rtp2httpd:latest")
+	mf, err := cli.CheckManifestEx(ctx, refLatest, ManifestCheckOptions{
+		HostPlatform:    "linux/amd64",
+		LocalRepoDigest: oldDig,
+	})
+	if err != nil {
+		t.Fatalf("CheckManifestEx(latest): %v", err)
+	}
+	if mf.RepoDigest != repoDig || mf.ConfigDigest != cfgDig {
+		t.Fatalf("unexpected manifest result: %+v", mf)
+	}
+	if cached := cli.getDigestTagCache(ctx, "ghcr.io/stackia/rtp2httpd", cfgDig); len(cached) != 0 {
+		t.Fatalf("expected rolling tag latest not to be cached under ConfigDigest, got %v", cached)
+	}
+
+	// 2. 模拟历史旧版已污染的 digest_tag_cache（repoDig 与 cfgDig 下残留 ["latest"]），仍必须触发 OCI HEAD 反查并自愈为 3.18.0
+	cli.mergeDigestTagCache(ctx, "ghcr.io/stackia/rtp2httpd", repoDig, "latest")
+	cli.mergeDigestTagCache(ctx, "ghcr.io/stackia/rtp2httpd", cfgDig, "latest")
+
+	headCount.Store(0)
+	matched := cli.LookupTagsByDigestOrConfig(ctx, refLatest, mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest, "linux/amd64", recent)
+	if best := version.SelectBestDisplayTag("latest", matched); best != "3.18.0" {
+		t.Fatalf("expected OCI HEAD probe to heal dirty [latest] cache and resolve 3.18.0, got matched=%v best=%q", matched, best)
+	}
+	if headCount.Load() == 0 {
+		t.Fatalf("expected OCI HEAD probe to execute when cache only contained rolling tag")
+	}
+
+	// 3. 自愈完成后再次查询应直接命中缓存，不再发起新的 HEAD 探测
+	headCount.Store(0)
+	matched2 := cli.LookupTagsByDigestOrConfig(ctx, refLatest, mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest, "linux/amd64", recent)
+	if best := version.SelectBestDisplayTag("latest", matched2); best != "3.18.0" {
+		t.Fatalf("expected cached lookup to return 3.18.0, got %v", matched2)
+	}
+	if headCount.Load() != 0 {
+		t.Fatalf("expected zero HEAD probes after concrete tag cached, got %d", headCount.Load())
+	}
+
+	// 4. 浮动两段标签 (:3.18) 即使缓存中已有自身 ["3.18"]，也应触发 OCI HEAD 反查解析出更精确的 3.18.0
+	st2, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	cli2 := New(st2, box)
+	cli2.BaseURLOverride = map[string]string{
+		"ghcr.nju.edu.cn": srv.URL,
+		"ghcr.io":         srv.URL,
+	}
+	refMinor, _ := version.ParseImageRef("ghcr.nju.edu.cn/stackia/rtp2httpd:3.18")
+	mf2, err := cli2.CheckManifestEx(ctx, refMinor, ManifestCheckOptions{
+		HostPlatform:    "linux/amd64",
+		LocalRepoDigest: oldDig,
+	})
+	if err != nil {
+		t.Fatalf("CheckManifestEx(3.18): %v", err)
+	}
+	headCount.Store(0)
+	matchedMinor := cli2.LookupTagsByDigestOrConfig(ctx, refMinor, mf2.RepoDigest, mf2.PlatformDigest, mf2.ConfigDigest, "linux/amd64", recent)
+	if best := version.SelectBestDisplayTag("3.18", matchedMinor); best != "3.18.0" {
+		t.Fatalf("expected floating minor tag 3.18 to probe and resolve 3.18.0, got matched=%v best=%q", matchedMinor, best)
+	}
+	if headCount.Load() == 0 {
+		t.Fatalf("expected OCI HEAD probe to execute for floating tag 3.18")
+	}
+
+	// 5. 预发布通道标签 (:beta) 不应写入 ConfigDigest 反查缓存，且 LookupCachedTagsByDigestOrConfig 严禁发起任何远端 HEAD 请求
+	refBeta, _ := version.ParseImageRef("ghcr.nju.edu.cn/stackia/rtp2httpd:beta")
+	cli2.RecordImageTags(ctx, refBeta, []string{oldDig}, []string{"beta"})
+	if cached := cli2.getDigestTagCache(ctx, "ghcr.io/stackia/rtp2httpd", oldDig); len(cached) != 0 {
+		t.Fatalf("expected prerelease channel tag beta not to be cached, got %v", cached)
+	}
+	headCount.Store(0)
+	_ = cli2.LookupCachedTagsByDigestOrConfig(ctx, refBeta, "sha256:unmatched999", "", "", "linux/amd64", recent)
+	if headCount.Load() != 0 {
+		t.Fatalf("expected LookupCachedTagsByDigestOrConfig to send zero HEAD probes, got %d", headCount.Load())
+	}
+
+	// 6. 无法命中任何具体版本标签的摘要在首次 HEAD 探测后应命中负缓存，避免每次复检重复发起 HEAD 请求
+	const unmatchedDig = "sha256:unmatched00000000000000000000000000000000000000000000000000000000"
+	headCount.Store(0)
+	_ = cli2.LookupTagsByDigestOrConfig(ctx, refLatest, unmatchedDig, "", "", "linux/amd64", recent)
+	if headCount.Load() == 0 {
+		t.Fatalf("expected first lookup for unmatched digest to probe")
+	}
+	headCount.Store(0)
+	_ = cli2.LookupTagsByDigestOrConfig(ctx, refLatest, unmatchedDig, "", "", "linux/amd64", recent)
+	if headCount.Load() != 0 {
+		t.Fatalf("expected second lookup for unmatched digest to hit negative cache with 0 HEAD probes, got %d", headCount.Load())
+	}
+
+	// 7. 3 段预发布精确版本 (:3.18.0-beta.1) 命中自身缓存后不应重复探测
+	refPreExact, _ := version.ParseImageRef("ghcr.nju.edu.cn/stackia/rtp2httpd:3.18.0-beta.1")
+	const preDig = "sha256:preexact00000000000000000000000000000000000000000000000000000000"
+	cli2.RecordImageTags(ctx, refPreExact, []string{preDig}, []string{"3.18.0-beta.1"})
+	headCount.Store(0)
+	_ = cli2.LookupTagsByDigestOrConfig(ctx, refPreExact, preDig, "", "", "linux/amd64", recent)
+	if headCount.Load() != 0 {
+		t.Fatalf("expected 3-segment prerelease tag cached as itself not to re-probe, got %d", headCount.Load())
+	}
+}

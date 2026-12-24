@@ -1024,7 +1024,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 
 		if mf != nil {
 			if s.reg != nil {
-				remMatched = s.reg.LookupTagsByDigestOrConfig(ctx, ref, mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest, svcPlat, cachedEntries)
+				remMatched = s.reg.LookupCachedTagsByDigestOrConfig(ctx, ref, mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest, svcPlat, cachedEntries)
 			} else {
 				for _, ce := range cachedEntries {
 					if ce.Name == "" {
@@ -1058,7 +1058,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 				localCfg = imageID
 			}
 			if repoDigest != "" || localCfg != "" {
-				if lookedUp := s.reg.LookupTagsByDigestOrConfig(ctx, ref, repoDigest, "", localCfg, svcPlat, cachedEntries); len(lookedUp) > 0 {
+				if lookedUp := s.reg.LookupCachedTagsByDigestOrConfig(ctx, ref, repoDigest, "", localCfg, svcPlat, cachedEntries); len(lookedUp) > 0 {
 					seenCur := make(map[string]bool, len(curMatched)+len(lookedUp))
 					var mergedCur []string
 					for _, t := range append(lookedUp, curMatched...) {

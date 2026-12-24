@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -457,7 +458,7 @@ func (c *Client) fetchManifestRemote(
 		res.ConfigDigest = parseConfigDigest(body)
 	}
 
-	if res.ConfigDigest != "" && tag != "" && !strings.HasPrefix(tag, "sha256:") {
+	if res.ConfigDigest != "" && tag != "" && !strings.HasPrefix(tag, "sha256:") && !isMutableChannelTag(tag) {
 		c.mergeDigestTagCache(ctx, repoKey, res.ConfigDigest, tag)
 	}
 	if res.RepoDigest != "" {
@@ -1956,6 +1957,14 @@ func (c *Client) LookupTagsByDigest(
 	return c.LookupTagsByDigestOrConfig(ctx, ref, targetDigest, targetPlatformDigest, "", hostPlatform, recent)
 }
 
+func isMutableChannelTag(tag string) bool {
+	t := strings.TrimSpace(tag)
+	if t == "" {
+		return false
+	}
+	return rules.Default().IsRollingTag(t) || version.IsPrereleaseChannelTag(t)
+}
+
 // RecordImageTags 将已知镜像的一个或多个摘要（RepoDigest / PlatformDigest / ConfigDigest）与匹配到的版本标签集合合并写入持久化反查缓存。
 func (c *Client) RecordImageTags(ctx context.Context, ref version.ParsedRef, digests []string, tags []string) {
 	if c == nil || c.st == nil || len(digests) == 0 || len(tags) == 0 || ref.Registry == "" || ref.Repository == "" {
@@ -1966,7 +1975,7 @@ func (c *Client) RecordImageTags(ctx context.Context, ref version.ParsedRef, dig
 	seenTag := make(map[string]bool, len(tags))
 	for _, raw := range tags {
 		t := strings.TrimSpace(raw)
-		if t != "" && !seenTag[t] {
+		if t != "" && !isMutableChannelTag(t) && !seenTag[t] {
 			seenTag[t] = true
 			cleanedTags = append(cleanedTags, t)
 		}
@@ -1993,6 +2002,32 @@ func (c *Client) LookupTagsByDigestOrConfig(
 	targetConfigDigest string,
 	hostPlatform string,
 	recent []TagDigestEntry,
+) []string {
+	return c.lookupTagsByDigestOrConfig(ctx, ref, targetDigest, targetPlatformDigest, targetConfigDigest, hostPlatform, recent, true)
+}
+
+// LookupCachedTagsByDigestOrConfig 仅基于本地缓存与已传入的 recent 列表反查标签，严格不发起任何远端请求（供本地毫秒级重算使用）。
+func (c *Client) LookupCachedTagsByDigestOrConfig(
+	ctx context.Context,
+	ref version.ParsedRef,
+	targetDigest string,
+	targetPlatformDigest string,
+	targetConfigDigest string,
+	hostPlatform string,
+	recent []TagDigestEntry,
+) []string {
+	return c.lookupTagsByDigestOrConfig(ctx, ref, targetDigest, targetPlatformDigest, targetConfigDigest, hostPlatform, recent, false)
+}
+
+func (c *Client) lookupTagsByDigestOrConfig(
+	ctx context.Context,
+	ref version.ParsedRef,
+	targetDigest string,
+	targetPlatformDigest string,
+	targetConfigDigest string,
+	hostPlatform string,
+	recent []TagDigestEntry,
+	allowRemoteProbe bool,
 ) []string {
 	targetDigest = NormalizeDigest(targetDigest)
 	targetPlatformDigest = NormalizeDigest(targetPlatformDigest)
@@ -2024,13 +2059,33 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		return nil
 	}
 
+	curTrim := strings.TrimSpace(ref.Tag)
+	curParsed := version.ParseTag(curTrim)
+	hasConcreteTag := func(tags []string) bool {
+		for _, raw := range tags {
+			t := strings.TrimSpace(raw)
+			if t == "" || isMutableChannelTag(t) {
+				continue
+			}
+			if !strings.EqualFold(t, curTrim) {
+				return true
+			}
+			if curParsed.Scheme != version.SchemeUnknown && curParsed.Precision >= 3 {
+				return true
+			}
+		}
+		return false
+	}
+
 	hadRemoteProbeCache := false
 	for _, d := range []string{targetDigest, targetPlatformDigest} {
 		if d == "" {
 			continue
 		}
 		if cached := readDigestCache(d); len(cached) > 0 {
-			hadRemoteProbeCache = true
+			if hasConcreteTag(cached) {
+				hadRemoteProbeCache = true
+			}
 			for _, t := range cached {
 				add(t)
 			}
@@ -2064,18 +2119,32 @@ func (c *Client) LookupTagsByDigestOrConfig(
 		}
 	}
 
-	// 对非 Docker Hub 的 OCI 仓库（或配置了第三方加速源凭证的 OCI 端点，recent 只有名字没有 digest），仅在尚未缓存过该远端摘要时挑选最多 12 个候选标签做免费并发 HEAD 比对
-	if !hadRemoteProbeCache && len(matched) == 0 && (targetDigest != "" || targetPlatformDigest != "") && ociReg != "docker.io" && len(recent) > 0 {
+	// 对非 Docker Hub 的 OCI 仓库（或配置了第三方加速源凭证的 OCI 端点，recent 只有名字没有 digest），仅在尚未反查出有效具体版本标签且未命中近期负缓存时挑选最多 12 个候选标签做免费并发 HEAD 比对
+	probeDigest := targetDigest
+	if probeDigest == "" {
+		probeDigest = targetPlatformDigest
+	}
+	probeNegCacheKey := ""
+	if probeDigest != "" {
+		probeNegCacheKey = fmt.Sprintf("oci_probe_miss:%s:%s", repoKey, probeDigest)
+	}
+	hasNegCache := false
+	if probeNegCacheKey != "" {
+		_, hasNegCache = c.getCache(ctx, probeNegCacheKey)
+	}
+	if allowRemoteProbe && !hadRemoteProbeCache && !hasNegCache && !hasConcreteTag(matched) && probeDigest != "" && ociReg != "docker.io" && len(recent) > 0 {
 		candidates := pickCandidateTagsForLookup(recent, 12)
 		if len(candidates) > 0 {
 			baseURL := c.registryAPIBase(ociReg)
 			hits := make([]bool, len(candidates))
+			var anyResponded atomic.Bool
 			probeHead := func(i int) {
 				u := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ociRepo, url.PathEscape(candidates[i]))
 				resp, _, err := c.doRegistryRequest(ctx, ociReg, ociRepo, http.MethodHead, u, acceptManifestHeaders)
 				if err != nil {
 					return
 				}
+				anyResponded.Store(true)
 				dig := NormalizeDigest(resp.Header.Get("Docker-Content-Digest"))
 				if dig != "" && ((targetDigest != "" && dig == targetDigest) || (targetPlatformDigest != "" && dig == targetPlatformDigest)) {
 					hits[i] = true
@@ -2117,6 +2186,9 @@ func (c *Client) LookupTagsByDigestOrConfig(
 					add(candidates[i])
 				}
 			}
+			if !hasConcreteTag(matched) && anyResponded.Load() && ctx.Err() == nil && probeNegCacheKey != "" {
+				c.putCache(ctx, probeNegCacheKey, []byte("1"), 6*time.Hour)
+			}
 		}
 	}
 
@@ -2128,11 +2200,19 @@ func (c *Client) LookupTagsByDigestOrConfig(
 	}
 
 	if len(matched) > 0 {
-		seenSave := make(map[string]bool, 3)
-		for _, d := range []string{targetDigest, targetPlatformDigest, targetConfigDigest} {
-			if d != "" && !seenSave[d] {
-				seenSave[d] = true
-				c.mergeDigestTagCacheList(ctx, repoKey, d, matched)
+		tagsToCache := make([]string, 0, len(matched))
+		for _, t := range matched {
+			if !isMutableChannelTag(t) {
+				tagsToCache = append(tagsToCache, t)
+			}
+		}
+		if len(tagsToCache) > 0 {
+			seenSave := make(map[string]bool, 3)
+			for _, d := range []string{targetDigest, targetPlatformDigest, targetConfigDigest} {
+				if d != "" && !seenSave[d] {
+					seenSave[d] = true
+					c.mergeDigestTagCacheList(ctx, repoKey, d, tagsToCache)
+				}
 			}
 		}
 	}
@@ -2145,7 +2225,7 @@ func pickCandidateTagsForLookup(entries []TagDigestEntry, limit int) []string {
 	var aliases []string
 	for _, e := range entries {
 		name := strings.TrimSpace(e.Name)
-		if name == "" || rules.Default().IsRollingTag(name) || version.IsPrereleaseChannelTag(name) {
+		if name == "" || isMutableChannelTag(name) {
 			continue
 		}
 		pt := version.ParseTag(name)
@@ -3200,7 +3280,7 @@ func (c *Client) lookupCachedManifestTagsByConfig(ctx context.Context, reg, repo
 		}
 		rest := strings.TrimPrefix(k, prefix)
 		tag, _, _ := strings.Cut(rest, "@")
-		if tag != "" && !strings.HasPrefix(tag, "sha256:") && !seen[tag] {
+		if tag != "" && !strings.HasPrefix(tag, "sha256:") && !isMutableChannelTag(tag) && !seen[tag] {
 			seen[tag] = true
 			out = append(out, tag)
 		}
