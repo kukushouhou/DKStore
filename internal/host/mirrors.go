@@ -352,8 +352,9 @@ func (r *Registry) TestHostMirrors(
 	}
 
 	probeReq := platform.MirrorProbeRequest{
-		Source: normSource,
-		URLs:   urls,
+		Source:      normSource,
+		URLs:        urls,
+		MirrorAuths: r.resolveMirrorProbeAuths(ctx, urls),
 	}
 	if strings.TrimSpace(targetImage) != "" {
 		if cand := parseProbeCandidateForSource(normSource, targetImage); cand.RepoPath != "" {
@@ -404,6 +405,78 @@ func (r *Registry) TestHostMirrors(
 		}
 	}
 	return items, nil
+}
+
+// resolveMirrorProbeAuths 从已保存的仓库凭据表中查找与候选加速镜像域名匹配的认证信息（支持收费/私有加速站测速）。
+func (r *Registry) resolveMirrorProbeAuths(ctx context.Context, urls []string) map[string]platform.MirrorBasicAuth {
+	if r == nil || r.st == nil || r.st.DB == nil || len(urls) == 0 {
+		return nil
+	}
+	wantedHosts := make(map[string]string, len(urls))
+	for _, raw := range urls {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		parseTarget := trimmed
+		if !strings.Contains(parseTarget, "://") {
+			parseTarget = "https://" + parseTarget
+		}
+		if u, err := url.Parse(parseTarget); err == nil && u.Host != "" {
+			wantedHosts[strings.ToLower(u.Host)] = strings.TrimRight(trimmed, "/")
+		}
+	}
+	if len(wantedHosts) == 0 {
+		return nil
+	}
+	rows, err := r.st.DB.QueryContext(ctx, `SELECT registry, username, secret_ref FROM registry_credential`)
+	if err != nil {
+		return nil
+	}
+	type credRow struct {
+		reg    string
+		user   string
+		secRef string
+	}
+	var cands []credRow
+	for rows.Next() {
+		var row credRow
+		if err := rows.Scan(&row.reg, &row.user, &row.secRef); err == nil {
+			cands = append(cands, row)
+		}
+	}
+	_ = rows.Close()
+
+	auths := make(map[string]platform.MirrorBasicAuth)
+	for _, row := range cands {
+		scope := strings.ToLower(strings.TrimSpace(row.reg))
+		scope = strings.TrimPrefix(scope, "https://")
+		scope = strings.TrimPrefix(scope, "http://")
+		scope = strings.TrimRight(scope, "/")
+		if scope == "" {
+			continue
+		}
+		// 仅匹配域名级加速站凭据（不含子路径或精确等于 host）
+		if _, ok := wantedHosts[scope]; !ok {
+			continue
+		}
+		if row.secRef == "" {
+			continue
+		}
+		pass, err := r.loadSecret(ctx, r.st.DB, row.secRef)
+		if err != nil {
+			continue
+		}
+		ba := platform.MirrorBasicAuth{Username: row.user, Password: pass}
+		auths[scope] = ba
+		if origURL := wantedHosts[scope]; origURL != "" {
+			auths[origURL] = ba
+		}
+	}
+	if len(auths) == 0 {
+		return nil
+	}
+	return auths
 }
 
 type hostHTTPClientAdapter interface {

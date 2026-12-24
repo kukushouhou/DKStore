@@ -3,8 +3,7 @@ package transport
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -16,32 +15,22 @@ type ComposeLifecycleTransport interface {
 }
 
 func (l *LocalTransport) runComposeSubcommand(ctx context.Context, workDir string, baseFlags []string, subArgs []string, onChunk func(string)) (string, error) {
-	env := append(os.Environ(), "PATH="+os.Getenv("PATH")+":/usr/local/bin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin")
-	newCmd := func(name string, a ...string) *exec.Cmd {
-		c := exec.CommandContext(ctx, name, a...)
-		if workDir != "" {
-			if st, err := os.Stat(workDir); err == nil && st.IsDir() {
-				c.Dir = workDir
-			}
-		}
-		c.Env = env
-		return c
+	bin, prefix, env, err := l.resolveLocalComposeCmd(ctx, workDir)
+	if err != nil {
+		return "", err
 	}
-	full := append(append([]string(nil), baseFlags...), subArgs...)
-	name, cmdArgs := "docker", append([]string{"compose"}, full...)
-	if newCmd("docker", "compose", "version").Run() != nil {
-		if _, lerr := exec.LookPath("docker-compose"); lerr == nil {
-			name, cmdArgs = "docker-compose", full
-		}
-	}
-	cmd := newCmd(name, cmdArgs...)
+	cmdArgs := make([]string, 0, len(prefix)+len(baseFlags)+len(subArgs))
+	cmdArgs = append(cmdArgs, prefix...)
+	cmdArgs = append(cmdArgs, baseFlags...)
+	cmdArgs = append(cmdArgs, subArgs...)
+	cmd := l.newLocalCmd(ctx, workDir, env, bin, cmdArgs...)
 	buf := &syncBuffer{onChunk: onChunk}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
-	err := cmd.Run()
+	err = cmd.Run()
 	outStr := strings.TrimSpace(string(buf.Bytes()))
 	if err != nil {
-		return outStr, fmt.Errorf("%s compose: %w (%s)", name, err, outStr)
+		return outStr, fmt.Errorf("%s compose: %w (%s)", filepath.Base(bin), err, outStr)
 	}
 	return outStr, nil
 }
@@ -114,9 +103,8 @@ func (t *SSHTransport) runComposeSubcommandSSH(ctx context.Context, workDir stri
 	if err := t.ensureClient(ctx); err != nil {
 		return "", err
 	}
-	dirForShell := workDir
 	args := append(append([]string(nil), baseFlags...), subArgs...)
-	out, err := t.runPrivilegedCmdStream(ctx, "sh -c "+shellQuote(composeShellScript(dirForShell, args)), nil, onChunk)
+	out, err := t.runComposeScriptSSH(ctx, workDir, args, onChunk)
 	outStr := strings.TrimSpace(string(out))
 	if err != nil {
 		return outStr, fmt.Errorf("remote docker compose: %w (%s)", err, outStr)

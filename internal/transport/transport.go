@@ -113,7 +113,7 @@ func atomicRenameLocal(tmp, dst string) error {
 	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
-	for i := 0; i < 6 && err != nil; i++ {
+	for i := 0; i < 12 && err != nil; i++ {
 		time.Sleep(time.Duration(i+1) * 5 * time.Millisecond)
 		err = os.Rename(tmp, dst)
 	}
@@ -230,7 +230,9 @@ func (l *LocalTransport) WriteFileAtomic(ctx context.Context, path string, data 
 		}
 	}
 	mode := os.FileMode(0o644)
+	var origStat os.FileInfo
 	if st, err := os.Stat(path); err == nil {
+		origStat = st
 		mode = st.Mode().Perm()
 	} else if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
@@ -242,11 +244,99 @@ func (l *LocalTransport) WriteFileAtomic(ctx context.Context, path string, data 
 		_ = os.Remove(tmp)
 		return err
 	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(tmp, mode)
+	}
+	preserveFileOwner(origStat, tmp)
 	if err := atomicRenameLocal(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+const localComposeExtraPathDirs = "/usr/local/bin:/usr/sbin:/sbin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin"
+
+func localExpandedEnvAndPath() ([]string, string) {
+	curPath := os.Getenv("PATH")
+	expandedPath := curPath
+	if runtime.GOOS != "windows" {
+		if expandedPath == "" {
+			expandedPath = localComposeExtraPathDirs
+		} else {
+			expandedPath = expandedPath + ":" + localComposeExtraPathDirs
+		}
+	}
+	baseEnv := os.Environ()
+	env := make([]string, 0, len(baseEnv)+1)
+	replaced := false
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "PATH=") || (runtime.GOOS == "windows" && len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=")) {
+			if !replaced {
+				env = append(env, "PATH="+expandedPath)
+				replaced = true
+			}
+			continue
+		}
+		env = append(env, kv)
+	}
+	if !replaced {
+		env = append(env, "PATH="+expandedPath)
+	}
+	return env, expandedPath
+}
+
+func resolveLocalBinary(name, expandedPath string) (string, bool) {
+	if runtime.GOOS == "windows" {
+		if p, err := exec.LookPath(name); err == nil {
+			return p, true
+		}
+		return "", false
+	}
+	for _, dir := range filepath.SplitList(expandedPath) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return cand, true
+		}
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p, true
+	}
+	return "", false
+}
+
+func (l *LocalTransport) newLocalCmd(ctx context.Context, workDir string, env []string, bin string, args ...string) *exec.Cmd {
+	c := exec.CommandContext(ctx, bin, args...)
+	if workDir != "" {
+		if st, err := os.Stat(workDir); err == nil && st.IsDir() {
+			c.Dir = workDir
+		}
+	}
+	c.Env = env
+	return c
+}
+
+// resolveLocalComposeCmd 按扩展 PATH 解析本机 docker compose / docker-compose 绝对路径。
+// 先解析绝对路径再构造 exec.Cmd，避免 exec.CommandContext 在设置 c.Env 前按父进程精简 PATH 固化 ErrNotFound。
+func (l *LocalTransport) resolveLocalComposeCmd(ctx context.Context, workDir string) (bin string, prefixArgs []string, env []string, err error) {
+	env, expandedPath := localExpandedEnvAndPath()
+	var lastErr error
+	if dockerBin, ok := resolveLocalBinary("docker", expandedPath); ok {
+		if vErr := l.newLocalCmd(ctx, workDir, env, dockerBin, "compose", "version").Run(); vErr == nil {
+			return dockerBin, []string{"compose"}, env, nil
+		} else {
+			lastErr = vErr
+		}
+	} else {
+		lastErr = exec.ErrNotFound
+	}
+	if dcBin, ok := resolveLocalBinary("docker-compose", expandedPath); ok {
+		return dcBin, nil, env, nil
+	}
+	return "", nil, env, fmt.Errorf("%w: %v", ErrComposeUnavailable, lastErr)
 }
 
 // ExecSynoWebAPIProjectDelete 在群晖本机模式下同步清理并删除 Container Manager 原生项目注册记录。
@@ -268,32 +358,19 @@ func (l *LocalTransport) ExecComposeService(ctx context.Context, workDir string,
 
 func (l *LocalTransport) ExecComposeServiceStream(ctx context.Context, workDir string, configFiles, envFiles []string, projectName, serviceName string, startContainer bool, onChunk func(string)) (string, error) {
 	args := buildComposeArgs(workDir, configFiles, envFiles, projectName, serviceName, startContainer)
-	env := append(os.Environ(), "PATH="+os.Getenv("PATH")+":/usr/local/bin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin")
-	newCmd := func(name string, a ...string) *exec.Cmd {
-		c := exec.CommandContext(ctx, name, a...)
-		if workDir != "" {
-			c.Dir = workDir
-		}
-		c.Env = env
-		return c
+	bin, prefix, env, err := l.resolveLocalComposeCmd(ctx, workDir)
+	if err != nil {
+		return "", err
 	}
-	// 仅当 docker compose 插件不存在时才回退 docker-compose；两者均不可用时返回 ErrComposeUnavailable 供上层安全降级（审计 L4）
-	name, cmdArgs := "docker", append([]string{"compose"}, args...)
-	if err := newCmd("docker", "compose", "version").Run(); err != nil {
-		if _, lerr := exec.LookPath("docker-compose"); lerr == nil {
-			name, cmdArgs = "docker-compose", args
-		} else {
-			return "", fmt.Errorf("%w: %v", ErrComposeUnavailable, err)
-		}
-	}
-	cmd := newCmd(name, cmdArgs...)
+	cmdArgs := append(append([]string(nil), prefix...), args...)
+	cmd := l.newLocalCmd(ctx, workDir, env, bin, cmdArgs...)
 	buf := &syncBuffer{onChunk: onChunk}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
-	err := cmd.Run()
+	err = cmd.Run()
 	outStr := strings.TrimSpace(string(buf.Bytes()))
 	if err != nil {
-		return outStr, fmt.Errorf("%s compose: %w (%s)", name, err, outStr)
+		return outStr, fmt.Errorf("%s compose: %w (%s)", filepath.Base(bin), err, outStr)
 	}
 	return outStr, nil
 }
@@ -308,32 +385,23 @@ func (l *LocalTransport) ExecComposeProjectStream(ctx context.Context, workDir s
 
 func (l *LocalTransport) ExecComposeProjectWithOptions(ctx context.Context, workDir string, configFiles, envFiles []string, projectName string, pullImages, removeOrphans bool, onChunk func(string)) (string, error) {
 	baseFlags := buildComposeBaseFlags(workDir, configFiles, envFiles, projectName)
-	env := append(os.Environ(), "PATH="+os.Getenv("PATH")+":/usr/local/bin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin")
-	newCmd := func(name string, a ...string) *exec.Cmd {
-		c := exec.CommandContext(ctx, name, a...)
-		if workDir != "" {
-			c.Dir = workDir
-		}
-		c.Env = env
-		return c
+	bin, prefix, env, err := l.resolveLocalComposeCmd(ctx, workDir)
+	if err != nil {
+		return "", err
 	}
-	usePlugin := newCmd("docker", "compose", "version").Run() == nil
 	runSub := func(subArgs ...string) (string, error) {
-		full := append(append([]string(nil), baseFlags...), subArgs...)
-		name, cmdArgs := "docker", append([]string{"compose"}, full...)
-		if !usePlugin {
-			if _, lerr := exec.LookPath("docker-compose"); lerr == nil {
-				name, cmdArgs = "docker-compose", full
-			}
-		}
-		cmd := newCmd(name, cmdArgs...)
+		cmdArgs := make([]string, 0, len(prefix)+len(baseFlags)+len(subArgs))
+		cmdArgs = append(cmdArgs, prefix...)
+		cmdArgs = append(cmdArgs, baseFlags...)
+		cmdArgs = append(cmdArgs, subArgs...)
+		cmd := l.newLocalCmd(ctx, workDir, env, bin, cmdArgs...)
 		buf := &syncBuffer{onChunk: onChunk}
 		cmd.Stdout = buf
 		cmd.Stderr = buf
-		err := cmd.Run()
+		rErr := cmd.Run()
 		outStr := strings.TrimSpace(string(buf.Bytes()))
-		if err != nil {
-			return outStr, fmt.Errorf("%s compose: %w (%s)", name, err, outStr)
+		if rErr != nil {
+			return outStr, fmt.Errorf("%s compose: %w (%s)", filepath.Base(bin), rErr, outStr)
 		}
 		return outStr, nil
 	}
@@ -365,32 +433,22 @@ func (l *LocalTransport) ExecComposeDown(ctx context.Context, workDir string, co
 	if removeVolumes {
 		downArgs = append(downArgs, "-v")
 	}
-	full := append(append([]string(nil), baseFlags...), downArgs...)
-	env := append(os.Environ(), "PATH="+os.Getenv("PATH")+":/usr/local/bin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin")
-	newCmd := func(name string, a ...string) *exec.Cmd {
-		c := exec.CommandContext(ctx, name, a...)
-		if workDir != "" {
-			if st, err := os.Stat(workDir); err == nil && st.IsDir() {
-				c.Dir = workDir
-			}
-		}
-		c.Env = env
-		return c
+	bin, prefix, env, err := l.resolveLocalComposeCmd(ctx, workDir)
+	if err != nil {
+		return "", err
 	}
-	name, cmdArgs := "docker", append([]string{"compose"}, full...)
-	if newCmd("docker", "compose", "version").Run() != nil {
-		if _, lerr := exec.LookPath("docker-compose"); lerr == nil {
-			name, cmdArgs = "docker-compose", full
-		}
-	}
-	cmd := newCmd(name, cmdArgs...)
+	cmdArgs := make([]string, 0, len(prefix)+len(baseFlags)+len(downArgs))
+	cmdArgs = append(cmdArgs, prefix...)
+	cmdArgs = append(cmdArgs, baseFlags...)
+	cmdArgs = append(cmdArgs, downArgs...)
+	cmd := l.newLocalCmd(ctx, workDir, env, bin, cmdArgs...)
 	var buf syncBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := cmd.Run()
+	err = cmd.Run()
 	outStr := strings.TrimSpace(string(buf.Bytes()))
 	if err != nil {
-		return outStr, fmt.Errorf("%s compose down: %w (%s)", name, err, outStr)
+		return outStr, fmt.Errorf("%s compose down: %w (%s)", filepath.Base(bin), err, outStr)
 	}
 	return outStr, nil
 }
@@ -502,7 +560,12 @@ var ErrTransportClosed = errors.New("transport closed")
 // sshHandshakeTimeout 是 SSH 握手与认证阶段的最长等待时间（审计 M7）。
 var sshHandshakeTimeout = 15 * time.Second
 
-// DialSSH 建立 SSH 连接；若 PreferredMode 为空则自动按三级顺序探测 Docker 访问方式。
+// canUseSudoPassword 返回当前 SSH 配置是否允许向 sudo -S 提供密码（私钥认证或空密码严禁用于密码 sudo）。
+func (t *SSHTransport) canUseSudoPassword() bool {
+	return t.cfg.AuthType != "key" && t.cfg.Secret != ""
+}
+
+// DialSSH 建立 SSH 连接；若指定 PreferredMode 会先验证连通性，不可用时自动按三级顺序探测 Docker 访问方式。
 func DialSSH(ctx context.Context, cfg SSHConfig) (*SSHTransport, error) {
 	if cfg.Port <= 0 {
 		cfg.Port = 22
@@ -511,11 +574,33 @@ func DialSSH(ctx context.Context, cfg SSHConfig) (*SSHTransport, error) {
 		cfg.SocketPath = "/var/run/docker.sock"
 	}
 	t := &SSHTransport{cfg: cfg, mode: cfg.PreferredMode}
+	if t.mode == ModeSudoPassStdio && !t.canUseSudoPassword() {
+		t.mode = ""
+	}
 	if err := t.ensureClient(ctx); err != nil {
 		return nil, err
 	}
 	t.httpClient = newReadOnlyHTTPClient(t.dialDockerConn)
 	t.streamClient = newStreamingHTTPClient(t.dialDockerConn)
+	if t.mode != "" {
+		pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		resp, err := t.DoDocker(pCtx, "/_ping")
+		ok := false
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			ok = resp.StatusCode == http.StatusOK
+		}
+		cancel()
+		if ok {
+			return t, nil
+		}
+		if ctx.Err() != nil {
+			_ = t.Close()
+			return nil, ctx.Err()
+		}
+		t.mode = ""
+	}
 	if t.mode == "" {
 		if err := t.probeDockerMode(ctx); err != nil {
 			_ = t.Close()
@@ -562,13 +647,17 @@ func (t *SSHTransport) ensureClient(ctx context.Context) error {
 	}
 	hostKeyCb := func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		fp := FingerprintSHA256(key)
-		t.presentedKey = fp // 回调在 ensureClient 持锁期间同步执行
 		if t.cfg.TrustedHostKey == "" {
+			if t.presentedKey != "" && t.presentedKey != fp {
+				return &HostKeyMismatchError{Expected: t.presentedKey, Presented: fp}
+			}
+			t.presentedKey = fp // 回调在 ensureClient 持锁期间同步执行
 			if t.cfg.AllowTOFU {
 				return nil
 			}
 			return i18n.NewEngineError(i18n.MsgTransportUntrustedKey, fp)
 		}
+		t.presentedKey = fp
 		if t.cfg.TrustedHostKey != fp {
 			return &HostKeyMismatchError{Expected: t.cfg.TrustedHostKey, Presented: fp}
 		}
@@ -596,24 +685,69 @@ func (t *SSHTransport) ensureClient(ctx context.Context) error {
 	}
 	cli := ssh.NewClient(c, chans, reqs)
 	t.client = cli
-	go runSSHKeepalive(cli)
+	go t.runSSHKeepalive(cli)
 	return nil
 }
 
-func runSSHKeepalive(cli *ssh.Client) {
+const (
+	sshKeepaliveInterval = 25 * time.Second
+	sshKeepaliveTimeout  = 15 * time.Second
+)
+
+func (t *SSHTransport) dropDeadClient(cli *ssh.Client) {
+	if cli == nil {
+		return
+	}
+	t.mu.Lock()
+	var hc, sc *http.Client
+	if t.client == cli {
+		t.client = nil
+		hc = t.httpClient
+		sc = t.streamClient
+	}
+	t.mu.Unlock()
+	if hc != nil {
+		hc.CloseIdleConnections()
+	}
+	if sc != nil {
+		sc.CloseIdleConnections()
+	}
+	_ = cli.Close()
+}
+
+func (t *SSHTransport) runSSHKeepalive(cli *ssh.Client) {
 	closed := make(chan struct{})
 	go func() {
 		_ = cli.Wait()
 		close(closed)
 	}()
-	ticker := time.NewTicker(25 * time.Second)
+	ticker := time.NewTicker(sshKeepaliveInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-closed:
+			t.dropDeadClient(cli)
 			return
 		case <-ticker.C:
-			if _, _, err := cli.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			errCh := make(chan error, 1)
+			go func() {
+				_, _, err := cli.SendRequest("keepalive@openssh.com", true, nil)
+				errCh <- err
+			}()
+			timer := time.NewTimer(sshKeepaliveTimeout)
+			select {
+			case <-closed:
+				timer.Stop()
+				t.dropDeadClient(cli)
+				return
+			case err := <-errCh:
+				timer.Stop()
+				if err != nil {
+					t.dropDeadClient(cli)
+					return
+				}
+			case <-timer.C:
+				t.dropDeadClient(cli)
 				return
 			}
 		}
@@ -671,7 +805,7 @@ func buildSSHAuth(cfg SSHConfig) (ssh.AuthMethod, error) {
 // probeDockerMode 依次尝试：streamlocal 直连 → docker system dial-stdio → sudo -n dial-stdio → sudo -k -S dial-stdio（兼容群晖等管理员密码 sudo）。
 func (t *SSHTransport) probeDockerMode(ctx context.Context) error {
 	candidates := []Mode{ModeStreamLocal, ModeDialStdio, ModeSudoStdio}
-	if t.cfg.AuthType != "key" && t.cfg.Secret != "" {
+	if t.canUseSudoPassword() {
 		candidates = append(candidates, ModeSudoPassStdio)
 	}
 	var errs []string
@@ -712,7 +846,12 @@ type streamLocalChannelPayload struct {
 	Reserved1  uint32
 }
 
-const dockerStdioShellCmd = `sh -c 'PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin" exec docker system dial-stdio'`
+// 外层普通 sh 定位 docker 绝对路径后仅对 docker 二进制本身加 sudo，兼容仅授权 sudo docker（禁 sudo sh）的受限账号。
+const (
+	dockerStdioShellCmd         = `sh -c 'PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin"; bin=$(command -v docker 2>/dev/null) || exit 127; exec "$bin" system dial-stdio'`
+	dockerSudoStdioShellCmd     = `sh -c 'PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin"; bin=$(command -v docker 2>/dev/null) || exit 127; exec sudo -n "$bin" system dial-stdio'`
+	dockerSudoPassStdioShellCmd = `sh -c 'PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin"; bin=$(command -v docker 2>/dev/null) || exit 127; exec sudo -k -S -p "" "$bin" system dial-stdio'`
+)
 
 func (t *SSHTransport) openDockerConnOnce(cli *ssh.Client, mode Mode) (net.Conn, error) {
 	switch mode {
@@ -727,9 +866,12 @@ func (t *SSHTransport) openDockerConnOnce(cli *ssh.Client, mode Mode) (net.Conn,
 	case ModeDialStdio:
 		return openStdioConn(cli, dockerStdioShellCmd, "")
 	case ModeSudoStdio:
-		return openStdioConn(cli, "sudo -n "+dockerStdioShellCmd, "")
+		return openStdioConn(cli, dockerSudoStdioShellCmd, "")
 	case ModeSudoPassStdio:
-		return openStdioConn(cli, "sudo -k -S -p '' "+dockerStdioShellCmd, t.cfg.Secret)
+		if !t.canUseSudoPassword() {
+			return nil, i18n.NewEngineError(i18n.MsgTransportUnknownMode, string(mode))
+		}
+		return openStdioConn(cli, dockerSudoPassStdioShellCmd, t.cfg.Secret)
 	default:
 		return nil, i18n.NewEngineError(i18n.MsgTransportUnknownMode, string(mode))
 	}
@@ -941,6 +1083,10 @@ func (t *SSHTransport) ReadFile(ctx context.Context, path string) ([]byte, error
 // writeFileScript 生成通过 stdin 接收文件内容并原子替换目标文件的 shell 脚本（全部路径经 shellQuote 处理）。
 // 若目标父目录尚不存在先 mkdir -p 创建，再尝试 cp -p 复制原文件以保留权限与属主，最后用 stdin 写入临时文件并 mv 原子替换。
 func writeFileScript(path string) string {
+	return writeFileScriptWithEmpty(path, false)
+}
+
+func writeFileScriptWithEmpty(path string, empty bool) string {
 	tmpPath := randomAtomicTmpPath(path)
 	dir := posixParentDir(path)
 	mkdirPart := ""
@@ -949,8 +1095,12 @@ func writeFileScript(path string) string {
 	}
 	qPath := shellQuote(path)
 	qTmp := shellQuote(tmpPath)
-	return fmt.Sprintf("%s{ { LC_ALL=C cp -p -- %s %s 2>/dev/null || :; } && LC_ALL=C cat > %s && LC_ALL=C mv -f -- %s %s; } || { LC_ALL=C rm -f -- %s; exit 1; }",
-		mkdirPart, qPath, qTmp, qTmp, qTmp, qPath, qTmp)
+	writeStep := fmt.Sprintf("LC_ALL=C cat > %s", qTmp)
+	if empty {
+		writeStep = fmt.Sprintf(": > %s", qTmp)
+	}
+	return fmt.Sprintf("%s{ { LC_ALL=C cp -p -- %s %s 2>/dev/null || :; } && %s && LC_ALL=C mv -f -- %s %s; } || { LC_ALL=C rm -f -- %s; exit 1; }",
+		mkdirPart, qPath, qTmp, writeStep, qTmp, qPath, qTmp)
 }
 
 func posixParentDir(p string) string {
@@ -985,8 +1135,20 @@ func (t *SSHTransport) WriteFileAtomic(ctx context.Context, path string, data []
 			return ErrFileConflict
 		}
 	}
-	// 文件内容通过 stdin 传输，不放入命令参数，避免超过 ARG_MAX（审计 L3）
-	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(writeFileScript(path)), data)
+	// 文件内容通过 stdin 传输，不放入命令参数，避免超过 ARG_MAX（审计 L3）；
+	// 0 字节文件使用 `: > tmp` 且 payload=nil，杜绝 NOPASSWD 主机把 sudo 密码写入目标文件。
+	var (
+		script  string
+		payload []byte
+	)
+	if len(data) == 0 {
+		script = writeFileScriptWithEmpty(path, true)
+		payload = nil
+	} else {
+		script = writeFileScriptWithEmpty(path, false)
+		payload = data
+	}
+	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(script), payload)
 	if err != nil {
 		if msg := strings.TrimSpace(string(out)); msg != "" {
 			return fmt.Errorf("%w (%s)", err, msg)
@@ -999,6 +1161,10 @@ func (t *SSHTransport) WriteFileAtomic(ctx context.Context, path string, data []
 // composeShellScript 生成远端 Compose 执行脚本：仅当 docker compose 插件不存在时才回退 docker-compose，
 // 真实执行失败不会重复执行（审计 L4）。
 func composeShellScript(workDir string, args []string) string {
+	return composeShellScriptWithSudo(workDir, args, "")
+}
+
+func composeShellScriptWithSudo(workDir string, args []string, sudoPrefix string) string {
 	quotedArgs := make([]string, 0, len(args))
 	for _, a := range args {
 		quotedArgs = append(quotedArgs, shellQuote(a))
@@ -1009,10 +1175,30 @@ func composeShellScript(workDir string, args []string) string {
 		cdPart = "cd -- " + shellQuote(workDir) + " && "
 	}
 	return fmt.Sprintf(`PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/var/packages/ContainerManager/target/usr/bin:/var/packages/Docker/target/usr/bin"; %s`+
-		`if docker compose version >/dev/null 2>&1; then docker compose %s 2>&1; `+
-		`elif command -v docker-compose >/dev/null 2>&1; then docker-compose %s 2>&1; `+
+		`if dbin=$(command -v docker 2>/dev/null) && "$dbin" compose version >/dev/null 2>&1; then %s"$dbin" compose %s 2>&1; `+
+		`elif dcbin=$(command -v docker-compose 2>/dev/null); then %s"$dcbin" %s 2>&1; `+
 		`else echo 'docker compose: command not found' >&2; exit 127; fi`,
-		cdPart, argStr, argStr)
+		cdPart, sudoPrefix, argStr, sudoPrefix, argStr)
+}
+
+// runComposeScriptSSH 执行远端 Compose 脚本；当仅授权 sudo docker（禁 sudo sh）导致外层 sudo sh 回退普通用户并遇权限不足时，
+// 自动回退为普通 sh 仅对 docker/docker-compose 二进制加 sudo 执行。
+func (t *SSHTransport) runComposeScriptSSH(ctx context.Context, workDir string, args []string, onChunk func(string)) ([]byte, error) {
+	out, err := t.runPrivilegedCmdStream(ctx, "sh -c "+shellQuote(composeShellScript(workDir, args)), nil, onChunk)
+	if err == nil || ctx.Err() != nil || errors.Is(err, ErrTransportClosed) || !isShellPermissionDenied(err, out) {
+		return out, err
+	}
+	sOut, sErr := t.runSessionStream(ctx, "sh -c "+shellQuote(composeShellScriptWithSudo(workDir, args, "sudo -n ")), nil, 0, true, onChunk)
+	if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
+		return sOut, sErr
+	}
+	if t.canUseSudoPassword() && (t.mode == ModeSudoPassStdio || isSudoPasswordRequired(sErr, sOut)) {
+		pOut, pErr := t.runSessionStream(ctx, "sh -c "+shellQuote(composeShellScriptWithSudo(workDir, args, "sudo -k -S -p '' ")), sudoStdin(t.cfg.Secret, nil), 0, true, onChunk)
+		if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
+			return pOut, pErr
+		}
+	}
+	return out, err
 }
 
 func (t *SSHTransport) ExecComposeService(ctx context.Context, workDir string, configFiles, envFiles []string, projectName, serviceName string, startContainer bool) (string, error) {
@@ -1024,7 +1210,7 @@ func (t *SSHTransport) ExecComposeServiceStream(ctx context.Context, workDir str
 		return "", err
 	}
 	args := buildComposeArgs(workDir, configFiles, envFiles, projectName, serviceName, startContainer)
-	out, err := t.runPrivilegedCmdStream(ctx, "sh -c "+shellQuote(composeShellScript(workDir, args)), nil, onChunk)
+	out, err := t.runComposeScriptSSH(ctx, workDir, args, onChunk)
 	outStr := strings.TrimSpace(string(out))
 	if err != nil {
 		var exitErr *ssh.ExitError
@@ -1052,7 +1238,7 @@ func (t *SSHTransport) ExecComposeProjectWithOptions(ctx context.Context, workDi
 	var outputs []string
 	runSub := func(subArgs ...string) (string, error) {
 		args := append(append([]string(nil), baseFlags...), subArgs...)
-		out, err := t.runPrivilegedCmdStream(ctx, "sh -c "+shellQuote(composeShellScript(workDir, args)), nil, onChunk)
+		out, err := t.runComposeScriptSSH(ctx, workDir, args, onChunk)
 		if err != nil {
 			return strings.TrimSpace(string(out)), fmt.Errorf("remote docker compose: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
@@ -1161,17 +1347,30 @@ func (t *SSHTransport) ExecComposeDown(ctx context.Context, workDir string, conf
 		downArgs = append(downArgs, "-v")
 	}
 	// 若宿主机目录已不存在，不强制 cd 失败，回退直接在任意目录按 -p projectName 执行
-	script := composeShellScript(workDir, downArgs)
-	if workDir != "" {
-		fallbackScript := composeShellScript("", append([]string{"-p", projectName, "down", "--remove-orphans"}, func() []string {
+	buildDownScript := func(sudoPrefix string) string {
+		script := composeShellScriptWithSudo(workDir, downArgs, sudoPrefix)
+		if workDir != "" {
+			fallbackArgs := []string{"-p", projectName, "down", "--remove-orphans"}
 			if removeVolumes {
-				return []string{"-v"}
+				fallbackArgs = append(fallbackArgs, "-v")
 			}
-			return nil
-		}()...))
-		script = fmt.Sprintf("if [ -d %s ]; then %s; else %s; fi", shellQuote(workDir), script, fallbackScript)
+			fallbackScript := composeShellScriptWithSudo("", fallbackArgs, sudoPrefix)
+			script = fmt.Sprintf("if [ -d %s ]; then %s; else %s; fi", shellQuote(workDir), script, fallbackScript)
+		}
+		return script
 	}
-	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(script), nil)
+	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(buildDownScript("")), nil)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrTransportClosed) && isShellPermissionDenied(err, out) {
+		sOut, sErr := t.runSessionStream(ctx, "sh -c "+shellQuote(buildDownScript("sudo -n ")), nil, 0, true, nil)
+		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
+			out, err = sOut, sErr
+		} else if t.canUseSudoPassword() && (t.mode == ModeSudoPassStdio || isSudoPasswordRequired(sErr, sOut)) {
+			pOut, pErr := t.runSessionStream(ctx, "sh -c "+shellQuote(buildDownScript("sudo -k -S -p '' ")), sudoStdin(t.cfg.Secret, nil), 0, true, nil)
+			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
+				out, err = pOut, pErr
+			}
+		}
+	}
 	if err != nil {
 		return strings.TrimSpace(string(out)), fmt.Errorf("remote docker compose down: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -1331,14 +1530,14 @@ func (t *SSHTransport) runReadOnlyCmd(ctx context.Context, baseCmd string, limit
 		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
 			return sOut, sErr
 		}
-		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+		if t.canUseSudoPassword() && isSudoPasswordRequired(sErr, sOut) {
 			pOut, pErr := t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
 			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
 				return pOut, pErr
 			}
 		}
 		return nil, err
-	case t.mode == ModeSudoPassStdio && t.cfg.Secret != "":
+	case t.mode == ModeSudoPassStdio && t.canUseSudoPassword():
 		pOut, pErr := t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
 		if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
 			return pOut, pErr
@@ -1349,7 +1548,7 @@ func (t *SSHTransport) runReadOnlyCmd(ctx context.Context, baseCmd string, limit
 		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
 			return sOut, sErr
 		}
-		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+		if t.canUseSudoPassword() && isSudoPasswordRequired(sErr, sOut) {
 			pOut, pErr := t.runSession(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, nil), limit, false)
 			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
 				return pOut, pErr
@@ -1370,9 +1569,17 @@ func isSudoPasswordRequired(err error, out []byte) bool {
 	if err != nil {
 		s += " " + strings.ToLower(err.Error())
 	}
+	if strings.Contains(s, "not in the sudoers") ||
+		strings.Contains(s, "is not allowed to execute") ||
+		strings.Contains(s, "may not run sudo") ||
+		strings.Contains(s, "sudo: not found") ||
+		strings.Contains(s, "sudo: command not found") ||
+		strings.Contains(s, "no new privileges") {
+		return false
+	}
 	return strings.Contains(s, "password is required") ||
 		strings.Contains(s, "a password is required") ||
-		strings.Contains(s, "sudo:") ||
+		strings.Contains(s, "terminal is required to read the password") ||
 		strings.Contains(s, "需要密码")
 }
 
@@ -1405,7 +1612,7 @@ func (t *SSHTransport) runPrivilegedCmdStream(ctx context.Context, baseCmd strin
 		if sErr == nil || ctx.Err() != nil || errors.Is(sErr, ErrTransportClosed) || !isSudoEscalationFailure(sErr, sOut) {
 			return sOut, sErr
 		}
-		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+		if t.canUseSudoPassword() && isSudoPasswordRequired(sErr, sOut) {
 			pOut, pErr := t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, onChunk)
 			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
 				return pOut, pErr
@@ -1413,8 +1620,8 @@ func (t *SSHTransport) runPrivilegedCmdStream(ctx context.Context, baseCmd strin
 		}
 		return t.runSessionStream(ctx, baseCmd, newPlain(), 0, true, onChunk)
 	}
-	if t.mode == ModeSudoPassStdio && t.cfg.Secret != "" {
-		if len(payload) > 0 {
+	if t.mode == ModeSudoPassStdio && t.canUseSudoPassword() {
+		if payload != nil {
 			sOut, sErr := t.runSessionStream(ctx, "sudo -n "+baseCmd, newPlain(), 0, true, onChunk)
 			if sErr == nil {
 				return sOut, nil
@@ -1435,7 +1642,7 @@ func (t *SSHTransport) runPrivilegedCmdStream(ctx context.Context, baseCmd strin
 		if sErr == nil || !isSudoEscalationFailure(sErr, sOut) {
 			return sOut, sErr
 		}
-		if t.cfg.AuthType != "key" && t.cfg.Secret != "" && isSudoPasswordRequired(sErr, sOut) {
+		if t.canUseSudoPassword() && isSudoPasswordRequired(sErr, sOut) {
 			pOut, pErr := t.runSessionStream(ctx, "sudo -k -S -p '' "+baseCmd, sudoStdin(t.cfg.Secret, payload), 0, true, onChunk)
 			if pErr == nil || !isSudoEscalationFailure(pErr, pOut) {
 				return pOut, pErr

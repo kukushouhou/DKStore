@@ -513,12 +513,19 @@ type MirrorProbeCandidate struct {
 	Tag      string
 }
 
+// MirrorBasicAuth 描述单个加速镜像站的可选认证凭据。
+type MirrorBasicAuth struct {
+	Username string
+	Password string
+}
+
 // MirrorProbeRequest 描述对一组加速镜像网址执行连通与真实镜像拉取验证的输入参数。
 type MirrorProbeRequest struct {
 	Source         string
 	URLs           []string
 	Candidates     []MirrorProbeCandidate
 	HasSpecificApp bool
+	MirrorAuths    map[string]MirrorBasicAuth
 }
 
 // MirrorTestItem 表示单个加速镜像网址在目标设备上的测速与镜像拉取验证结果。

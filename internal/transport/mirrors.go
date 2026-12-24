@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,7 @@ type HostDaemonConfigState struct {
 	DefaultJSONExists bool
 	HasOpenWrtUCI     bool
 	OpenWrtUCIBytes   []byte
+	CmdlineOK         bool
 }
 
 // ApplyDaemonMirrorPlan 描述一次对宿主机 Docker 镜像源配置的原子写入与热重载计划。
@@ -119,11 +121,36 @@ func buildInspectDaemonConfigScript(hostRoot string) string {
 	return fmt.Sprintf(`LC_ALL=C; PATH="$PATH:/usr/local/bin:/usr/sbin:/sbin:/bin:/usr/bin"
 HOST_ROOT=%s
 %s
+check_path_access() {
+  target="$1"
+  if [ -e "$target" ]; then
+    if [ ! -r "$target" ]; then
+      echo "permission denied: $target" >&2
+      exit 13
+    fi
+    return 0
+  fi
+  d=$(dirname -- "$target")
+  while [ ! -e "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+    d=$(dirname -- "$d")
+  done
+  if [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
+    echo "permission denied: $d" >&2
+    exit 13
+  fi
+  return 1
+}
+
 pids=$(find_dockerd_pids)
 first_pid=""
 for p in $pids; do first_pid="$p"; break; done
 cfg=""
+cmdline_ok=0
+if [ "$(id -u)" = "0" ]; then
+  cmdline_ok=1
+fi
 if [ -n "$first_pid" ] && [ -r "/proc/$first_pid/cmdline" ]; then
+  cmdline_ok=1
   prev=""
   while IFS= read -r arg; do
     if [ "$prev" = "--config-file" ]; then
@@ -150,22 +177,16 @@ esac
 
 real_active="${HOST_ROOT}${active_path}"
 active_exists=0
-if [ -e "$real_active" ]; then
-  if [ ! -r "$real_active" ]; then
-    echo "permission denied: $active_path" >&2
-    exit 13
-  fi
+if check_path_access "$real_active"; then
   active_exists=1
 fi
 
 real_def="${HOST_ROOT}/etc/docker/daemon.json"
 def_exists=0
-if [ "$active_path" != "/etc/docker/daemon.json" ] && [ -e "$real_def" ]; then
-  if [ ! -r "$real_def" ]; then
-    echo "permission denied: /etc/docker/daemon.json" >&2
-    exit 13
+if [ "$active_path" != "/etc/docker/daemon.json" ]; then
+  if check_path_access "$real_def"; then
+    def_exists=1
   fi
-  def_exists=1
 fi
 
 real_uci="${HOST_ROOT}/etc/config/dockerd"
@@ -178,7 +199,7 @@ if [ -f "$real_uci" ]; then
   uci_exists=1
 fi
 
-printf '%s\t%%s\t%%d\t%%d\t%%d\n' "$active_path" "$active_exists" "$def_exists" "$uci_exists"
+printf '%s\t%%s\t%%d\t%%d\t%%d\t%%d\n' "$active_path" "$active_exists" "$def_exists" "$uci_exists" "$cmdline_ok"
 if [ "$active_exists" = "1" ]; then
   printf '%s\n'
   cat -- "$real_active"
@@ -215,7 +236,7 @@ func extractMarkedBlock(s, beginMarker, endMarker string) []byte {
 
 func parseInspectDaemonConfigOutput(raw string) (*HostDaemonConfigState, error) {
 	norm := strings.ReplaceAll(raw, "\r\n", "\n")
-	st := &HostDaemonConfigState{ActiveConfigPath: "/etc/docker/daemon.json"}
+	st := &HostDaemonConfigState{ActiveConfigPath: "/etc/docker/daemon.json", CmdlineOK: true}
 	gotMeta := false
 	for _, line := range strings.Split(norm, "\n") {
 		if strings.HasPrefix(line, markerInspectMeta+"\t") {
@@ -228,6 +249,9 @@ func parseInspectDaemonConfigOutput(raw string) (*HostDaemonConfigState, error) 
 				st.Exists = parts[2] == "1"
 				st.DefaultJSONExists = parts[3] == "1"
 				st.HasOpenWrtUCI = parts[4] == "1"
+				if len(parts) >= 6 {
+					st.CmdlineOK = parts[5] == "1"
+				}
 			}
 			break
 		}
@@ -260,7 +284,7 @@ func appendAtomicHeredocWrite(sb *strings.Builder, hostRoot, posixPath string, c
 	if !strings.HasSuffix(text, "\n") {
 		text += "\n"
 	}
-	sb.WriteString(fmt.Sprintf("cat <<'%s' > %s\n%s%s\n", heredocApplyContent, shellQuote(tmpPath), text, heredocApplyContent))
+	sb.WriteString(fmt.Sprintf("{ cat <<'%s' > %s\n%s%s\n} || { rm -f -- %s; exit 1; }\n", heredocApplyContent, shellQuote(tmpPath), text, heredocApplyContent, shellQuote(tmpPath)))
 	sb.WriteString(fmt.Sprintf("mv -f -- %s %s || { rm -f -- %s; exit 1; }\n", shellQuote(tmpPath), shellQuote(fullPath), shellQuote(tmpPath)))
 }
 
@@ -409,8 +433,20 @@ func demuxDockerLogs(r io.Reader) (stdout, stderr []byte) {
 	var outBuf, errBuf bytes.Buffer
 	var hdr [8]byte
 	for {
-		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		n, err := io.ReadFull(r, hdr[:])
+		if err != nil {
 			if outBuf.Len() == 0 && errBuf.Len() == 0 {
+				if n > 0 {
+					outBuf.Write(hdr[:n])
+				}
+				rest, _ := io.ReadAll(io.LimitReader(r, 256<<10))
+				outBuf.Write(rest)
+			}
+			break
+		}
+		if (hdr[0] != 0 && hdr[0] != 1 && hdr[0] != 2) || hdr[1] != 0 || hdr[2] != 0 || hdr[3] != 0 {
+			if outBuf.Len() == 0 && errBuf.Len() == 0 {
+				outBuf.Write(hdr[:])
 				rest, _ := io.ReadAll(io.LimitReader(r, 256<<10))
 				outBuf.Write(rest)
 			}
@@ -424,16 +460,51 @@ func demuxDockerLogs(r io.Reader) (stdout, stderr []byte) {
 			break
 		}
 		chunk := make([]byte, sz)
-		if _, err := io.ReadFull(r, chunk); err != nil {
-			break
+		cn, cerr := io.ReadFull(r, chunk)
+		if cn > 0 {
+			if hdr[0] == 2 {
+				errBuf.Write(chunk[:cn])
+			} else {
+				outBuf.Write(chunk[:cn])
+			}
 		}
-		if hdr[0] == 2 {
-			errBuf.Write(chunk)
-		} else {
-			outBuf.Write(chunk)
+		if cerr != nil {
+			break
 		}
 	}
 	return outBuf.Bytes(), errBuf.Bytes()
+}
+
+func (l *LocalTransport) cleanupStaleDaemonConfigHelpers(ctx context.Context) {
+	cCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	filters := url.QueryEscape(`{"label":["dkstore.helper=daemon-config"]}`)
+	resp, err := l.RequestDocker(cCtx, http.MethodGet, "/containers/json?all=1&filters="+filters, nil, nil)
+	if err != nil || resp == nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var list []struct {
+		ID    string `json:"Id"`
+		State string `json:"State"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&list) != nil {
+		return
+	}
+	for _, c := range list {
+		st := strings.ToLower(strings.TrimSpace(c.State))
+		if st == "running" {
+			continue
+		}
+		if cid := strings.TrimSpace(c.ID); cid != "" {
+			if dResp, dErr := l.RequestDocker(cCtx, http.MethodDelete, "/containers/"+url.PathEscape(cid)+"?force=1&v=1", nil, nil); dErr == nil && dResp != nil {
+				_ = dResp.Body.Close()
+			}
+		}
+	}
 }
 
 func (l *LocalTransport) runContainerHostScript(ctx context.Context, script string) ([]byte, error) {
@@ -441,12 +512,15 @@ func (l *LocalTransport) runContainerHostScript(ctx context.Context, script stri
 	if err != nil {
 		return nil, err
 	}
+	l.cleanupStaleDaemonConfigHelpers(ctx)
 	createSpec := map[string]any{
 		"Image":      img,
 		"User":       "0:0",
+		"Labels":     map[string]string{"dkstore.helper": "daemon-config"},
 		"Entrypoint": []string{"/bin/sh", "-c"},
 		"Cmd":        []string{script},
 		"HostConfig": map[string]any{
+			"Privileged":  true,
 			"PidMode":     "host",
 			"NetworkMode": "none",
 			"Binds":       []string{"/:/host_root"},
@@ -498,13 +572,27 @@ func (l *LocalTransport) runContainerHostScript(ctx context.Context, script stri
 	}
 	wBody, _ := io.ReadAll(io.LimitReader(wResp.Body, 16<<10))
 	_ = wResp.Body.Close()
+	if wResp.StatusCode < 200 || wResp.StatusCode >= 300 {
+		return nil, fmt.Errorf("wait host config helper failed (HTTP %d): %s", wResp.StatusCode, strings.TrimSpace(string(wBody)))
+	}
 	var waitRes struct {
 		StatusCode int `json:"StatusCode"`
 	}
-	_ = json.Unmarshal(wBody, &waitRes)
+	if err := json.Unmarshal(wBody, &waitRes); err != nil {
+		return nil, fmt.Errorf("invalid wait helper response: %w", err)
+	}
 
 	var stdout, stderr []byte
-	if lResp, lErr := l.RequestDocker(ctx, http.MethodGet, "/containers/"+url.PathEscape(cid)+"/logs?stdout=1&stderr=1", nil, nil); lErr == nil && lResp != nil {
+	lResp, lErr := l.RequestDocker(ctx, http.MethodGet, "/containers/"+url.PathEscape(cid)+"/logs?stdout=1&stderr=1", nil, nil)
+	if lErr != nil {
+		return nil, fmt.Errorf("read host config helper logs failed: %w", lErr)
+	}
+	if lResp != nil {
+		if lResp.StatusCode < 200 || lResp.StatusCode >= 300 {
+			errBody, _ := io.ReadAll(io.LimitReader(lResp.Body, 16<<10))
+			_ = lResp.Body.Close()
+			return nil, fmt.Errorf("read host config helper logs failed (HTTP %d): %s", lResp.StatusCode, strings.TrimSpace(string(errBody)))
+		}
 		stdout, stderr = demuxDockerLogs(lResp.Body)
 		_ = lResp.Body.Close()
 	}
@@ -532,6 +620,9 @@ func (l *LocalTransport) InspectDockerDaemonConfig(ctx context.Context) (*HostDa
 		}
 		return parseInspectDaemonConfigOutput(string(out))
 	}
+	if runtime.GOOS == "windows" {
+		return nil, fmt.Errorf("local daemon.json inspection via shell is not supported on native Windows")
+	}
 	cmd := exec.CommandContext(ictx, "sh", "-c", buildInspectDaemonConfigScript(""))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -547,6 +638,9 @@ func (l *LocalTransport) ApplyDockerDaemonConfig(ctx context.Context, plan Apply
 	if isRunningInsideContainer() {
 		_, err := l.runContainerHostScript(actx, buildApplyDaemonConfigScript("/host_root", plan))
 		return err
+	}
+	if runtime.GOOS == "windows" {
+		return fmt.Errorf("local daemon.json modification via shell is not supported on native Windows")
 	}
 	cmd := exec.CommandContext(actx, "sh", "-c", buildApplyDaemonConfigScript("", plan))
 	out, err := cmd.CombinedOutput()
@@ -570,8 +664,11 @@ func (t *SSHTransport) InspectDockerDaemonConfig(ctx context.Context) (*HostDaem
 		if e != nil {
 			return true
 		}
-		_, pErr := parseInspectDaemonConfigOutput(s)
-		return pErr != nil
+		st, pErr := parseInspectDaemonConfigOutput(s)
+		if pErr != nil {
+			return true
+		}
+		return !st.CmdlineOK
 	})
 	if err != nil {
 		return nil, err
@@ -606,6 +703,9 @@ func (l *LocalTransport) ReloadDockerDaemon(ctx context.Context) error {
 			return fmt.Errorf("reload docker daemon: %w", err)
 		}
 		return nil
+	}
+	if runtime.GOOS == "windows" {
+		return fmt.Errorf("reload docker daemon via shell is not supported on native Windows")
 	}
 	cmd := exec.CommandContext(rctx, "sh", "-c", buildReloadDockerScript(""))
 	out, err := cmd.CombinedOutput()
@@ -650,18 +750,41 @@ func (t *SSHTransport) ProbeMirrorURLFromHost(ctx context.Context, mirrorURL str
 		return false, 0, err.Error()
 	}
 	targetV2 := clean + "/v2/"
-	// 自动加载目标主机 docker.service 配置的 HTTP_PROXY / HTTPS_PROXY / NO_PROXY，确保与 dockerd 真实拉取链路一致
+	// 在 Go 侧安全解析远端 docker.service 代理配置，避免在远端 shell 中执行 eval 引发注入风险
+	var envExports []string
+	eCtx, eCancel := context.WithTimeout(ctx, 3*time.Second)
+	envOut, eErr := t.runSession(
+		eCtx,
+		`sh -c 'if command -v systemctl >/dev/null 2>&1; then systemctl show -p Environment docker 2>/dev/null; fi'`,
+		nil,
+		16<<10,
+		true,
+	)
+	eCancel()
+	if eErr == nil && len(envOut) > 0 {
+		hp, hsp, np := parseDockerSystemdProxyEnv(string(envOut))
+		if hp != "" {
+			envExports = append(envExports, "HTTP_PROXY="+shellQuote(hp), "http_proxy="+shellQuote(hp))
+		}
+		if hsp != "" {
+			envExports = append(envExports, "HTTPS_PROXY="+shellQuote(hsp), "https_proxy="+shellQuote(hsp))
+		}
+		if np != "" {
+			envExports = append(envExports, "NO_PROXY="+shellQuote(np), "no_proxy="+shellQuote(np))
+		}
+	}
+	envPrefix := ""
+	if len(envExports) > 0 {
+		envPrefix = "export " + strings.Join(envExports, " ") + "; "
+	}
 	script := fmt.Sprintf(
-		`PATH="$PATH:/usr/local/bin:/usr/bin:/bin"; `+
-			`if command -v systemctl >/dev/null 2>&1; then `+
-			`  eval "$(systemctl show -p Environment docker 2>/dev/null | sed 's/^Environment=//')" 2>/dev/null || true; `+
-			`  export HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; `+
-			`fi; `+
+		`PATH="$PATH:/usr/local/bin:/usr/bin:/bin"; %s`+
 			`if command -v curl >/dev/null 2>&1; then `+
 			`  curl -sS -k -D - -o /dev/null -w '\n__DK_PROBE__:%s' --connect-timeout 5 --max-time 7 %s 2>&1; `+
 			`else `+
 			`  echo '__DK_NO_CURL__'; `+
 			`fi`,
+		envPrefix,
 		"%{http_code}:%{time_total}",
 		shellQuote(targetV2),
 	)
@@ -731,6 +854,37 @@ func parseCurlMirrorProbeOutput(raw string, runErr error, wallElapsed time.Durat
 	return false, 0, errLine
 }
 
+// stripAuthOnCrossHostRedirect 在跨 Host 重定向（含同主域不同子域名，如镜像站重定向到对象存储 CDN）时剥离 Authorization 头，避免 S3/OSS/MinIO 返回 HTTP 400。
+func stripAuthOnCrossHostRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after 10 redirects")
+	}
+	if len(via) > 0 && req.URL != nil && via[len(via)-1].URL != nil {
+		if !strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) {
+			req.Header.Del("Authorization")
+		}
+	}
+	return nil
+}
+
+func withCrossHostRedirectAuthStrip(base *http.Client) *http.Client {
+	if base == nil {
+		return nil
+	}
+	cp := *base
+	origCheck := base.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := stripAuthOnCrossHostRedirect(req, via); err != nil {
+			return err
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		return nil
+	}
+	return &cp
+}
+
 // DefaultMirrorHTTPClient 返回带默认超时与代理环境的 HTTP 客户端。
 func DefaultMirrorHTTPClient() (*http.Client, func()) {
 	tr := &http.Transport{
@@ -738,8 +892,9 @@ func DefaultMirrorHTTPClient() (*http.Client, func()) {
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
 	hc := &http.Client{
-		Timeout:   8 * time.Second,
-		Transport: tr,
+		Timeout:       8 * time.Second,
+		Transport:     tr,
+		CheckRedirect: stripAuthOnCrossHostRedirect,
 	}
 	return hc, tr.CloseIdleConnections
 }
@@ -750,6 +905,7 @@ func (l *LocalTransport) NewHostHTTPClient(_ context.Context) (*http.Client, fun
 }
 
 // NewHostHTTPClient 在远端 SSH 主机模式下构造经由远端主机发起 TCP 连接（并继承远端 docker.service 代理配置）的 HTTP 客户端。
+// 若远端 SSH 禁止端口转发，直接返回远端转发错误，不悄悄回退到本机网络混用远端代理。
 func (t *SSHTransport) NewHostHTTPClient(ctx context.Context) (*http.Client, func()) {
 	if err := t.ensureClient(ctx); err != nil {
 		return DefaultMirrorHTTPClient()
@@ -773,21 +929,17 @@ func (t *SSHTransport) NewHostHTTPClient(ctx context.Context) (*http.Client, fun
 		httpProxy, httpsProxy, noProxy = parseDockerSystemdProxyEnv(string(out))
 	}
 
-	localDialer := &net.Dialer{Timeout: 6 * time.Second}
 	tr := &http.Transport{
 		Proxy:           buildCustomProxyFunc(httpProxy, httpsProxy, noProxy),
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			conn, dErr := cli.DialContext(dctx, network, addr)
-			if dErr != nil && strings.Contains(strings.ToLower(dErr.Error()), "prohibited") {
-				return localDialer.DialContext(dctx, network, addr)
-			}
-			return conn, dErr
+			return cli.DialContext(dctx, network, addr)
 		},
 	}
 	hc := &http.Client{
-		Timeout:   9 * time.Second,
-		Transport: tr,
+		Timeout:       9 * time.Second,
+		Transport:     tr,
+		CheckRedirect: stripAuthOnCrossHostRedirect,
 	}
 	return hc, tr.CloseIdleConnections
 }
@@ -914,6 +1066,19 @@ func ProbeMirrorPullWithClient(
 	cand platform.MirrorProbeCandidate,
 	hasSpecificApp bool,
 ) platform.MirrorTestItem {
+	return ProbeMirrorPullWithClientAuth(ctx, hc, mirrorURL, source, cand, hasSpecificApp, nil)
+}
+
+// ProbeMirrorPullWithClientAuth 支持携带可选加速站凭据执行完整连通、鉴权换票、镜像清单与镜像层首字节验证。
+func ProbeMirrorPullWithClientAuth(
+	ctx context.Context,
+	hc *http.Client,
+	mirrorURL string,
+	source string,
+	cand platform.MirrorProbeCandidate,
+	hasSpecificApp bool,
+	auth *platform.MirrorBasicAuth,
+) platform.MirrorTestItem {
 	clean := strings.TrimRight(strings.TrimSpace(mirrorURL), "/")
 	if clean == "" {
 		return platform.MirrorTestItem{URL: mirrorURL, OK: false, Status: "dead", Error: "invalid url"}
@@ -922,6 +1087,8 @@ func ProbeMirrorPullWithClient(
 		var cleanup func()
 		hc, cleanup = DefaultMirrorHTTPClient()
 		defer cleanup()
+	} else {
+		hc = withCrossHostRedirectAuthStrip(hc)
 	}
 
 	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -987,9 +1154,10 @@ func ProbeMirrorPullWithClient(
 	}
 	manifestURL := fmt.Sprintf("%s/v2/%s/manifests/%s%s", clean, repoPath, url.PathEscape(tag), nsSuffix)
 
-	// 2. 请求目标镜像清单（若 401 Bearer 则按挑战头自动换取匿名拉取令牌）
+	// 2. 请求目标镜像清单（若 401 Bearer 则按挑战头换取拉取令牌；若 401 Basic 且有凭据则使用 Basic Auth）
 	bearerToken := ""
-	mResp, mBody, mErr := doRegistryGET(pctx, hc, manifestURL, ociManifestAcceptHeader, "", 512<<10)
+	useBasicAuth := false
+	mResp, mBody, mErr := doRegistryGET(pctx, hc, manifestURL, ociManifestAcceptHeader, "", nil, 512<<10)
 	if mErr != nil {
 		return platform.MirrorTestItem{
 			URL:         clean,
@@ -1004,64 +1172,82 @@ func ProbeMirrorPullWithClient(
 		if wwwAuth == "" {
 			wwwAuth = v2Resp.Header.Get("Www-Authenticate")
 		}
-		tok, tStatus, tErr := fetchAnonymousBearerToken(pctx, hc, wwwAuth, repoPath)
-		if tErr != nil {
-			st := "dead"
-			if tStatus == http.StatusUnauthorized || tStatus == http.StatusForbidden || tStatus == http.StatusTooManyRequests {
-				st = "restricted"
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(wwwAuth)), "basic") && auth != nil && (auth.Username != "" || auth.Password != "") {
+			useBasicAuth = true
+			mResp, mBody, mErr = doRegistryGET(pctx, hc, manifestURL, ociManifestAcceptHeader, "", auth, 512<<10)
+			if mErr != nil {
+				return platform.MirrorTestItem{
+					URL:         clean,
+					OK:          false,
+					Status:      "dead",
+					TestedImage: testedImg,
+					Error:       mErr.Error(),
+				}
 			}
-			return platform.MirrorTestItem{
-				URL:         clean,
-				OK:          false,
-				Status:      st,
-				HTTPStatus:  tStatus,
-				TestedImage: testedImg,
-				Error:       tErr.Error(),
+		} else {
+			tok, tStatus, tErr := fetchBearerToken(pctx, hc, clean, wwwAuth, repoPath, auth)
+			if tErr != nil {
+				st := "dead"
+				if tStatus == http.StatusUnauthorized || tStatus == http.StatusForbidden || tStatus == http.StatusTooManyRequests {
+					st = "restricted"
+				}
+				return platform.MirrorTestItem{
+					URL:         clean,
+					OK:          false,
+					Status:      st,
+					HTTPStatus:  tStatus,
+					TestedImage: testedImg,
+					Error:       tErr.Error(),
+				}
 			}
-		}
-		bearerToken = tok
-		mResp, mBody, mErr = doRegistryGET(pctx, hc, manifestURL, ociManifestAcceptHeader, bearerToken, 512<<10)
-		if mErr != nil {
-			return platform.MirrorTestItem{
-				URL:         clean,
-				OK:          false,
-				Status:      "dead",
-				TestedImage: testedImg,
-				Error:       mErr.Error(),
+			bearerToken = tok
+			mResp, mBody, mErr = doRegistryGET(pctx, hc, manifestURL, ociManifestAcceptHeader, bearerToken, nil, 512<<10)
+			if mErr != nil {
+				return platform.MirrorTestItem{
+					URL:         clean,
+					OK:          false,
+					Status:      "dead",
+					TestedImage: testedImg,
+					Error:       mErr.Error(),
+				}
 			}
 		}
 	}
 
-	switch mResp.StatusCode {
-	case http.StatusOK:
-		// 继续解析清单并验证镜像层首字节
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusUnavailableForLegalReasons:
-		return platform.MirrorTestItem{
-			URL:         clean,
-			OK:          false,
-			Status:      "restricted",
-			HTTPStatus:  mResp.StatusCode,
-			TestedImage: testedImg,
-			Error:       fmt.Sprintf("HTTP %d", mResp.StatusCode),
+	classifyHTTPFail := func(code int) platform.MirrorTestItem {
+		switch code {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusUnavailableForLegalReasons:
+			return platform.MirrorTestItem{
+				URL:         clean,
+				OK:          false,
+				Status:      "restricted",
+				HTTPStatus:  code,
+				TestedImage: testedImg,
+				Error:       fmt.Sprintf("HTTP %d", code),
+			}
+		case http.StatusNotFound:
+			return platform.MirrorTestItem{
+				URL:         clean,
+				OK:          false,
+				Status:      "not_found",
+				HTTPStatus:  http.StatusNotFound,
+				TestedImage: testedImg,
+				Error:       "HTTP 404",
+			}
+		default:
+			return platform.MirrorTestItem{
+				URL:         clean,
+				OK:          false,
+				Status:      "dead",
+				HTTPStatus:  code,
+				TestedImage: testedImg,
+				Error:       fmt.Sprintf("HTTP %d", code),
+			}
 		}
-	case http.StatusNotFound:
-		return platform.MirrorTestItem{
-			URL:         clean,
-			OK:          false,
-			Status:      "not_found",
-			HTTPStatus:  http.StatusNotFound,
-			TestedImage: testedImg,
-			Error:       "HTTP 404",
-		}
-	default:
-		return platform.MirrorTestItem{
-			URL:         clean,
-			OK:          false,
-			Status:      "dead",
-			HTTPStatus:  mResp.StatusCode,
-			TestedImage: testedImg,
-			Error:       fmt.Sprintf("HTTP %d", mResp.StatusCode),
-		}
+	}
+
+	if mResp.StatusCode != http.StatusOK {
+		return classifyHTTPFail(mResp.StatusCode)
 	}
 
 	layerDigest, subManifestDigest, validMf := extractProbeManifestDigests(mBody)
@@ -1074,68 +1260,73 @@ func ProbeMirrorPullWithClient(
 			Error:       "invalid manifest payload",
 		}
 	}
+	var reqBasicAuth *platform.MirrorBasicAuth
+	if useBasicAuth {
+		reqBasicAuth = auth
+	}
 	if layerDigest == "" && subManifestDigest != "" {
 		subURL := fmt.Sprintf("%s/v2/%s/manifests/%s%s", clean, repoPath, url.PathEscape(subManifestDigest), nsSuffix)
-		subResp, subBody, subErr := doRegistryGET(pctx, hc, subURL, ociManifestAcceptHeader, bearerToken, 512<<10)
-		if subErr == nil && subResp.StatusCode == http.StatusOK {
-			layerDigest, _, _ = extractProbeManifestDigests(subBody)
+		subResp, subBody, subErr := doRegistryGET(pctx, hc, subURL, ociManifestAcceptHeader, bearerToken, reqBasicAuth, 512<<10)
+		if subErr != nil {
+			return platform.MirrorTestItem{
+				URL:         clean,
+				OK:          false,
+				Status:      "dead",
+				TestedImage: testedImg,
+				Error:       subErr.Error(),
+			}
 		}
+		if subResp.StatusCode != http.StatusOK {
+			return classifyHTTPFail(subResp.StatusCode)
+		}
+		subLayer, _, subValid := extractProbeManifestDigests(subBody)
+		if !subValid {
+			return platform.MirrorTestItem{
+				URL:         clean,
+				OK:          false,
+				Status:      "dead",
+				TestedImage: testedImg,
+				Error:       "invalid sub-manifest payload",
+			}
+		}
+		layerDigest = subLayer
 	}
 
 	// 3. 试读镜像层首字节（Range: bytes=0-0，仅 1 字节流量，验证层存储与 CDN 重定向是否畅通）
 	if layerDigest != "" {
 		blobURL := fmt.Sprintf("%s/v2/%s/blobs/%s%s", clean, repoPath, url.PathEscape(layerDigest), nsSuffix)
 		bReq, bErr := http.NewRequestWithContext(pctx, http.MethodGet, blobURL, nil)
-		if bErr == nil {
-			bReq.Header.Set("Range", "bytes=0-0")
-			if bearerToken != "" {
-				bReq.Header.Set("Authorization", "Bearer "+bearerToken)
+		if bErr != nil {
+			return platform.MirrorTestItem{
+				URL:         clean,
+				OK:          false,
+				Status:      "dead",
+				TestedImage: testedImg,
+				Error:       bErr.Error(),
 			}
-			bResp, dErr := hc.Do(bReq)
-			if dErr != nil {
-				return platform.MirrorTestItem{
-					URL:         clean,
-					OK:          false,
-					Status:      "dead",
-					TestedImage: testedImg,
-					Error:       dErr.Error(),
-				}
+		}
+		bReq.Header.Set("Range", "bytes=0-0")
+		if bearerToken != "" {
+			bReq.Header.Set("Authorization", "Bearer "+bearerToken)
+		} else if reqBasicAuth != nil {
+			bReq.SetBasicAuth(reqBasicAuth.Username, reqBasicAuth.Password)
+		}
+		bResp, dErr := hc.Do(bReq)
+		if dErr != nil {
+			return platform.MirrorTestItem{
+				URL:         clean,
+				OK:          false,
+				Status:      "dead",
+				TestedImage: testedImg,
+				Error:       dErr.Error(),
 			}
-			var one [1]byte
-			_, _ = io.ReadFull(bResp.Body, one[:])
-			_ = bResp.Body.Close()
+		}
+		var one [1]byte
+		_, _ = io.ReadFull(bResp.Body, one[:])
+		_ = bResp.Body.Close()
 
-			switch bResp.StatusCode {
-			case http.StatusOK, http.StatusPartialContent:
-				// 首字节验证通过
-			case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusUnavailableForLegalReasons:
-				return platform.MirrorTestItem{
-					URL:         clean,
-					OK:          false,
-					Status:      "restricted",
-					HTTPStatus:  bResp.StatusCode,
-					TestedImage: testedImg,
-					Error:       fmt.Sprintf("HTTP %d", bResp.StatusCode),
-				}
-			case http.StatusNotFound:
-				return platform.MirrorTestItem{
-					URL:         clean,
-					OK:          false,
-					Status:      "not_found",
-					HTTPStatus:  http.StatusNotFound,
-					TestedImage: testedImg,
-					Error:       "HTTP 404",
-				}
-			default:
-				return platform.MirrorTestItem{
-					URL:         clean,
-					OK:          false,
-					Status:      "dead",
-					HTTPStatus:  bResp.StatusCode,
-					TestedImage: testedImg,
-					Error:       fmt.Sprintf("HTTP %d", bResp.StatusCode),
-				}
-			}
+		if bResp.StatusCode != http.StatusOK && bResp.StatusCode != http.StatusPartialContent {
+			return classifyHTTPFail(bResp.StatusCode)
 		}
 	}
 
@@ -1152,7 +1343,7 @@ func ProbeMirrorPullWithClient(
 	}
 }
 
-func doRegistryGET(ctx context.Context, hc *http.Client, rawURL, acceptHdr, bearerToken string, maxBytes int64) (*http.Response, []byte, error) {
+func doRegistryGET(ctx context.Context, hc *http.Client, rawURL, acceptHdr, bearerToken string, basicAuth *platform.MirrorBasicAuth, maxBytes int64) (*http.Response, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, nil, err
@@ -1162,6 +1353,8 @@ func doRegistryGET(ctx context.Context, hc *http.Client, rawURL, acceptHdr, bear
 	}
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	} else if basicAuth != nil && (basicAuth.Username != "" || basicAuth.Password != "") {
+		req.SetBasicAuth(basicAuth.Username, basicAuth.Password)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -1172,7 +1365,7 @@ func doRegistryGET(ctx context.Context, hc *http.Client, rawURL, acceptHdr, bear
 	return resp, body, nil
 }
 
-func fetchAnonymousBearerToken(ctx context.Context, hc *http.Client, wwwAuth, repoPath string) (string, int, error) {
+func fetchBearerToken(ctx context.Context, hc *http.Client, mirrorBaseURL, wwwAuth, repoPath string, auth *platform.MirrorBasicAuth) (string, int, error) {
 	trimmed := strings.TrimSpace(wwwAuth)
 	if len(trimmed) < 7 || !strings.EqualFold(trimmed[:7], "bearer ") {
 		return "", http.StatusUnauthorized, fmt.Errorf("HTTP 401")
@@ -1186,6 +1379,12 @@ func fetchAnonymousBearerToken(ctx context.Context, hc *http.Client, wwwAuth, re
 	if err != nil {
 		return "", 0, err
 	}
+	// 兼容相对路径 realm（如 /token 或 /v2/token）
+	if !u.IsAbs() {
+		if baseU, bErr := url.Parse(strings.TrimRight(mirrorBaseURL, "/") + "/"); bErr == nil {
+			u = baseU.ResolveReference(u)
+		}
+	}
 	q := u.Query()
 	if svc := strings.TrimSpace(params["service"]); svc != "" {
 		q.Set("service", svc)
@@ -1197,7 +1396,7 @@ func fetchAnonymousBearerToken(ctx context.Context, hc *http.Client, wwwAuth, re
 	q.Set("scope", scope)
 	u.RawQuery = q.Encode()
 
-	resp, body, err := doRegistryGET(ctx, hc, u.String(), "application/json", "", 64<<10)
+	resp, body, err := doRegistryGET(ctx, hc, u.String(), "application/json", "", auth, 64<<10)
 	if err != nil {
 		return "", 0, err
 	}

@@ -18,12 +18,12 @@ import (
 var SafeDirNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
 // IsSafeDirSegment 校验单个目录名片段是否安全且兼容各平台 Docker Compose 路径解析。
+// 不做 TrimSpace，防止含前导/尾随空白或换行符的目录名被放行。
 func IsSafeDirSegment(name string) bool {
-	s := strings.TrimSpace(name)
-	if s == "" || s == "." || s == ".." {
+	if name == "" || name == "." || name == ".." {
 		return false
 	}
-	return SafeDirNameRe.MatchString(s)
+	return SafeDirNameRe.MatchString(name)
 }
 
 // FileAccessState 描述目标配置文件及其所在目录在目标主机上的存在性与读写权限。
@@ -70,10 +70,16 @@ type HostFileWriteTransport interface {
 
 const MaxUploadFileBytes = 32 << 20 // 32 MiB
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func isSensitiveFileBaseName(base string) bool {
-	switch strings.ToLower(strings.TrimSpace(base)) {
-	case "secret.key", "dkstore.db", "dkstore.db-wal", "dkstore.db-shm",
-		"dkstore", "dkstore.exe",
+	// 剥离末尾点号与空格，防止 Windows 规范化绕过敏感文件拦截（如 secret.key. / dkstore.db ）
+	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(base)), ". ")
+	switch norm {
+	case "secret.key", "dkstore.db", "dkstore.db-wal", "dkstore.db-shm", "dkstore.db-journal",
+		"dkstore", "dkstore.exe", "dkstore.prev",
 		"authorized_keys", "authorized_keys2", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 		"passwd", "shadow", "gshadow", "sudoers", "master.passwd":
 		return true
@@ -82,7 +88,7 @@ func isSensitiveFileBaseName(base string) bool {
 }
 
 func isSensitiveFullWritePath(slashPath string) bool {
-	low := strings.ToLower(strings.TrimSpace(slashPath))
+	low := strings.TrimRight(strings.ToLower(strings.TrimSpace(slashPath)), ". ")
 	if strings.HasSuffix(low, "/bin/state.json") || strings.HasSuffix(low, "/.dkstore-override") {
 		return true
 	}
@@ -91,7 +97,7 @@ func isSensitiveFullWritePath(slashPath string) bool {
 
 func hasForbiddenSegment(slashPath string) bool {
 	for _, seg := range strings.Split(slashPath, "/") {
-		if strings.EqualFold(seg, ".ssh") {
+		if strings.EqualFold(strings.TrimRight(seg, ". "), ".ssh") {
 			return true
 		}
 	}
@@ -105,14 +111,15 @@ func ValidateFullWriteFilePath(raw string) (string, error) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
 	normSlash := strings.ReplaceAll(trimmed, "\\", "/")
-	if len(normSlash) >= 3 && normSlash[1] == ':' && normSlash[2] == '/' {
+	if len(normSlash) >= 3 && isASCIIAlpha(normSlash[0]) && normSlash[1] == ':' && normSlash[2] == '/' {
 		dirPart := path.Dir(normSlash[2:])
 		cleanDir, err := validateFullCreateDirPath(normSlash[:2] + dirPart)
 		if err != nil {
 			return "", err
 		}
 		base := path.Base(normSlash)
-		if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "\r\n\t:*?\"<>|") || isSensitiveFileBaseName(base) || hasForbiddenSegment(cleanDir+"/"+base) || isSensitiveFullWritePath(cleanDir+"/"+base) {
+		if base == "" || base == "." || base == ".." || strings.HasSuffix(base, ".") || strings.HasSuffix(base, " ") ||
+			strings.ContainsAny(base, "\r\n\t:*?\"<>|") || isSensitiveFileBaseName(base) || hasForbiddenSegment(cleanDir+"/"+base) || isSensitiveFullWritePath(cleanDir+"/"+base) {
 			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 		}
 		return cleanDir + "/" + base, nil
@@ -186,7 +193,7 @@ func validateFullCreateDirPath(raw string) (string, error) {
 	}
 	// 兼容本机 Windows 盘符绝对路径（开发/测试环境）
 	normSlash := strings.ReplaceAll(trimmed, "\\", "/")
-	if len(normSlash) >= 3 && normSlash[1] == ':' && normSlash[2] == '/' {
+	if len(normSlash) >= 3 && isASCIIAlpha(normSlash[0]) && normSlash[1] == ':' && normSlash[2] == '/' {
 		cleanWin := normSlash[:2] + path.Clean(normSlash[2:])
 		if cleanWin == normSlash[:2]+"/" || hasForbiddenSegment(cleanWin[2:]) {
 			return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
@@ -198,7 +205,7 @@ func validateFullCreateDirPath(raw string) (string, error) {
 			}
 		}
 		for _, seg := range strings.Split(strings.TrimPrefix(cleanWin[2:], "/"), "/") {
-			if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "\r\n\t:*?\"<>|") {
+			if seg == "" || seg == "." || seg == ".." || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") || strings.ContainsAny(seg, "\r\n\t:*?\"<>|") {
 				return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 			}
 		}
@@ -390,6 +397,10 @@ func (l *LocalTransport) WriteFileWithPerm(_ context.Context, filePath string, d
 		perm = 0o644
 	}
 	native := filepath.FromSlash(clean)
+	var origStat os.FileInfo
+	if st, sErr := os.Stat(native); sErr == nil {
+		origStat = st
+	}
 	if err := os.MkdirAll(filepath.Dir(native), 0o755); err != nil {
 		return err
 	}
@@ -399,6 +410,7 @@ func (l *LocalTransport) WriteFileWithPerm(_ context.Context, filePath string, d
 		return err
 	}
 	_ = os.Chmod(tmp, perm)
+	preserveFileOwner(origStat, tmp)
 	if err := atomicRenameLocal(tmp, native); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -406,27 +418,22 @@ func (l *LocalTransport) WriteFileWithPerm(_ context.Context, filePath string, d
 	return nil
 }
 
+// runHostProbeWithSudoFallback 统一先普通用户探测，仅当需要提权时才尝试 sudo，遇受限 sudo 被拒平滑保留普通用户探测结果；
+// 非密码 sudo 场景或普通账号无 sudoers 权限时不盲目喂密码触发 PAM 锁号。
 func (t *SSHTransport) runHostProbeWithSudoFallback(ctx context.Context, script string, escalate func(out string, err error) bool) (string, error) {
 	cmd := "sh -c " + shellQuote(script)
-	if t.mode == ModeSudoStdio {
-		b, err := t.runSession(ctx, "sudo -n "+cmd, nil, 256*1024, false)
-		return string(b), err
-	}
-	if t.mode == ModeSudoPassStdio && t.cfg.Secret != "" {
-		b, err := t.runSession(ctx, "sudo -k -S -p '' "+cmd, sudoStdin(t.cfg.Secret, nil), 256*1024, false)
-		return string(b), err
-	}
 	b, err := t.runSession(ctx, cmd, nil, 256*1024, false)
 	out := string(b)
 	if !escalate(out, err) || ctx.Err() != nil || errors.Is(err, ErrTransportClosed) {
 		return out, err
 	}
-	if sb, sErr := t.runSession(ctx, "sudo -n "+cmd, nil, 256*1024, false); sErr == nil {
+	sb, sErr := t.runSession(ctx, "sudo -n "+cmd, nil, 256*1024, false)
+	if sErr == nil {
 		return string(sb), nil
 	}
-	if t.cfg.AuthType != "key" && t.cfg.Secret != "" {
-		if sb, sErr := t.runSession(ctx, "sudo -k -S -p '' "+cmd, sudoStdin(t.cfg.Secret, nil), 256*1024, false); sErr == nil {
-			return string(sb), nil
+	if t.canUseSudoPassword() && (t.mode == ModeSudoPassStdio || isSudoPasswordRequired(sErr, sb)) {
+		if pb, pErr := t.runSession(ctx, "sudo -k -S -p '' "+cmd, sudoStdin(t.cfg.Secret, nil), 256*1024, false); pErr == nil {
+			return string(pb), nil
 		}
 	}
 	return out, err
@@ -616,18 +623,29 @@ func (t *SSHTransport) CheckDirectories(ctx context.Context, paths []string) ([]
 
 	var sb strings.Builder
 	for i, cp := range cleaned {
-		fmt.Fprintf(&sb, "if [ -e %s ]; then printf '%d\\t1\\n'; else printf '%d\\t0\\n'; fi\n", shellQuote(cp), i, i)
+		fmt.Fprintf(&sb,
+			"p=%s\nif [ -e \"$p\" ]; then printf '%d\\t1\\t1\\n'; else d=$(dirname -- \"$p\"); while [ ! -e \"$d\" ] && [ \"$d\" != \"/\" ] && [ \"$d\" != \".\" ]; do d=$(dirname -- \"$d\"); done; if [ -d \"$d\" ] && [ -r \"$d\" ] && [ -x \"$d\" ]; then printf '%d\\t0\\t1\\n'; else printf '%d\\t0\\t0\\n'; fi; fi\n",
+			shellQuote(cp), i, i, i,
+		)
 	}
-	parseOut := func(raw string) (map[int]bool, bool) {
-		res := make(map[int]bool, len(cleaned))
+	type dirCheckItem struct {
+		exists  bool
+		certain bool
+	}
+	parseOut := func(raw string) (map[int]dirCheckItem, bool) {
+		res := make(map[int]dirCheckItem, len(cleaned))
 		for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-			idxStr, valStr, ok := strings.Cut(strings.TrimSpace(line), "\t")
-			if !ok {
+			parts := strings.Split(strings.TrimSpace(line), "\t")
+			if len(parts) < 2 {
 				continue
 			}
 			var idx int
-			if _, sErr := fmt.Sscanf(idxStr, "%d", &idx); sErr == nil {
-				res[idx] = valStr == "1"
+			if _, sErr := fmt.Sscanf(parts[0], "%d", &idx); sErr == nil {
+				certain := true
+				if len(parts) >= 3 {
+					certain = parts[2] == "1"
+				}
+				res[idx] = dirCheckItem{exists: parts[1] == "1", certain: certain}
 			}
 		}
 		return res, len(res) == len(cleaned)
@@ -641,8 +659,9 @@ func (t *SSHTransport) CheckDirectories(ctx context.Context, paths []string) ([]
 		if !ok {
 			return true
 		}
-		for _, exists := range m {
-			if !exists {
+		// 仅当存在最近父目录不可读/不可遍历（certain=false）时才需要尝试 sudo 探测
+		for _, item := range m {
+			if !item.exists && !item.certain {
 				return true
 			}
 		}
@@ -656,7 +675,7 @@ func (t *SSHTransport) CheckDirectories(ctx context.Context, paths []string) ([]
 	for i, orig := range origs {
 		out[i] = DirExistState{
 			Path:   orig,
-			Exists: m[i],
+			Exists: m[i].exists,
 		}
 	}
 	return out, nil
@@ -700,17 +719,29 @@ func (t *SSHTransport) WriteFileWithPerm(ctx context.Context, filePath string, d
 	dir := path.Dir(clean)
 	tmp := randomAtomicTmpPath(clean)
 	modeOctal := fmt.Sprintf("%04o", perm.Perm())
+	// 1. 不在 chmod 权限参数后使用 `--`（OpenWrt musl BusyBox 将 `--` 当文件名报 ENOENT）；
+	// 2. 写前 cp -p 保留已有文件属主；
+	// 3. 0 字节写入使用 `: > tmp` 且 payload=nil，防止 NOPASSWD 主机把 sudo 密码写入目标文件。
+	writeStep := fmt.Sprintf("cat > %s", shellQuote(tmp))
+	var payload []byte = data
+	if len(data) == 0 {
+		writeStep = fmt.Sprintf(": > %s", shellQuote(tmp))
+		payload = nil
+	}
 	script := fmt.Sprintf(
-		"mkdir -p -- %s && umask 077 && { cat > %s && chmod %s -- %s && mv -f -- %s %s || { rm -f -- %s; exit 1; }; }",
+		"mkdir -p -- %s && umask 077 && { { cp -p -- %s %s 2>/dev/null && chmod u+w %s 2>/dev/null || :; } && %s && chmod %s %s && mv -f -- %s %s || { rm -f -- %s; exit 1; }; }",
 		shellQuote(dir),
+		shellQuote(clean),
 		shellQuote(tmp),
+		shellQuote(tmp),
+		writeStep,
 		modeOctal,
 		shellQuote(tmp),
 		shellQuote(tmp),
 		shellQuote(clean),
 		shellQuote(tmp),
 	)
-	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(script), data)
+	out, err := t.runPrivilegedCmd(ctx, "sh -c "+shellQuote(script), payload)
 	if err != nil {
 		if msg := strings.TrimSpace(string(out)); msg != "" {
 			return fmt.Errorf("%w (%s)", err, msg)

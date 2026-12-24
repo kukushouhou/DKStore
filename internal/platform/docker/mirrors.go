@@ -592,9 +592,22 @@ func RunMirrorProbeBatch(ctx context.Context, hc *http.Client, req platform.Mirr
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
+			var mirrorAuth *platform.MirrorBasicAuth
+			if len(req.MirrorAuths) > 0 {
+				if a, ok := req.MirrorAuths[targetURL]; ok {
+					cp := a
+					mirrorAuth = &cp
+				} else if u, uErr := url.Parse(targetURL); uErr == nil && u.Host != "" {
+					if a, ok := req.MirrorAuths[strings.ToLower(u.Host)]; ok {
+						cp := a
+						mirrorAuth = &cp
+					}
+				}
+			}
+
 			var lastItem platform.MirrorTestItem
 			for cIdx, cand := range candidates {
-				lastItem = transport.ProbeMirrorPullWithClient(ctx, hc, targetURL, source, cand, req.HasSpecificApp)
+				lastItem = transport.ProbeMirrorPullWithClientAuth(ctx, hc, targetURL, source, cand, req.HasSpecificApp, mirrorAuth)
 				// 仅当存在多个自动候选镜像且当前返回 404（可能旧标签已下架）时，自动顺延测试下一个候选镜像
 				if lastItem.Status == "not_found" && cIdx+1 < len(candidates) {
 					continue
