@@ -484,17 +484,28 @@ type dsmWorkloadSnapshot struct {
 	standalone []dsmStandaloneWithDetail
 }
 
-// fetchDSMWorkloadSnapshot 并发（上限 6 路）拉取 DSM 所有项目详情及未纳入项目的独立容器详情，避免逐个串行 HTTP 往返拖慢目录浏览与删除预览。
+// fetchDSMWorkloadSnapshot 并发（上限 6 路）拉取 DSM 所有项目详情及未纳入项目的独立容器详情（非严格模式，仅供只读列表展示回退）。
 func (a *Adapter) fetchDSMWorkloadSnapshot(ctx context.Context) dsmWorkloadSnapshot {
+	snap, _ := a.fetchDSMWorkloadSnapshotStrict(ctx)
+	return snap
+}
+
+// fetchDSMWorkloadSnapshotStrict 严格并发拉取 DSM 全部项目与独立容器详情；任一列表或详情接口出错立即返回错误（失败关闭，供破坏性删除与冲突预检使用）。
+func (a *Adapter) fetchDSMWorkloadSnapshotStrict(ctx context.Context) (dsmWorkloadSnapshot, error) {
 	var snap dsmWorkloadSnapshot
 	if a.dsmCli == nil {
-		return snap
+		return snap, i18n.NewHostError("dsm.not_configured", nil)
 	}
 	const maxConcurrency = 6
 
 	handledContainers := make(map[string]bool)
-	if projs, err := a.dsmCli.ListProjects(ctx); err == nil && len(projs) > 0 {
+	projs, err := a.dsmCli.ListProjects(ctx)
+	if err != nil {
+		return snap, err
+	}
+	if len(projs) > 0 {
 		results := make([]dsmProjectWithDetail, len(projs))
+		errs := make([]error, len(projs))
 		sem := make(chan struct{}, maxConcurrency)
 		var wg sync.WaitGroup
 		for idx, p := range projs {
@@ -504,12 +515,20 @@ func (a *Adapter) fetchDSMWorkloadSnapshot(ctx context.Context) dsmWorkloadSnaps
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				if det, gErr := a.dsmCli.GetProject(ctx, pid); gErr == nil && det != nil {
-					results[i].detail = det
+				det, gErr := a.dsmCli.GetProject(ctx, pid)
+				if gErr != nil {
+					errs[i] = gErr
+					return
 				}
+				results[i].detail = det
 			}(idx, p.ID)
 		}
 		wg.Wait()
+		for _, e := range errs {
+			if e != nil {
+				return snap, e
+			}
+		}
 		snap.projects = results
 		for _, r := range results {
 			if r.detail == nil {
@@ -523,7 +542,11 @@ func (a *Adapter) fetchDSMWorkloadSnapshot(ctx context.Context) dsmWorkloadSnaps
 		}
 	}
 
-	if list, err := a.dsmCli.ListContainers(ctx); err == nil && len(list) > 0 {
+	list, err := a.dsmCli.ListContainers(ctx)
+	if err != nil {
+		return snap, err
+	}
+	if len(list) > 0 {
 		var pending []dsmContainerListItem
 		for _, c := range list {
 			cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
@@ -534,6 +557,7 @@ func (a *Adapter) fetchDSMWorkloadSnapshot(ctx context.Context) dsmWorkloadSnaps
 		}
 		if len(pending) > 0 {
 			results := make([]dsmStandaloneWithDetail, len(pending))
+			errs := make([]error, len(pending))
 			sem := make(chan struct{}, maxConcurrency)
 			var wg sync.WaitGroup
 			for idx, c := range pending {
@@ -544,18 +568,31 @@ func (a *Adapter) fetchDSMWorkloadSnapshot(ctx context.Context) dsmWorkloadSnaps
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					if prof, det, dErr := a.dsmCli.GetContainerDetails(ctx, name); dErr == nil {
-						results[i].profile = prof
-						results[i].details = det
-						results[i].hasDet = true
+					prof, det, dErr := a.dsmCli.GetContainerDetails(ctx, name)
+					if dErr != nil {
+						var de *DSMError
+						// 仅跳过列表与详情探测间隙刚消失的 1301 容器，其余错误失败关闭
+						if errors.As(dErr, &de) && de.Code == 1301 {
+							return
+						}
+						errs[i] = dErr
+						return
 					}
+					results[i].profile = prof
+					results[i].details = det
+					results[i].hasDet = true
 				}(idx, cn)
 			}
 			wg.Wait()
+			for _, e := range errs {
+				if e != nil {
+					return snap, e
+				}
+			}
 			snap.standalone = results
 		}
 	}
-	return snap
+	return snap, nil
 }
 
 func (a *Adapter) collectDSMKnownNamedVolumes(ctx context.Context) []string {
@@ -847,7 +884,11 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 
 	var entries []platform.ComposeDirEntry
 	if len(dirs) > 0 {
-		occupants := a.collectDSMDirOccupants(ctx, shares)
+		snap, snapErr := a.fetchDSMWorkloadSnapshotStrict(ctx)
+		var occupants []dsmDirOccupant
+		if snapErr == nil {
+			occupants = a.collectDSMDirOccupantsFromSnapshot(shares, snap)
+		}
 		entries = make([]platform.ComposeDirEntry, len(dirs))
 		var probeSharePaths []string
 		probeIdxByShareDir := make(map[string]int)
@@ -856,7 +897,8 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 			subShare := path.Join(sp, d)
 			owner, st := matchDSMDirOccupant(subReal, occupants, nil)
 			prot := isDSMSharedFolderRoot(subShare) || platform.IsProtectedHostPath(subReal)
-			canDel := !prot && owner == ""
+			// 快照查询失败时失败关闭，禁止将任何目录标记为可删除
+			canDel := snapErr == nil && !prot && owner == ""
 			entries[i] = platform.ComposeDirEntry{
 				Name:       d,
 				InUseBy:    owner,
@@ -955,7 +997,10 @@ func (a *Adapter) checkDSMComposeSaveDirViaFileStation(
 	}
 
 	sameActiveProject := false
-	snap := a.fetchDSMWorkloadSnapshot(ctx)
+	snap, snapErr := a.fetchDSMWorkloadSnapshotStrict(ctx)
+	if snapErr != nil {
+		return nil, snapErr
+	}
 	occupants := a.collectDSMDirOccupantsFromSnapshot(shares, snap)
 	owner, state := matchDSMDirOccupant(rp, occupants, func(oc dsmDirOccupant) bool {
 		if project == nil {
@@ -1104,7 +1149,10 @@ func (a *Adapter) CleanHostResidualDir(ctx context.Context, dirPath string, volu
 		return nil, i18n.NewEngineError(i18n.MsgCleanDirProtected)
 	}
 
-	snap := a.fetchDSMWorkloadSnapshot(ctx)
+	snap, snapErr := a.fetchDSMWorkloadSnapshotStrict(ctx)
+	if snapErr != nil {
+		return nil, snapErr
+	}
 	occupants := a.collectDSMDirOccupantsFromSnapshot(shares, snap)
 	if owner, _ := matchDSMDirOccupant(normDir, occupants, nil); owner != "" {
 		return nil, i18n.NewEngineError(i18n.MsgCleanDirInUse, owner)
@@ -1212,18 +1260,23 @@ func (a *Adapter) CreateComposeProject(
 		return nil, i18n.NewEngineError(i18n.MsgCreateMissingPath)
 	}
 
-	if projs, err := a.dsmCli.ListProjects(ctx); err == nil {
-		for _, p := range projs {
-			if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
-				return nil, &platform.UpdateError{
-					Code:    "external_conflict",
-					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
-				}
+	projs, lErr := a.dsmCli.ListProjects(ctx)
+	if lErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(lErr)}
+	}
+	for _, p := range projs {
+		if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
 			}
 		}
 	}
-	if chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, "", nil, realPath, ""); cErr == nil && chk != nil &&
-		(chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
+	chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, "", nil, realPath, "")
+	if cErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(cErr)}
+	}
+	if chk != nil && (chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
 		return nil, &platform.UpdateError{
 			Code:    "external_conflict",
 			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
@@ -1249,9 +1302,15 @@ func (a *Adapter) CreateComposeProject(
 			Percent:    1,
 			LogChunk:   "Cleaning residual files and orphan volumes before clean install...\r\n",
 		})
-		shares, _ := a.dsmCli.listSharedFolders(ctx)
+		shares, shErr := a.dsmCli.listSharedFolders(ctx)
+		if shErr != nil {
+			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
+		}
 		if len(req.CleanVolumeNames) > 0 {
-			refs := a.collectDSMExternalMountRefs(ctx, shares, "", "", nil)
+			refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", nil)
+			if refErr != nil {
+				return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(refErr)}
+			}
 			volItems := make([]platform.DeleteFileItem, 0, len(req.CleanVolumeNames))
 			seenV := make(map[string]bool, len(req.CleanVolumeNames))
 			for _, rawV := range req.CleanVolumeNames {
@@ -1375,13 +1434,36 @@ func (a *Adapter) CreateComposeProject(
 	if !req.StartAfter {
 		_ = a.dsmCli.StopProject(ctx, projectID)
 	}
+
+	det, gErr := a.dsmCli.GetProject(ctx, projectID)
+	if gErr != nil || det == nil || len(det.Containers) == 0 {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		_ = a.dsmCli.CleanAndDeleteProject(rctx, projectID)
+		a.rollbackDSMProjectEnv(rctx, envBackup)
+		cancel()
+		a.invalidateProjectCache()
+		if gErr != nil {
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(gErr)}
+		}
+		return nil, &platform.UpdateError{
+			Code: "recreate_failed",
+			Message: bi(
+				"群晖项目构建完成后未检测到任何容器实例，已自动回滚清理空项目",
+				"No containers were created after DSM project build; rolled back the empty project",
+			),
+		}
+	}
 	a.invalidateProjectCache()
 
-	var firstCID, firstImgID, firstState string
-	if det, gErr := a.dsmCli.GetProject(ctx, projectID); gErr == nil && det != nil && len(det.Containers) > 0 {
-		firstCID = det.Containers[0].ID
-		firstImgID = det.Containers[0].Image
-		firstState = det.Containers[0].State.Status
+	firstCID := det.Containers[0].ID
+	firstImgID := det.Containers[0].Image
+	firstState := strings.TrimSpace(det.Containers[0].State.Status)
+	if firstState == "" {
+		if det.Containers[0].State.Running {
+			firstState = "running"
+		} else {
+			firstState = "stopped"
+		}
 	}
 
 	emit(platform.PullProgress{
@@ -1444,20 +1526,29 @@ func (a *Adapter) MigrateStandaloneToCompose(
 		}
 		envSharePath = sp
 	}
-	if projs, lErr := a.dsmCli.ListProjects(ctx); lErr == nil {
-		for _, p := range projs {
-			if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
-				return nil, &platform.UpdateError{
-					Code:    "external_conflict",
-					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
-				}
+	// 迁移既有单容器时强制禁止整目录清理残留，防止误删原单容器挂载数据
+	req.CleanResiduals = false
+	req.CleanVolumeNames = nil
+
+	projs, lErr := a.dsmCli.ListProjects(ctx)
+	if lErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(lErr)}
+	}
+	for _, p := range projs {
+		if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
 			}
 		}
 	}
 
 	cName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
-	if chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, cName, &platform.ProjectInfo{Name: cName, MigratingStandalone: true}, realPath, ""); cErr == nil && chk != nil &&
-		(chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
+	chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, cName, &platform.ProjectInfo{Name: cName, MigratingStandalone: true}, realPath, "")
+	if cErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(cErr)}
+	}
+	if chk != nil && chk.ExistKind == "other_running" {
 		return nil, &platform.UpdateError{
 			Code:    "external_conflict",
 			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),

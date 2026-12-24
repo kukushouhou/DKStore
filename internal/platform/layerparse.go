@@ -470,12 +470,30 @@ func (p *ComposeStreamParser) parseLine(rawLine string) {
 			"error response from daemon:",
 			"pull access denied",
 			"unauthorized:",
+			"401 unauthorized",
+			"403 forbidden",
+			"authentication required",
+			"no basic auth credentials",
+			"access forbidden",
+			": denied",
+			"denied:",
+			"toomanyrequests",
+			"pull rate limit",
+			"429 too many requests",
 			"manifest unknown",
 			"no matching manifest",
+			"unexpected status from head request",
+			"unexpected status code",
 			"failed to solve:",
-			"validating ",
 			"yaml: ",
 			"additional properties ",
+			"invalid reference format",
+			"invalid interpolation format",
+			"invalid mount config",
+			"refers to undefined volume",
+			"refers to undefined network",
+			"dependency failed to start:",
+			"encountered errors while bringing up the project",
 			"declared as external, but could not be found",
 			"bind source path does not exist",
 			"address already in use",
@@ -487,6 +505,23 @@ func (p *ComposeStreamParser) parseLine(rawLine string) {
 			if strings.Contains(lower, marker) {
 				p.fatalErr = clean
 				break
+			}
+		}
+		if p.fatalErr == "" && strings.HasPrefix(lower, "validating ") && strings.Contains(lower, ": ") {
+			p.fatalErr = clean
+		}
+		if p.fatalErr == "" && !strings.Contains(lower, " warning ") {
+			for _, pfx := range []string{
+				`error get "http`,
+				`error head "http`,
+				"failed to do request:",
+				"failed to copy:",
+				"rpc error: code =",
+			} {
+				if strings.Contains(lower, pfx) {
+					p.fatalErr = clean
+					break
+				}
 			}
 		}
 		if p.fatalErr == "" && ((strings.HasPrefix(lower, "network ") || strings.HasPrefix(lower, "volume ")) && strings.Contains(lower, " not found")) {

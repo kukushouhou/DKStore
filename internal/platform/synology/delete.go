@@ -142,17 +142,32 @@ func (a *Adapter) collectDSMExternalMountRefs(
 	skipProjectName string,
 	skipContainers map[string]bool,
 ) []docker.ExternalMountRef {
+	refs, _ := a.collectDSMExternalMountRefsStrict(ctx, shares, skipProjectID, skipProjectName, skipContainers)
+	return refs
+}
+
+func (a *Adapter) collectDSMExternalMountRefsStrict(
+	ctx context.Context,
+	shares []dsmShareEntry,
+	skipProjectID string,
+	skipProjectName string,
+	skipContainers map[string]bool,
+) ([]docker.ExternalMountRef, error) {
 	if a.dsmCli == nil {
-		return nil
+		return nil, i18n.NewHostError("dsm.not_configured", nil)
+	}
+	snap, err := a.fetchDSMWorkloadSnapshotStrict(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return a.collectDSMExternalMountRefsFromSnapshot(
 		ctx,
 		shares,
-		a.fetchDSMWorkloadSnapshot(ctx),
+		snap,
 		skipProjectID,
 		skipProjectName,
 		skipContainers,
-	)
+	), nil
 }
 
 func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
@@ -315,7 +330,10 @@ func (a *Adapter) inspectDSMDeletePlan(
 	if a.dsmCli == nil {
 		return nil, i18n.NewHostError("dsm.not_configured", nil)
 	}
-	shares, _ := a.dsmCli.listSharedFolders(ctx)
+	shares, err := a.dsmCli.listSharedFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
 	isProject := source == platform.SourceCompose || source == platform.SourceDSMProject || project != nil
 
 	seenImg := make(map[string]bool)
@@ -399,12 +417,14 @@ func (a *Adapter) inspectDSMDeletePlan(
 		if project != nil && strings.TrimSpace(project.Name) != "" {
 			wantName = strings.TrimSpace(project.Name)
 		}
-		if projs, lErr := a.dsmCli.ListProjects(ctx); lErr == nil {
-			for _, p := range projs {
-				if strings.EqualFold(strings.TrimSpace(p.Name), wantName) {
-					dsmProjID = strings.TrimSpace(p.ID)
-					break
-				}
+		projs, lErr := a.dsmCli.ListProjects(ctx)
+		if lErr != nil {
+			return nil, lErr
+		}
+		for _, p := range projs {
+			if strings.EqualFold(strings.TrimSpace(p.Name), wantName) {
+				dsmProjID = strings.TrimSpace(p.ID)
+				break
 			}
 		}
 	}
@@ -625,7 +645,10 @@ func (a *Adapter) inspectDSMDeletePlan(
 		for _, id := range fileOrder {
 			files = append(files, fileMap[id])
 		}
-		refs := a.collectDSMExternalMountRefs(ctx, shares, detail.ID, projName, skipContainers)
+		refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, detail.ID, projName, skipContainers)
+		if refErr != nil {
+			return nil, refErr
+		}
 		docker.ApplyMountReferenceProtection(files, refs)
 		docker.SortDeleteFileItems(files)
 
@@ -742,7 +765,10 @@ func (a *Adapter) inspectDSMDeletePlan(
 		for _, id := range fileOrder {
 			files = append(files, fileMap[id])
 		}
-		refs := a.collectDSMExternalMountRefs(ctx, shares, "", projName, skipContainers)
+		refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", projName, skipContainers)
+		if refErr != nil {
+			return nil, refErr
+		}
 		docker.ApplyMountReferenceProtection(files, refs)
 		docker.SortDeleteFileItems(files)
 		return &dsmDeletePlan{
@@ -813,7 +839,10 @@ func (a *Adapter) inspectDSMDeletePlan(
 	for _, id := range fileOrder {
 		files = append(files, fileMap[id])
 	}
-	refs := a.collectDSMExternalMountRefs(ctx, shares, "", "", map[string]bool{cName: true})
+	refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", map[string]bool{cName: true})
+	if refErr != nil {
+		return nil, refErr
+	}
 	docker.ApplyMountReferenceProtection(files, refs)
 	docker.SortDeleteFileItems(files)
 
@@ -894,7 +923,10 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 		}
 	}
 
-	shares, _ := a.dsmCli.listSharedFolders(ctx)
+	shares, shErr := a.dsmCli.listSharedFolders(ctx)
+	if shErr != nil {
+		return nil, shErr
+	}
 	removedSet := make(map[string]bool, len(req.RemovedServices))
 	for _, s := range req.RemovedServices {
 		if s = strings.TrimSpace(s); s != "" {
@@ -1106,7 +1138,11 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 			}
 		}
 	}
-	refs = append(refs, a.collectDSMExternalMountRefs(ctx, shares, "", projName, skipContainers)...)
+	extRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", projName, skipContainers)
+	if refErr != nil {
+		return nil, refErr
+	}
+	refs = append(refs, extRefs...)
 
 	files := make([]platform.DeleteFileItem, 0, len(fileOrder))
 	for _, id := range fileOrder {
@@ -1406,9 +1442,15 @@ func (a *Adapter) executeDSMServiceRemovalCleanup(
 	if a.dsmCli == nil || removalPreview == nil || len(selectedFileIDs) == 0 {
 		return
 	}
-	shares, _ := a.dsmCli.listSharedFolders(ctx)
+	shares, shErr := a.dsmCli.listSharedFolders(ctx)
+	if shErr != nil {
+		return
+	}
 	files := append([]platform.DeleteFileItem(nil), removalPreview.Files...)
-	liveRefs := a.collectDSMExternalMountRefs(ctx, shares, "", "", nil)
+	liveRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", nil)
+	if refErr != nil {
+		return
+	}
 	docker.ApplyMountReferenceProtection(files, liveRefs)
 
 	selectedSet := make(map[string]bool, len(selectedFileIDs))
@@ -1526,6 +1568,9 @@ func (c *dsmClient) streamOrCallProjectMethodWithParams(
 		parser.Flush()
 		if fatal := parser.FatalError(); fatal != "" {
 			return &dsmStreamDaemonError{Line: fatal}
+		}
+		if exitErr := detectDSMStreamNonZeroExit(string(rawBody)); exitErr != "" {
+			return &dsmStreamDaemonError{Line: exitErr}
 		}
 		return nil
 	}
@@ -1677,7 +1722,7 @@ func (c *dsmClient) cleanOrphanVolumes(ctx context.Context, preferredSharePath s
 					normEff = dirBaseProj
 				}
 				for _, dv := range declVols {
-					if dv.VolumeName != "" && dv.Key != "" {
+					if !dv.External && dv.VolumeName != "" && dv.Key != "" && dv.VolumeName == normEff+"_"+dv.Key {
 						metaByVol[dv.VolumeName] = resolvedVolMeta{proj: normEff, key: dv.Key}
 					}
 				}
@@ -1706,15 +1751,6 @@ func (c *dsmClient) cleanOrphanVolumes(ctx context.Context, preferredSharePath s
 		var proj, key string
 		if m, ok := metaByVol[vn]; ok {
 			proj, key = m.proj, m.key
-		} else if dirBaseProj != "" && strings.HasPrefix(vn, dirBaseProj+"_") && len(vn) > len(dirBaseProj)+1 {
-			proj = dirBaseProj
-			key = strings.TrimPrefix(vn, dirBaseProj+"_")
-		} else if idx := strings.IndexByte(vn, '_'); idx > 0 && idx < len(vn)-1 {
-			candProj := docker.NormalizeComposeProjectPrefix(vn[:idx])
-			if candProj == vn[:idx] {
-				proj = candProj
-				key = vn[idx+1:]
-			}
 		}
 		if proj != "" && key != "" && docker.IsValidCreateEntityName(proj) && !occupiedProj[strings.ToLower(proj)] {
 			if _, exists := byProj[proj]; !exists {
@@ -1768,16 +1804,28 @@ func (c *dsmClient) cleanOrphanVolumes(ctx context.Context, preferredSharePath s
 		if tmpID == "" {
 			return fmt.Errorf("temporary volume cleanup project created without ID")
 		}
+		cleanedOK := false
 		defer func() {
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
+			if needBuild && !cleanedOK {
+				_ = c.cleanProject(rctx, tmpID, false)
+			}
 			_ = c.deleteProject(rctx, tmpID)
 		}()
 
 		if needBuild {
-			_ = c.buildProjectWithStream(ctx, tmpID, nil)
+			if bErr := c.buildProjectWithStream(ctx, tmpID, nil); bErr != nil {
+				if det, gErr := c.GetProject(ctx, tmpID); gErr != nil || det == nil || len(det.Containers) == 0 {
+					return bErr
+				}
+			}
 		}
-		return c.cleanProject(ctx, tmpID, true)
+		if err := c.cleanProject(ctx, tmpID, true); err != nil {
+			return err
+		}
+		cleanedOK = true
+		return nil
 	}
 
 	var firstErr error

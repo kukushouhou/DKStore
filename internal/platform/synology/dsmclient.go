@@ -1281,6 +1281,7 @@ func (c *dsmClient) doBuildProjectStream(ctx context.Context, sid, projectID str
 	parser := platform.NewComposeStreamParser()
 	buf := make([]byte, 2048)
 	var headBuf bytes.Buffer
+	var rawStream bytes.Buffer
 	decidedNotJSON := false
 
 	flushHeadAsStream := func() {
@@ -1291,6 +1292,7 @@ func (c *dsmClient) doBuildProjectStream(ctx context.Context, sid, projectID str
 		if headBuf.Len() > 0 {
 			s := headBuf.String()
 			headBuf.Reset()
+			rawStream.WriteString(s)
 			parser.Feed(s)
 			if onChunk != nil {
 				onChunk(s)
@@ -1312,6 +1314,7 @@ func (c *dsmClient) doBuildProjectStream(ctx context.Context, sid, projectID str
 				}
 			} else {
 				s := string(chunkBytes)
+				rawStream.WriteString(s)
 				parser.Feed(s)
 				if onChunk != nil {
 					onChunk(s)
@@ -1346,7 +1349,43 @@ func (c *dsmClient) doBuildProjectStream(ctx context.Context, sid, projectID str
 	if fatal := parser.FatalError(); fatal != "" {
 		return &dsmStreamDaemonError{Line: fatal}
 	}
+	if exitErr := detectDSMStreamNonZeroExit(rawStream.String()); exitErr != "" {
+		return &dsmStreamDaemonError{Line: exitErr}
+	}
 	return nil
+}
+
+// detectDSMStreamNonZeroExit 检测群晖 SYNO.Docker.Project *_stream 响应尾部的 "Exit status: <N>" 非零退出码。
+func detectDSMStreamNonZeroExit(raw string) string {
+	var lastNonEmpty string
+	var nonZeroExit string
+	normalized := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		clean := strings.TrimSpace(platform.StripANSI(line))
+		if clean == "" {
+			continue
+		}
+		low := strings.ToLower(clean)
+		if strings.HasPrefix(low, "exit status:") {
+			codeStr := strings.TrimSpace(clean[len("exit status:"):])
+			if code, err := strconv.Atoi(codeStr); err == nil {
+				if code != 0 {
+					nonZeroExit = clean
+				} else {
+					nonZeroExit = ""
+				}
+				continue
+			}
+		}
+		lastNonEmpty = clean
+	}
+	if nonZeroExit == "" {
+		return ""
+	}
+	if lastNonEmpty != "" {
+		return lastNonEmpty + " (" + nonZeroExit + ")"
+	}
+	return nonZeroExit
 }
 
 // UpgradeByRepository 通过 SYNO.Docker.Image (upgrade_start + upgrade_status) 重建使用该镜像的独立容器。

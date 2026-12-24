@@ -385,7 +385,7 @@ func (a *Adapter) updateProjectService(
 		if sn == "" {
 			sn = strings.TrimPrefix(dc.Name, "/")
 		}
-		if sn != "" && (dc.State.Running || strings.EqualFold(dc.State.Status, "running")) {
+		if sn != "" && dsmDetailedIsRunning(dc) {
 			origSvcRunning[sn] = true
 		}
 	}
@@ -402,8 +402,12 @@ func (a *Adapter) updateProjectService(
 		oldImageID = req.ExpectedImageID
 	}
 	var existingEnvPath, existingEnvStr string
-	if strings.TrimSpace(detail.Path) != "" {
-		existingEnvPath, existingEnvStr = a.resolveDSMProjectEnvFileAndContent(ctx, detail.Path)
+	if strings.TrimSpace(detail.Path) != "" && strings.Contains(beforeYAML, "$") {
+		var envReadErr error
+		existingEnvPath, existingEnvStr, envReadErr = a.resolveDSMProjectEnvFileAndContentStrict(ctx, detail.Path)
+		if envReadErr != nil {
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(envReadErr)}
+		}
 	}
 	afterBytes, yamlChanged, updatedEnvBytes, envVarName, ok := docker.UpdateServiceImageOrEnv(
 		[]byte(beforeYAML),
@@ -487,7 +491,7 @@ func (a *Adapter) updateProjectService(
 			if isTarget {
 				shouldRun = wantSvcRunning
 			}
-			nowRun := dc.State.Running || strings.EqualFold(dc.State.Status, "running")
+			nowRun := dsmDetailedIsRunning(dc)
 			if !shouldRun && nowRun {
 				_ = a.dsmCli.StopContainer(ctx, cName)
 			} else if isTarget && shouldRun && !nowRun {
@@ -513,6 +517,7 @@ func (a *Adapter) updateProjectService(
 	)
 	deadline := time.Now().Add(verifyTimeout)
 	for {
+		found = nil
 		afterDetail, err := a.dsmCli.GetProject(ctx, projectID)
 		if err != nil {
 			lastReason = biErr(err)
@@ -523,14 +528,12 @@ func (a *Adapter) updateProjectService(
 				fmt.Sprintf("容器镜像未切换为新拉取的镜像（当前 %s，期望 %s）", shortID(c.Image), shortID(expectedID)),
 				fmt.Sprintf("container image did not switch to the newly pulled image (current %s, expected %s)", shortID(c.Image), shortID(expectedID)),
 			)
-		} else if c.State.Health.Status == "unhealthy" {
-			found = nil
+		} else if strings.EqualFold(strings.TrimSpace(c.State.Health.Status), "unhealthy") {
 			lastReason = bi("容器健康检查未通过（unhealthy）", "container health check failed (unhealthy)")
 			break
-		} else if wantSvcRunning && !(c.State.Running || strings.EqualFold(c.State.Status, "running")) {
-			found = nil
+		} else if wantSvcRunning && !dsmDetailedIsRunning(*c) {
 			lastReason = bi("更新后容器未处于运行状态", "container is not running after update")
-		} else if c.State.Health.Status == "starting" {
+		} else if strings.EqualFold(strings.TrimSpace(c.State.Health.Status), "starting") {
 			cc := *c
 			found = &cc
 		} else {
@@ -726,6 +729,7 @@ func (a *Adapter) upgradeStandalone(ctx context.Context, req platform.UpdateRequ
 	)
 	deadline := time.Now().Add(verifyTimeout)
 	for {
+		found = nil
 		containers, err := a.dsmCli.ListContainers(ctx)
 		if err != nil {
 			lastReason = biErr(err)
@@ -736,14 +740,12 @@ func (a *Adapter) upgradeStandalone(ctx context.Context, req platform.UpdateRequ
 				fmt.Sprintf("容器镜像 ID 未改变或与新拉取的镜像不一致（当前 %s，原 %s，期望 %s）", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 				fmt.Sprintf("container image ID did not change or does not match the pulled image (current %s, old %s, expected %s)", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 			)
-		} else if strings.EqualFold(c.State.Health.Status, "unhealthy") {
-			found = nil
+		} else if strings.EqualFold(strings.TrimSpace(c.State.Health.Status), "unhealthy") {
 			lastReason = bi("容器健康检查未通过（unhealthy）", "container health check failed (unhealthy)")
 			break
 		} else if !standaloneStateMatches(*c, wantRunning) {
-			found = nil
 			lastReason = bi("升级后容器运行状态未达到预期", "container running state does not match expected state after upgrade")
-		} else if strings.EqualFold(c.State.Health.Status, "starting") {
+		} else if strings.EqualFold(strings.TrimSpace(c.State.Health.Status), "starting") {
 			cc := *c
 			found = &cc
 		} else {
@@ -983,9 +985,10 @@ func (a *Adapter) recreateStandalone(
 	}
 
 	if err := a.dsmCli.CreateContainer(ctx, newProfile, wantRunning); err != nil {
+		// CreateContainer(is_run_instantly=true) 若创建成功但启动失败可能已留下同名半成品停止态容器，回滚前先清理同名残留再恢复原容器
 		return nil, &platform.UpdateError{
 			Code:    "recreate_failed",
-			Message: biErr(err) + restoreBackup(false),
+			Message: biErr(err) + restoreBackup(true),
 		}
 	}
 
@@ -1001,6 +1004,7 @@ func (a *Adapter) recreateStandalone(
 	)
 	deadline := time.Now().Add(verifyTimeout)
 	for {
+		found = nil
 		containers, err := a.dsmCli.ListContainers(ctx)
 		if err != nil {
 			lastReason = biErr(err)
@@ -1011,16 +1015,12 @@ func (a *Adapter) recreateStandalone(
 				fmt.Sprintf("容器镜像 ID 未切换为新镜像（当前 %s，原 %s，期望 %s）", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 				fmt.Sprintf("container image ID did not switch to the new image (current %s, old %s, expected %s)", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 			)
-		} else if !standaloneStateMatches(*c, wantRunning) {
-			lastReason = bi("重建后容器运行状态未达到预期", "container running state does not match expected state after recreate")
-		} else if strings.EqualFold(c.State.Health.Status, "unhealthy") {
-			found = nil
+		} else if strings.EqualFold(strings.TrimSpace(c.State.Health.Status), "unhealthy") {
 			lastReason = bi("容器健康检查未通过（unhealthy）", "container health check failed (unhealthy)")
 			break
 		} else if !standaloneStateMatches(*c, wantRunning) {
-			found = nil
-			lastReason = bi("升级后容器运行状态未达到预期", "container running state does not match expected state after upgrade")
-		} else if strings.EqualFold(c.State.Health.Status, "starting") {
+			lastReason = bi("重建后容器运行状态未达到预期", "container running state does not match expected state after recreate")
+		} else if strings.EqualFold(strings.TrimSpace(c.State.Health.Status), "starting") {
 			cc := *c
 			found = &cc
 		} else {
@@ -1758,14 +1758,25 @@ func extractDSMVolumes(prof map[string]any) []platform.VolumeBinding {
 	return out
 }
 
+func dsmDetailedIsRunning(c dsmContainerDetailed) bool {
+	st := strings.ToLower(strings.TrimSpace(c.State.Status))
+	if st != "" {
+		return st == "running" || st == "up" || strings.HasPrefix(st, "up ")
+	}
+	return c.State.Running
+}
+
 func standaloneStateMatches(c dsmContainerListItem, wantRunning bool) bool {
 	st := c.NormalizedState()
 	if wantRunning {
-		if c.IsRunning() {
-			return true
+		if st != "" {
+			return st == "running"
 		}
 		// 若列表项未填充任何状态字段（仅含 id/name/ImageID），视为不阻塞
-		return st == ""
+		return true
+	}
+	if st != "" {
+		return st != "running" && st != "restarting" && st != "paused"
 	}
 	return !c.IsRunning()
 }
@@ -2040,7 +2051,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	beforeYAML := detail.Content
 	beforeRunningSvcs := make(map[string]bool, len(detail.Containers))
 	for _, dc := range detail.Containers {
-		if dc.State.Running || strings.EqualFold(dc.State.Status, "running") {
+		if dsmDetailedIsRunning(dc) {
 			if sn := strings.TrimSpace(dc.Config.Labels["com.docker.compose.service"]); sn != "" {
 				beforeRunningSvcs[sn] = true
 			}
@@ -2196,7 +2207,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			for _, dc := range afterDet.Containers {
 				sn := strings.TrimSpace(dc.Config.Labels["com.docker.compose.service"])
 				cName := strings.TrimPrefix(dc.Name, "/")
-				nowRun := dc.State.Running || strings.EqualFold(dc.State.Status, "running")
+				nowRun := dsmDetailedIsRunning(dc)
 				if cName != "" && nowRun && !beforeRunningSvcs[sn] {
 					_ = a.dsmCli.StopContainer(ctx, cName)
 				}

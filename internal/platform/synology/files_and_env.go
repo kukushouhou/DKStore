@@ -45,10 +45,13 @@ func (c *dsmClient) statDSMPath(ctx context.Context, sharePath string) (exists b
 	}, &data)
 	if callErr == nil && len(data.Files) > 0 {
 		f := data.Files[0]
-		if f.Code != 0 {
+		if f.Code == 0 {
+			return true, f.IsDir, nil
+		}
+		if f.Code == 408 || f.Code == 401 {
 			return false, false, nil
 		}
-		return true, f.IsDir, nil
+		return false, false, &DSMError{API: "SYNO.FileStation.List", Method: "getinfo", Code: f.Code}
 	}
 	// 兜底：部分旧版固件或模拟测试未实现 getinfo 时，列出父目录全部条目比对文件名
 	parent := path.Dir(clean)
@@ -59,10 +62,11 @@ func (c *dsmClient) statDSMPath(ctx context.Context, sharePath string) (exists b
 			IsDir bool   `json:"isdir"`
 		} `json:"files"`
 	}
-	if lErr := c.call(ctx, "SYNO.FileStation.List", "2", "list", map[string]string{
+	lErr := c.call(ctx, "SYNO.FileStation.List", "2", "list", map[string]string{
 		"folder_path": jsonParam(parent),
 		"filetype":    `"all"`,
-	}, &listData); lErr == nil {
+	}, &listData)
+	if lErr == nil {
 		for _, item := range listData.Files {
 			if item.Name == base {
 				return true, item.IsDir, nil
@@ -70,7 +74,15 @@ func (c *dsmClient) statDSMPath(ctx context.Context, sharePath string) (exists b
 		}
 		return false, false, nil
 	}
-	return false, false, callErr
+	var de *DSMError
+	if (errors.As(lErr, &de) && (de.Code == 408 || de.Code == 401)) ||
+		(callErr != nil && errors.As(callErr, &de) && (de.Code == 408 || de.Code == 401)) {
+		return false, false, nil
+	}
+	if callErr != nil {
+		return false, false, callErr
+	}
+	return false, false, lErr
 }
 
 type redactedSIDErr struct {
@@ -182,8 +194,14 @@ func (c *dsmClient) doUploadDSMFile(ctx context.Context, sid, shareDir, fileName
 // downloadDSMFile 通过 SYNO.FileStation.Download v2 读取群晖共享路径下的单文件内容。
 func (c *dsmClient) downloadDSMFile(ctx context.Context, shareFilePath string) ([]byte, error) {
 	exists, isDir, err := c.statDSMPath(ctx, shareFilePath)
-	if err == nil && (!exists || isDir) {
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
 		return nil, os.ErrNotExist
+	}
+	if isDir {
+		return nil, fmt.Errorf("path is a directory: %s", shareFilePath)
 	}
 	sid, err := c.currentSID(ctx)
 	if err != nil {
@@ -381,8 +399,18 @@ func (c *dsmClient) deleteDSMSharePathRecursive(ctx context.Context, sharePath s
 	return err
 }
 
-// deleteDSMFile 尽力删除新建失败回滚时产生的单文件（如 .env）。
+// deleteDSMFile 尽力删除新建失败回滚时产生的单文件（如 .env）；若目标为目录或状态探测失败则拒绝递归删除（失败关闭）。
 func (c *dsmClient) deleteDSMFile(ctx context.Context, shareFilePath string) error {
+	exists, isDir, err := c.statDSMPath(ctx, shareFilePath)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	if isDir {
+		return fmt.Errorf("refusing to delete directory as single file: %s", shareFilePath)
+	}
 	return c.deleteDSMSharePathRecursive(ctx, shareFilePath)
 }
 
@@ -422,7 +450,11 @@ func (a *Adapter) ReadHostFile(ctx context.Context, filePath string) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	sp, _, ok := a.dsmCli.resolveDSMSharePath(ctx, clean)
+	shares, err := a.dsmCli.listSharedFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sp, _, ok := resolveDSMSharePathWithShares(shares, clean)
 	if !ok || sp == "/" {
 		return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
@@ -441,7 +473,11 @@ func (a *Adapter) WriteHostFile(ctx context.Context, filePath string, data []byt
 	if err != nil {
 		return err
 	}
-	sp, _, ok := a.dsmCli.resolveDSMSharePath(ctx, clean)
+	shares, err := a.dsmCli.listSharedFolders(ctx)
+	if err != nil {
+		return err
+	}
+	sp, _, ok := resolveDSMSharePathWithShares(shares, clean)
 	if !ok || sp == "/" {
 		return i18n.NewEngineError(i18n.MsgTransportInvalidPath)
 	}
@@ -453,38 +489,54 @@ func (a *Adapter) WriteHostFile(ctx context.Context, filePath string, data []byt
 	return a.dsmCli.uploadDSMFile(ctx, shareDir, fileName, data)
 }
 
-// resolveDSMProjectEnvFileAndContent 读取群晖原生项目的 .env 路径与现有内容（若用户曾指定外部自定义路径则自动跟随）。
-func (a *Adapter) resolveDSMProjectEnvFileAndContent(ctx context.Context, projectDir string) (envPath string, envContent string) {
+// resolveDSMProjectEnvFileAndContentStrict 严格读取群晖原生项目的 .env 路径与现有内容；
+// 仅当文件不存在时返回空内容与 nil 错误，遇到权限/网络/I/O 错误直接向上返回（失败关闭）。
+func (a *Adapter) resolveDSMProjectEnvFileAndContentStrict(ctx context.Context, projectDir string) (envPath string, envContent string, err error) {
 	cleanDir := strings.TrimRight(strings.TrimSpace(projectDir), "/")
 	if cleanDir == "" {
-		return "", ""
+		return "", "", nil
 	}
 	defaultEnv := cleanDir + "/.env"
-	b, err := a.ReadHostFile(ctx, defaultEnv)
-	if err != nil {
-		return defaultEnv, ""
+	b, rErr := a.ReadHostFile(ctx, defaultEnv)
+	if rErr != nil {
+		if transport.IsNotExistError(rErr) {
+			return defaultEnv, "", nil
+		}
+		return defaultEnv, "", rErr
 	}
 	text := string(b)
 	firstLine, rest, _ := strings.Cut(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	if strings.HasPrefix(firstLine, dsmEnvRefHeaderPrefix) {
 		extPath := strings.TrimSpace(strings.TrimPrefix(firstLine, dsmEnvRefHeaderPrefix))
 		if extPath != "" && extPath != defaultEnv {
-			if extBytes, eErr := a.ReadHostFile(ctx, extPath); eErr == nil {
-				return extPath, string(extBytes)
+			extBytes, eErr := a.ReadHostFile(ctx, extPath)
+			if eErr == nil {
+				return extPath, string(extBytes), nil
 			}
-			return extPath, rest
+			if transport.IsNotExistError(eErr) {
+				return extPath, rest, nil
+			}
+			return extPath, "", eErr
 		}
 	}
-	return defaultEnv, text
+	return defaultEnv, text, nil
+}
+
+// resolveDSMProjectEnvFileAndContent 读取群晖原生项目的 .env 路径与现有内容（若用户曾指定外部自定义路径则自动跟随）。
+func (a *Adapter) resolveDSMProjectEnvFileAndContent(ctx context.Context, projectDir string) (envPath string, envContent string) {
+	p, c, _ := a.resolveDSMProjectEnvFileAndContentStrict(ctx, projectDir)
+	return p, c
 }
 
 type dsmEnvBackup struct {
 	primaryPath    string
 	primaryExisted bool
 	primaryPrev    []byte
+	primaryWrote   bool
 	mirrorPath     string
 	mirrorExisted  bool
 	mirrorPrev     []byte
+	mirrorWrote    bool
 	wrote          bool
 }
 
@@ -504,6 +556,25 @@ func (a *Adapter) writeDSMProjectEnvWithBackup(ctx context.Context, projectRealD
 		return nil, err
 	}
 
+	// 归一化群晖共享路径（如 /docker/app/.env）与真实卷路径（/volume1/docker/app/.env），防止同指一物理文件时二次覆写破坏备份
+	samePhysicalEnv := targetEnv == defaultEnv
+	if !samePhysicalEnv && cleanDir != "" && a.dock == nil && a.dsmCli != nil {
+		shares, sErr := a.dsmCli.listSharedFolders(ctx)
+		if sErr != nil {
+			return nil, sErr
+		}
+		spT, rpT, okT := resolveDSMSharePathWithShares(shares, targetEnv)
+		spD, rpD, okD := resolveDSMSharePathWithShares(shares, defaultEnv)
+		if okT && okD && (spT == spD || (rpT != "" && rpT == rpD)) {
+			samePhysicalEnv = true
+			if rpD != "" {
+				targetEnv = rpD
+				defaultEnv = rpD
+			}
+		}
+	}
+
+	// 先完成全部预读备份，再执行任何磁盘写入，防止半途读取报错导致回滚误删原有 .env
 	bk := &dsmEnvBackup{primaryPath: targetEnv}
 	if prev, err := a.ReadHostFile(ctx, targetEnv); err == nil {
 		bk.primaryExisted = true
@@ -511,29 +582,34 @@ func (a *Adapter) writeDSMProjectEnvWithBackup(ctx context.Context, projectRealD
 	} else if !transport.IsNotExistError(err) {
 		return nil, err
 	}
+	needMirror := !samePhysicalEnv && cleanDir != ""
+	if needMirror {
+		if mPrev, err := a.ReadHostFile(ctx, defaultEnv); err == nil {
+			bk.mirrorExisted = true
+			bk.mirrorPrev = mPrev
+		} else if !transport.IsNotExistError(err) {
+			return nil, err
+		}
+		bk.mirrorPath = defaultEnv
+	}
+
 	// 新建时若内容为空且此前不存在任何 .env 文件，无需平白生成空文件
-	if !bk.primaryExisted && strings.TrimSpace(*envContent) == "" && targetEnv == defaultEnv {
+	if !bk.primaryExisted && strings.TrimSpace(*envContent) == "" && samePhysicalEnv {
 		return bk, nil
 	}
 	if err := a.WriteHostFile(ctx, targetEnv, []byte(*envContent), 0o600); err != nil {
 		return nil, err
 	}
+	bk.primaryWrote = true
 	bk.wrote = true
 
-	if targetEnv != defaultEnv && cleanDir != "" {
-		bk.mirrorPath = defaultEnv
-		if mPrev, err := a.ReadHostFile(ctx, defaultEnv); err == nil {
-			bk.mirrorExisted = true
-			bk.mirrorPrev = mPrev
-		} else if !transport.IsNotExistError(err) {
-			a.rollbackDSMProjectEnv(ctx, bk)
-			return nil, err
-		}
+	if needMirror {
 		mirrorData := []byte(dsmEnvRefHeaderPrefix + targetEnv + "\n" + *envContent)
 		if err := a.WriteHostFile(ctx, defaultEnv, mirrorData, 0o600); err != nil {
 			a.rollbackDSMProjectEnv(ctx, bk)
 			return nil, err
 		}
+		bk.mirrorWrote = true
 	}
 	return bk, nil
 }
@@ -542,12 +618,18 @@ func (a *Adapter) rollbackDSMProjectEnv(ctx context.Context, bk *dsmEnvBackup) {
 	if bk == nil || !bk.wrote {
 		return
 	}
-	restoreOne := func(p string, existed bool, prev []byte) {
-		if p == "" {
+	restoreOne := func(p string, wrote bool, existed bool, prev []byte) {
+		if p == "" || !wrote {
 			return
 		}
 		if existed {
 			_ = a.WriteHostFile(ctx, p, prev, 0o600)
+			return
+		}
+		if a.dock != nil {
+			if cleanTr, ok := a.tr.(transport.CleanupTransport); ok {
+				_ = cleanTr.RemoveHostPaths(ctx, []string{p})
+			}
 			return
 		}
 		if a.dsmCli != nil {
@@ -556,9 +638,9 @@ func (a *Adapter) rollbackDSMProjectEnv(ctx context.Context, bk *dsmEnvBackup) {
 			}
 		}
 	}
-	restoreOne(bk.primaryPath, bk.primaryExisted, bk.primaryPrev)
+	restoreOne(bk.primaryPath, bk.primaryWrote, bk.primaryExisted, bk.primaryPrev)
 	if bk.mirrorPath != "" {
-		restoreOne(bk.mirrorPath, bk.mirrorExisted, bk.mirrorPrev)
+		restoreOne(bk.mirrorPath, bk.mirrorWrote, bk.mirrorExisted, bk.mirrorPrev)
 	}
 }
 
