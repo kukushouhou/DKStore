@@ -325,20 +325,33 @@ export default function SettingsPage() {
           const verChanged = Boolean(beforeVersion && h.version && h.version !== beforeVersion)
           const commitChanged = Boolean(beforeCommit && h.commit && h.commit !== beforeCommit)
           let jobIdleAfterRestart = false
+          let probeFailed = false
           if (!verChanged && !commitChanged && !sawRestartDisconnectRef.current && attempt >= 2) {
             try {
               const su = await api.selfUpdateStatus(false)
-              jobIdleAfterRestart = !su.job || su.job.state !== 'restarting'
+              if (cancelled) return
+              if (su.job?.state === 'failed' || su.job?.state === 'running') {
+                setLocalJob(su.job)
+                qc.setQueryData(['selfUpdate', locale], su)
+                return
+              }
+              jobIdleAfterRestart = !su.job || su.job.state === 'succeeded'
             } catch {
               sawRestartDisconnectRef.current = true
+              probeFailed = true
             }
           }
-          if (verChanged || commitChanged || sawRestartDisconnectRef.current || jobIdleAfterRestart) {
+          if (!probeFailed && (verChanged || commitChanged || sawRestartDisconnectRef.current || jobIdleAfterRestart)) {
             try {
               const su = await api.selfUpdateStatus(false)
               if (cancelled) return
               if (hasFreshRollback(su)) {
                 setLocalJob(null)
+                qc.setQueryData(['selfUpdate', locale], su)
+                return
+              }
+              if (su.job?.state === 'failed' || su.job?.state === 'running') {
+                setLocalJob(su.job)
                 qc.setQueryData(['selfUpdate', locale], su)
                 return
               }

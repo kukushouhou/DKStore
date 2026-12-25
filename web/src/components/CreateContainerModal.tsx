@@ -2357,6 +2357,26 @@ function CreateContainerModalBody({
                             setSwitchedFromStandaloneStep4(false)
                             setEditorHasBlockers(false)
                             setEditorBlockerSummary('')
+                            const backName = (entityName.trim() || cmdCfg.name.trim()).trim()
+                            const nextBaseSig = JSON.stringify({
+                              hostId: selectedHostId,
+                              sourceKind,
+                              raw: rawSource.trim(),
+                              tag: selectedTag,
+                              mode: 'standalone',
+                            })
+                            preparedBaseSigRef.current = nextBaseSig
+                            preparedNameDirRef.current = {
+                              name: backName,
+                              dir: cleanComposeDir,
+                              cleanResiduals: false,
+                            }
+                            preparedSignatureRef.current = JSON.stringify({
+                              baseSig: nextBaseSig,
+                              name: backName,
+                              dir: cleanComposeDir,
+                              cleanResiduals: false,
+                            })
                           }}
                         >
                           {t.createContainer.switchBackStandaloneBtn}

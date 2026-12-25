@@ -125,6 +125,7 @@ export default function HostsPage() {
   const [testResult, setTestResult] = useState<HostTestResult | null>(null)
   const [generatedPubKey, setGeneratedPubKey] = useState('')
   const [saving, setSaving] = useState(false)
+  const savingSessionRef = useRef<number | null>(null)
 
   // 2FA 即时弹窗状态（仅在测试连接或保存返回 needOtp 时弹出）
   const [otpModalOpen, setOtpModalOpen] = useState(false)
@@ -402,55 +403,63 @@ export default function HostsPage() {
   }
 
   const handleSave = async (extraOtp?: string) => {
-    try {
-      await form.validateFields()
-    } catch {
-      return
-    }
     const session = modalSessionRef.current
-    const vals = sanitizeHostPayload(form.getFieldsValue(true) as HostInput)
-    if (extraOtp?.trim()) {
-      vals.dsmOtpCode = extraOtp.trim()
-    }
-    if (testResult?.deviceTokenNonce) {
-      vals.deviceTokenNonce = testResult.deviceTokenNonce
-    }
-    delete vals.hostId
-    setSaving(true)
+    if (savingSessionRef.current === session) return
+    savingSessionRef.current = session
     try {
-      if (editing) {
-        await api.updateHost(editing.id, vals)
-      } else {
-        await api.createHost(vals)
-      }
-      qc.invalidateQueries({ queryKey: ['authStatus'] })
-      qc.invalidateQueries({ queryKey: ['hosts'] })
-      qc.invalidateQueries({ queryKey: ['host-metrics'] })
-      qc.invalidateQueries({ queryKey: ['host-metrics-cached'] })
-      qc.invalidateQueries({ queryKey: ['overview'] })
-      qc.invalidateQueries({ queryKey: ['containers'] })
-      qc.invalidateQueries({ queryKey: ['containers-fast'] })
-      qc.invalidateQueries({ queryKey: ['containers-cached'] })
-      if (session !== modalSessionRef.current) return
-      setOtpModalOpen(false)
-      setOtpCode('')
-      message.success(t.hosts.saved)
-      setModalOpen(false)
-    } catch (e) {
-      if (session !== modalSessionRef.current) return
-      if (e instanceof ApiError && e.testResult) {
-        setTestResult(e.testResult)
-      }
-      if (e instanceof ApiError && (e.code === 'need_otp' || e.testResult?.needOtp)) {
-        setOtpTrigger('save')
-        setOtpCode('')
-        setOtpModalOpen(true)
+      try {
+        await form.validateFields()
+      } catch {
         return
       }
-      showApiError(e)
+      const vals = sanitizeHostPayload(form.getFieldsValue(true) as HostInput)
+      if (extraOtp?.trim()) {
+        vals.dsmOtpCode = extraOtp.trim()
+      }
+      if (testResult?.deviceTokenNonce) {
+        vals.deviceTokenNonce = testResult.deviceTokenNonce
+      }
+      delete vals.hostId
+      setSaving(true)
+      try {
+        if (editing) {
+          await api.updateHost(editing.id, vals)
+        } else {
+          await api.createHost(vals)
+        }
+        qc.invalidateQueries({ queryKey: ['authStatus'] })
+        qc.invalidateQueries({ queryKey: ['hosts'] })
+        qc.invalidateQueries({ queryKey: ['host-metrics'] })
+        qc.invalidateQueries({ queryKey: ['host-metrics-cached'] })
+        qc.invalidateQueries({ queryKey: ['overview'] })
+        qc.invalidateQueries({ queryKey: ['containers'] })
+        qc.invalidateQueries({ queryKey: ['containers-fast'] })
+        qc.invalidateQueries({ queryKey: ['containers-cached'] })
+        if (session !== modalSessionRef.current) return
+        setOtpModalOpen(false)
+        setOtpCode('')
+        message.success(t.hosts.saved)
+        setModalOpen(false)
+      } catch (e) {
+        if (session !== modalSessionRef.current) return
+        if (e instanceof ApiError && e.testResult) {
+          setTestResult(e.testResult)
+        }
+        if (e instanceof ApiError && (e.code === 'need_otp' || e.testResult?.needOtp)) {
+          setOtpTrigger('save')
+          setOtpCode('')
+          setOtpModalOpen(true)
+          return
+        }
+        showApiError(e)
+      } finally {
+        if (session === modalSessionRef.current) {
+          setSaving(false)
+        }
+      }
     } finally {
-      if (session === modalSessionRef.current) {
-        setSaving(false)
+      if (savingSessionRef.current === session) {
+        savingSessionRef.current = null
       }
     }
   }
