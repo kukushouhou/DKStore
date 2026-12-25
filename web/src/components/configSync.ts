@@ -169,6 +169,87 @@ export function resolveCheckBindPath(rawPath: string, composeBaseDir?: string): 
   return ''
 }
 
+export interface PortBindHostIpInfo {
+  family: 'any' | 'v4' | 'v6'
+  wildcard: boolean
+  norm: string
+}
+
+export function classifyPortBindHostIp(rawIp?: string): PortBindHostIpInfo {
+  const s = (rawIp ?? '').trim()
+  if (!s || s === '*') {
+    return { family: 'any', wildcard: true, norm: '' }
+  }
+  const unbracketed = s.startsWith('[') && s.endsWith(']') ? s.slice(1, -1).trim() : s
+  const low = unbracketed.toLowerCase()
+  if (low === '0.0.0.0') {
+    return { family: 'v4', wildcard: true, norm: '0.0.0.0' }
+  }
+  if (low === '::' || low === '0:0:0:0:0:0:0:0') {
+    return { family: 'v6', wildcard: true, norm: '::' }
+  }
+  if (low.includes(':')) {
+    return { family: 'v6', wildcard: false, norm: low }
+  }
+  return { family: 'v4', wildcard: false, norm: low }
+}
+
+export function portBindIpsConflict(a: PortBindHostIpInfo, b: PortBindHostIpInfo): boolean {
+  if (a.family === 'any' || b.family === 'any') return true
+  if (a.family !== b.family) return false
+  if (a.wildcard || b.wildcard) return true
+  return a.norm === b.norm
+}
+
+export function getPortBindFreqKey(
+  hostIp: string | undefined,
+  resolvedHp: string,
+  proto: string,
+): string {
+  const info = classifyPortBindHostIp(hostIp)
+  return `${info.family}:${info.norm}|${resolvedHp}/${proto.toLowerCase()}`
+}
+
+export function buildPortBindConflictMap(
+  configs: EditableServiceConfig[],
+  mode: 'yaml' | 'cmd',
+  envMap: Record<string, string>,
+): Map<string, number> {
+  const entriesByPort = new Map<string, Array<{ key: string; ip: PortBindHostIpInfo }>>()
+  for (const s of configs) {
+    const nm = normalizeNetMode(s.networkMode)
+    if (nm === 'host' || nm === 'none') continue
+    for (const p of s.ports) {
+      const rawHp = p.hostPort.trim()
+      if (!rawHp) continue
+      const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
+      if (!isValidResolvedPortSpec(hp)) continue
+      const proto = (p.protocol || 'tcp').toLowerCase()
+      const rawIp = p.hostIp?.trim() ?? ''
+      const resolvedIp = mode === 'yaml' && rawIp ? expandComposeValue(rawIp, envMap).value.trim() : rawIp
+      const ipInfo = classifyPortBindHostIp(resolvedIp)
+      const portProtoKey = `${hp}/${proto}`
+      const fullKey = getPortBindFreqKey(resolvedIp, hp, proto)
+      const list = entriesByPort.get(portProtoKey) ?? []
+      list.push({ key: fullKey, ip: ipInfo })
+      entriesByPort.set(portProtoKey, list)
+    }
+  }
+  const freq = new Map<string, number>()
+  for (const list of entriesByPort.values()) {
+    for (let i = 0; i < list.length; i++) {
+      let conflicts = 0
+      for (let j = 0; j < list.length; j++) {
+        if (portBindIpsConflict(list[i].ip, list[j].ip)) {
+          conflicts++
+        }
+      }
+      freq.set(list[i].key, Math.max(freq.get(list[i].key) ?? 0, conflicts))
+    }
+  }
+  return freq
+}
+
 export interface PortRowValidation {
   isEmpty: boolean
   hasError: boolean
@@ -208,17 +289,24 @@ export function validatePortRow(
   }
   const resolvedHp = opts.mode === 'yaml' ? expandComposeValue(rawHp, opts.envMap).value.trim() : rawHp
   const resolvedCp = opts.mode === 'yaml' ? expandComposeValue(rawCp, opts.envMap).value.trim() : rawCp
+  const rawIp = p.hostIp?.trim() ?? ''
+  const resolvedIp =
+    opts.mode === 'yaml' && rawIp ? expandComposeValue(rawIp, opts.envMap).value.trim() : rawIp
   const isUnresolved =
     opts.mode === 'yaml' && rawHp.includes('$') && !isValidResolvedPortSpec(resolvedHp)
   const isInvalidHostPort = !isUnresolved && !isValidResolvedPortSpec(resolvedHp)
   const isInvalidContainerPort = !rawCp || !isValidResolvedPortSpec(resolvedCp)
   const proto = (p.protocol || 'tcp').toLowerCase()
   const freqKey = `${resolvedHp}/${proto}`
+  const bindFreqKey = getPortBindFreqKey(resolvedIp, resolvedHp, proto)
+  const dupCount = opts.portFreq.has(bindFreqKey)
+    ? (opts.portFreq.get(bindFreqKey) ?? 0)
+    : (opts.portFreq.get(freqKey) ?? 0)
   const isDup =
     !isUnresolved &&
     !isInvalidHostPort &&
     resolvedHp !== '' &&
-    (opts.portFreq.get(freqKey) ?? 0) > 1
+    dupCount > 1
   const isSelfRunningPort = Boolean(opts.selfRunningPorts?.has(freqKey))
   const isOccupied =
     !isUnresolved &&
@@ -237,6 +325,50 @@ export function validatePortRow(
     isOccupied,
     resolvedHp,
     resolvedCp,
+  }
+}
+
+export interface DeviceRowValidation {
+  isEmpty: boolean
+  hasError: boolean
+  isInvalidHostPath: boolean
+  isInvalidContainerPath: boolean
+}
+
+export function validateDeviceRow(
+  d: ServiceDeviceItem,
+  opts: {
+    mode: 'yaml' | 'cmd'
+    envMap: Record<string, string>
+  },
+): DeviceRowValidation {
+  const hpRaw = d.hostPath.trim()
+  const cpRaw = d.containerPath.trim()
+  if (!hpRaw && !cpRaw) {
+    return {
+      isEmpty: true,
+      hasError: false,
+      isInvalidHostPath: false,
+      isInvalidContainerPath: false,
+    }
+  }
+  const resolvedHp =
+    opts.mode === 'yaml' ? expandComposeValue(hpRaw, opts.envMap).value.trim() : hpRaw
+  const resolvedCp =
+    opts.mode === 'yaml' ? expandComposeValue(cpRaw, opts.envMap).value.trim() : cpRaw
+  const isValidHp =
+    Boolean(hpRaw) &&
+    (resolvedHp.startsWith('/') ||
+      (opts.mode === 'yaml' && hpRaw.includes('$') && resolvedHp.includes('$')))
+  const isValidCp =
+    !cpRaw ||
+    resolvedCp.startsWith('/') ||
+    (opts.mode === 'yaml' && cpRaw.includes('$') && resolvedCp.includes('$'))
+  return {
+    isEmpty: false,
+    hasError: !isValidHp || !isValidCp,
+    isInvalidHostPath: !isValidHp,
+    isInvalidContainerPath: !isValidCp,
   }
 }
 
@@ -1858,7 +1990,6 @@ function syncTopLevelComposeNamedVolumes(
       }
     }
   }
-  if (usedNamedVols.length === 0) return
 
   // 查找顶层 volumes: 区块（含 volumes: {} / volumes: null / volumes: ~ 流式空映射）
   let topVolLine = -1
@@ -1889,6 +2020,7 @@ function syncTopLevelComposeNamedVolumes(
     externalVolumes?.has(nv) ? [`${pad}${nv}:`, `${pad}  external: true`] : [`${pad}${nv}:`]
 
   if (topVolLine < 0) {
+    if (usedNamedVols.length === 0) return
     while (work.length > 0 && work[work.length - 1].trim() === '') {
       work.pop()
     }
@@ -1899,12 +2031,10 @@ function syncTopLevelComposeNamedVolumes(
     return
   }
 
-  if (topVolInlineRest !== '') {
-    work[topVolLine] = 'volumes:'
-  }
-
-  const declared = new Set<string>()
+  // 清理顶层 volumes: 中已不再被任何服务引用且无自定义子属性的空声明（防止逐键编辑卷名残留垃圾空键）
+  const usedSet = new Set(usedNamedVols)
   let volKeyIndent = -1
+  const declEntries: Array<{ name: string; lineIdx: number; hasChildrenOrValue: boolean }> = []
   for (let i = topVolLine + 1; i < topVolEnd; i++) {
     const raw = work[i]
     const trimmed = raw.trim()
@@ -1915,16 +2045,62 @@ function syncTopLevelComposeNamedVolumes(
         volKeyIndent = ind
       }
       if (ind === volKeyIndent) {
-        const col = trimmed.indexOf(':')
+        const clean = stripYamlInlineComment(trimmed).trim()
+        const col = clean.indexOf(':')
         if (col > 0) {
-          declared.add(unquoteYamlScalar(trimmed.slice(0, col).trim()))
+          const name = unquoteYamlScalar(clean.slice(0, col).trim())
+          const valRest = clean.slice(col + 1).trim()
+          declEntries.push({
+            name,
+            lineIdx: i,
+            hasChildrenOrValue: valRest !== '' && valRest !== '{}' && valRest !== 'null' && valRest !== '~',
+          })
         }
+      } else if (declEntries.length > 0 && ind > volKeyIndent) {
+        declEntries[declEntries.length - 1].hasChildrenOrValue = true
       }
     }
   }
 
-  const missing = usedNamedVols.filter((nv) => !declared.has(nv))
-  if (missing.length === 0) return
+  const removeLineIndices: number[] = []
+  for (const entry of declEntries) {
+    if (!usedSet.has(entry.name) && !entry.hasChildrenOrValue) {
+      removeLineIndices.push(entry.lineIdx)
+    }
+  }
+  for (let i = removeLineIndices.length - 1; i >= 0; i--) {
+    work.splice(removeLineIndices[i], 1)
+    topVolEnd--
+  }
+
+  const remainingDeclared = new Set(
+    declEntries
+      .filter((e) => !removeLineIndices.includes(e.lineIdx))
+      .map((e) => e.name),
+  )
+
+  const missing = usedNamedVols.filter((nv) => !remainingDeclared.has(nv))
+  if (missing.length === 0) {
+    // 若顶层 volumes: 块已完全为空且之前清理了条目，则移除空 volumes: 头部
+    if (removeLineIndices.length > 0 && remainingDeclared.size === 0) {
+      let hasAnyContent = false
+      for (let i = topVolLine + 1; i < topVolEnd; i++) {
+        if (work[i].trim() !== '') {
+          hasAnyContent = true
+          break
+        }
+      }
+      if (!hasAnyContent) {
+        const delStart = topVolLine > 0 && work[topVolLine - 1].trim() === '' ? topVolLine - 1 : topVolLine
+        work.splice(delStart, topVolEnd - delStart)
+      }
+    }
+    return
+  }
+
+  if (topVolInlineRest !== '') {
+    work[topVolLine] = 'volumes:'
+  }
 
   const childPad = ' '.repeat(volKeyIndent > 0 ? volKeyIndent : 2)
   let insertPos = topVolEnd
@@ -2048,6 +2224,105 @@ export function buildComposeYamlFromConfig(
       lines.push(`      - "${escapeYamlDoubleQuoted(`${hp || cp}:${cp || hp}${permPart}`)}"`)
     }
   }
+
+  // 将 docker run 额外参数（extraFlags）尽量无损映射为标准 Compose 字段，其余未映射参数保留为显式注释
+  if (cfg.extraFlags.length > 0) {
+    const scalarMap: Record<string, string> = {
+      '--entrypoint': 'entrypoint',
+      '--shm-size': 'shm_size',
+      '--workdir': 'working_dir',
+      '-w': 'working_dir',
+      '--pid': 'pid',
+      '--ipc': 'ipc',
+      '--uts': 'uts',
+      '--cgroupns': 'cgroup',
+      '--runtime': 'runtime',
+      '--stop-signal': 'stop_signal',
+      '--stop-grace-period': 'stop_grace_period',
+      '--platform': 'platform',
+      '--pull': 'pull_policy',
+      '--domainname': 'domainname',
+      '--mac-address': 'mac_address',
+      '--memory': 'mem_limit',
+      '-m': 'mem_limit',
+      '--memory-reservation': 'mem_reservation',
+      '--cpus': 'cpus',
+      '--pids-limit': 'pids_limit',
+    }
+    const listMap: Record<string, string> = {
+      '--label': 'labels',
+      '-l': 'labels',
+      '--security-opt': 'security_opt',
+      '--tmpfs': 'tmpfs',
+      '--dns': 'dns',
+      '--dns-search': 'dns_search',
+      '--dns-opt': 'dns_opt',
+      '--cap-drop': 'cap_drop',
+      '--group-add': 'group_add',
+      '--sysctl': 'sysctls',
+      '--expose': 'expose',
+    }
+    const boolMap: Record<string, string> = {
+      '--read-only': 'read_only',
+      '--init': 'init',
+      '--stdin-open': 'stdin_open',
+      '--tty': 'tty',
+    }
+    const collectedLists = new Map<string, string[]>()
+    const unmappedFlags: string[] = []
+    let hasGpusAll = false
+
+    for (const rawFlag of cfg.extraFlags) {
+      const flagToks = tokenizeShell(rawFlag)
+      if (flagToks.length === 0) continue
+      let fName = flagToks[0]
+      let fVal = flagToks.length > 1 ? flagToks.slice(1).join(' ') : ''
+      const eqIdx = fName.indexOf('=')
+      if (eqIdx > 0) {
+        fVal = fName.slice(eqIdx + 1)
+        fName = fName.slice(0, eqIdx)
+      }
+      if (fName === '--stop-timeout' && fVal) {
+        lines.push(`    stop_grace_period: ${/^\d+$/.test(fVal) ? `${fVal}s` : formatYamlScalar(fVal)}`)
+      } else if (fName === '--gpus' && (fVal.toLowerCase() === 'all' || fVal === '')) {
+        hasGpusAll = true
+      } else if (boolMap[fName]) {
+        const boolVal = fVal ? fVal.toLowerCase() !== 'false' : true
+        if (boolVal) lines.push(`    ${boolMap[fName]}: true`)
+      } else if (scalarMap[fName] && fVal) {
+        lines.push(`    ${scalarMap[fName]}: ${formatYamlScalar(fVal)}`)
+      } else if (listMap[fName] && fVal) {
+        const composeKey = listMap[fName]
+        const arr = collectedLists.get(composeKey) ?? []
+        arr.push(fVal)
+        collectedLists.set(composeKey, arr)
+      } else {
+        unmappedFlags.push(rawFlag.trim())
+      }
+    }
+
+    for (const [composeKey, vals] of collectedLists.entries()) {
+      lines.push(`    ${composeKey}:`)
+      for (const v of vals) {
+        lines.push(`      - ${formatYamlScalar(v)}`)
+      }
+    }
+    if (hasGpusAll) {
+      lines.push(
+        '    deploy:',
+        '      resources:',
+        '        reservations:',
+        '          devices:',
+        '            - driver: nvidia',
+        '              count: all',
+        '              capabilities: [gpu]',
+      )
+    }
+    if (unmappedFlags.length > 0) {
+      lines.push(`    # docker run extra flags: ${unmappedFlags.join(' ')}`)
+    }
+  }
+
   syncTopLevelComposeNamedVolumes(lines, opts?.externalVolumes)
   return lines.join('\n') + '\n'
 }
@@ -2060,10 +2335,17 @@ function portKey(p: ServicePortItem): string {
   return `${cp}/${(p.protocol || 'tcp').toLowerCase()}`
 }
 
+export interface DiffConfigOptions {
+  mode?: 'yaml' | 'cmd'
+  origEnvMap?: Record<string, string>
+  curEnvMap?: Record<string, string>
+}
+
 export function diffServiceConfig(
   origSvc: EditableServiceConfig | undefined,
   curSvc: EditableServiceConfig,
   labels: ConfigDiffI18n,
+  opts?: DiffConfigOptions,
 ): ServiceConfigDiff {
   const out: ServiceConfigDiff = {
     runtime: [],
@@ -2075,6 +2357,11 @@ export function diffServiceConfig(
   if (!origSvc) return out
 
   const svcName = curSvc.name
+  const isYaml = opts?.mode === 'yaml'
+  const origEnvMap = opts?.origEnvMap ?? {}
+  const curEnvMap = opts?.curEnvMap ?? {}
+  const resolveVal = (raw: string, map: Record<string, string>) =>
+    isYaml && raw.includes('$') ? expandComposeValue(raw, map).value : raw
 
   const origNet = normalizeNetMode(origSvc.networkMode)
   const curNet = normalizeNetMode(curSvc.networkMode)
@@ -2128,47 +2415,72 @@ export function diffServiceConfig(
     if (!k) continue
     const oe = origSvc.envs.find((x) => x.key.trim() === k)
     if (!oe) {
-      out.envs.added.push(`${labels.diffEnvPrefix}${k}=${ce.value}`)
-    } else if (oe.value !== ce.value) {
-      out.envs.changed.push({
-        serviceName: svcName,
-        kind: 'env',
-        itemKey: k,
-        label: `${labels.diffEnvPrefix}${k}`,
-        from: ce.value || labels.emptyVal,
-        to: oe.value || labels.emptyVal,
-      })
+      out.envs.added.push(`${labels.diffEnvPrefix}${k}=${resolveVal(ce.value, curEnvMap)}`)
+    } else {
+      const curResolved = resolveVal(ce.value, curEnvMap)
+      const origResolved = resolveVal(oe.value, origEnvMap)
+      if (
+        origResolved !== curResolved ||
+        oe.value !== ce.value ||
+        Boolean(oe.passthrough) !== Boolean(ce.passthrough)
+      ) {
+        out.envs.changed.push({
+          serviceName: svcName,
+          kind: 'env',
+          itemKey: k,
+          label: `${labels.diffEnvPrefix}${k}`,
+          from: curResolved || labels.emptyVal,
+          to: origResolved || labels.emptyVal,
+        })
+      }
     }
   }
   for (const oe of origSvc.envs) {
     const k = oe.key.trim()
     if (k && !curSvc.envs.some((x) => x.key.trim() === k)) {
-      out.envs.removed.push(`${labels.diffEnvPrefix}${k}=${oe.value}`)
+      out.envs.removed.push(`${labels.diffEnvPrefix}${k}=${resolveVal(oe.value, origEnvMap)}`)
     }
   }
 
   // 端口映射
+  const fmtPortEndpoint = (p: ServicePortItem, map: Record<string, string>) => {
+    const hp = resolveVal(p.hostPort.trim(), map).trim()
+    const ip = resolveVal(p.hostIp?.trim() ?? '', map).trim()
+    return ip ? `${ip}:${hp}` : hp
+  }
   for (const cp of curSvc.ports) {
     const pk = portKey(cp)
     if (!pk) continue
     const op = origSvc.ports.find((x) => portKey(x) === pk)
     if (!op) {
-      out.ports.added.push(`${labels.diffPortPrefix}${cp.hostPort}→${cp.containerPort}`)
-    } else if (op.hostPort.trim() !== cp.hostPort.trim()) {
-      out.ports.changed.push({
-        serviceName: svcName,
-        kind: 'port',
-        itemKey: pk,
-        label: `${labels.diffPortPrefix}${cp.containerPort}`,
-        from: cp.hostPort.trim() || labels.emptyVal,
-        to: op.hostPort.trim(),
-      })
+      out.ports.added.push(
+        `${labels.diffPortPrefix}${fmtPortEndpoint(cp, curEnvMap)}→${cp.containerPort}`,
+      )
+    } else {
+      const curEnd = fmtPortEndpoint(cp, curEnvMap)
+      const origEnd = fmtPortEndpoint(op, origEnvMap)
+      if (
+        origEnd !== curEnd ||
+        op.hostPort.trim() !== cp.hostPort.trim() ||
+        (op.hostIp ?? '').trim() !== (cp.hostIp ?? '').trim()
+      ) {
+        out.ports.changed.push({
+          serviceName: svcName,
+          kind: 'port',
+          itemKey: pk,
+          label: `${labels.diffPortPrefix}${cp.containerPort}`,
+          from: curEnd || labels.emptyVal,
+          to: origEnd || labels.emptyVal,
+        })
+      }
     }
   }
   for (const op of origSvc.ports) {
     const pk = portKey(op)
     if (pk && !curSvc.ports.some((x) => portKey(x) === pk)) {
-      out.ports.removed.push(`${labels.diffPortPrefix}${op.hostPort}→${op.containerPort}`)
+      out.ports.removed.push(
+        `${labels.diffPortPrefix}${fmtPortEndpoint(op, origEnvMap)}→${op.containerPort}`,
+      )
     }
   }
 
@@ -2208,21 +2520,31 @@ export function diffServiceConfig(
   }
 
   // 硬件直通
+  const normDevPerm = (perm?: string) => (perm?.trim() || 'rwm')
   for (const cd of curSvc.devices) {
     const target = (cd.containerPath || cd.hostPath).trim()
     if (!target) continue
     const od = origSvc.devices.find((x) => (x.containerPath || x.hostPath).trim() === target)
     if (!od) {
       out.devices.added.push(`${labels.diffDevPrefix}${cd.hostPath}→${target}`)
-    } else if (od.hostPath.trim() !== cd.hostPath.trim()) {
-      out.devices.changed.push({
-        serviceName: svcName,
-        kind: 'dev',
-        itemKey: target,
-        label: `${labels.diffDevPrefix}${target}`,
-        from: cd.hostPath.trim() || labels.emptyVal,
-        to: od.hostPath.trim(),
-      })
+    } else {
+      const origPerm = normDevPerm(od.permissions)
+      const curPerm = normDevPerm(cd.permissions)
+      const permChanged = origPerm !== curPerm
+      if (od.hostPath.trim() !== cd.hostPath.trim() || permChanged) {
+        out.devices.changed.push({
+          serviceName: svcName,
+          kind: 'dev',
+          itemKey: target,
+          label: `${labels.diffDevPrefix}${target}`,
+          from: permChanged
+            ? `${cd.hostPath.trim() || labels.emptyVal}:${curPerm}`
+            : cd.hostPath.trim() || labels.emptyVal,
+          to: permChanged
+            ? `${od.hostPath.trim()}:${origPerm}`
+            : od.hostPath.trim(),
+        })
+      }
     }
   }
   for (const od of origSvc.devices) {
@@ -2239,6 +2561,7 @@ export function diffConfigLists(
   origList: EditableServiceConfig[],
   curList: EditableServiceConfig[],
   labels: ConfigDiffI18n,
+  opts?: DiffConfigOptions,
 ): ConfigDiffSummary {
   const byService: Record<string, ServiceConfigDiff> = {}
   const changed: DiffChangedItem[] = []
@@ -2250,7 +2573,7 @@ export function diffConfigLists(
     const cs = curList[i]
     const os =
       origList.find((o) => o.name === cs.name) ?? (origList.length === 1 && curList.length === 1 ? origList[0] : undefined)
-    const d = diffServiceConfig(os, cs, labels)
+    const d = diffServiceConfig(os, cs, labels, opts)
     byService[cs.name] = d
     const prefix = multi ? `[${cs.name}] ` : ''
     for (const it of [
@@ -2310,9 +2633,20 @@ export function restoreServiceChangedValues(
       const pk = portKey(cp)
       if (!pk) return cp
       const op = origSvc.ports.find((x) => portKey(x) === pk)
-      return op && op.hostPort.trim() !== cp.hostPort.trim()
-        ? { ...cp, hostPort: op.hostPort, ...(op.hostIp ? { hostIp: op.hostIp } : {}) }
-        : cp
+      if (!op) return cp
+      if (
+        op.hostPort.trim() !== cp.hostPort.trim() ||
+        (op.hostIp ?? '').trim() !== (cp.hostIp ?? '').trim()
+      ) {
+        const restored: ServicePortItem = { ...cp, hostPort: op.hostPort }
+        if (op.hostIp && op.hostIp.trim() !== '') {
+          restored.hostIp = op.hostIp
+        } else {
+          delete restored.hostIp
+        }
+        return restored
+      }
+      return cp
     })
   }
 
@@ -2334,13 +2668,72 @@ export function restoreServiceChangedValues(
       const target = (cd.containerPath || cd.hostPath).trim()
       if (!target) return cd
       const od = origSvc.devices.find((x) => (x.containerPath || x.hostPath).trim() === target)
-      return od && od.hostPath.trim() !== cd.hostPath.trim()
-        ? { ...cd, hostPath: od.hostPath }
-        : cd
+      if (!od) return cd
+      const origPerm = od.permissions?.trim() || 'rwm'
+      const curPerm = cd.permissions?.trim() || 'rwm'
+      if (od.hostPath.trim() !== cd.hostPath.trim() || origPerm !== curPerm) {
+        const restored: ServiceDeviceItem = { ...cd, hostPath: od.hostPath }
+        if (od.permissions && od.permissions.trim() !== '') {
+          restored.permissions = od.permissions
+        } else {
+          delete restored.permissions
+        }
+        return restored
+      }
+      return cd
     })
   }
 
   return next
+}
+
+/** 同步还原在 Compose 环境变量或端口中通过单变量 ${VAR} 绑定的 .env 值 */
+export function restoreDotEnvBoundVars(
+  origSvc: EditableServiceConfig,
+  curSvc: EditableServiceConfig,
+  origEnvMap: Record<string, string>,
+  curEnvText: string,
+  section?: 'runtime' | 'envs' | 'ports' | 'volumes' | 'devices',
+): string {
+  const varsToRestore = new Set<string>()
+  if (!section || section === 'envs') {
+    for (const ce of curSvc.envs) {
+      const k = ce.key.trim()
+      if (!k) continue
+      const oe = origSvc.envs.find((x) => x.key.trim() === k)
+      if (!oe) continue
+      const bound = extractSingleVarBinding(oe.value) ?? extractSingleVarBinding(ce.value)
+      if (bound) varsToRestore.add(bound.name)
+    }
+  }
+  if (!section || section === 'ports') {
+    for (const cp of curSvc.ports) {
+      const pk = portKey(cp)
+      if (!pk) continue
+      const op = origSvc.ports.find((x) => portKey(x) === pk)
+      if (!op) continue
+      const hpBound = extractSingleVarBinding(op.hostPort) ?? extractSingleVarBinding(cp.hostPort)
+      if (hpBound) varsToRestore.add(hpBound.name)
+      const ipBound =
+        extractSingleVarBinding(op.hostIp ?? '') ?? extractSingleVarBinding(cp.hostIp ?? '')
+      if (ipBound) varsToRestore.add(ipBound.name)
+    }
+  }
+  if (varsToRestore.size === 0) return curEnvText
+  const curEnvMap = parseDotEnvText(curEnvText)
+  let nextEnvText = curEnvText
+  for (const name of varsToRestore) {
+    const hasOrig = Object.prototype.hasOwnProperty.call(origEnvMap, name)
+    const origVal = hasOrig ? origEnvMap[name] : ''
+    const hasCur = Object.prototype.hasOwnProperty.call(curEnvMap, name)
+    const curVal = hasCur ? curEnvMap[name] : ''
+    if (hasOrig !== hasCur || origVal !== curVal) {
+      nextEnvText = hasOrig
+        ? mergeDotEnvText(nextEnvText, { [name]: origVal })
+        : removeDotEnvKey(nextEnvText, name)
+    }
+  }
+  return nextEnvText
 }
 
 /* ==================== .env 解析合并、Compose 变量插值与智能项目名推导 ==================== */

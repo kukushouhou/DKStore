@@ -35,6 +35,7 @@ import { useI18n } from '../i18n'
 import { HostFolderPickerModal } from './ComposeSaveLocationBar'
 import {
   buildDockerRunCommand,
+  buildPortBindConflictMap,
   cloneEditableConfig,
   diffConfigLists,
   expandComposeValue,
@@ -53,9 +54,11 @@ import {
   patchComposeServiceInYaml,
   removeDotEnvKey,
   resolveCheckBindPath,
+  restoreDotEnvBoundVars,
   restoreServiceChangedValues,
   scanComposeTemplateVars,
   setVolumeAccessModePreservingFlags,
+  validateDeviceRow,
   validatePortRow,
   validateVolumeRow,
   type DiffChangedItem,
@@ -332,6 +335,7 @@ export default function ConfigVisualEditor({
     lastEmittedTextRef.current = textValue
     setVisualDrafts({})
     setVolKindOverrides({})
+    setCustomUserForceOpen({})
   }, [textValue])
 
   const effectiveConfigs: EditableServiceConfig[] = useMemo(
@@ -369,9 +373,13 @@ export default function ConfigVisualEditor({
   const diff = useMemo(
     () =>
       isUpdateScene
-        ? diffConfigLists(origConfigs, effectiveConfigs, diffLabels)
+        ? diffConfigLists(origConfigs, effectiveConfigs, diffLabels, {
+            mode,
+            origEnvMap,
+            curEnvMap: envMap,
+          })
         : { byService: {}, changed: [], added: [], removed: [] },
-    [diffLabels, effectiveConfigs, isUpdateScene, origConfigs],
+    [diffLabels, effectiveConfigs, envMap, isUpdateScene, mode, origConfigs, origEnvMap],
   )
 
   const activeSvc: EditableServiceConfig | undefined = useMemo(() => {
@@ -533,6 +541,9 @@ export default function ConfigVisualEditor({
   useEffect(() => {
     dirCheckSeqRef.current += 1
     setDirExistsMap({})
+    setPortOccupiedMap({})
+    setAllOccupiedTcp([])
+    setAllOccupiedUdp([])
   }, [hostId])
 
   const refreshDirCheck = useCallback(
@@ -569,11 +580,12 @@ export default function ConfigVisualEditor({
   }, [allBindPaths, bindPathsSig, hostId, refreshDirCheck])
 
   const isDsmRestrictedCmd = Boolean(dsmStandaloneRestricted && mode === 'cmd')
+  const isStandaloneCmd = mode === 'cmd'
   const suggestedDirPaths = useMemo(() => suggestedDirs.map((d) => d.path), [suggestedDirs])
 
   const dsmUnsupportedState = useMemo(() => {
-    const emptyMap = new Map<number, 'named_volume' | 'system_bind'>()
-    if (!isDsmRestrictedCmd || !activeSvc) {
+    const emptyMap = new Map<number, 'named_volume' | 'system_bind' | 'anon_volume'>()
+    if (!isStandaloneCmd || !activeSvc) {
       return {
         totalCount: 0,
         userUnsupported: false,
@@ -583,11 +595,15 @@ export default function ConfigVisualEditor({
         devCount: 0,
       }
     }
-    const userUnsupported = activeSvc.user.trim() !== ''
     const cliFlags: string[] = []
-    if (activeSvc.capAdd.some((c) => Boolean(c.trim()))) cliFlags.push('--cap-add')
-    if (activeSvc.hostname.trim() !== '') cliFlags.push('--hostname')
-    if (activeSvc.extraHosts.some((h) => Boolean(h.trim()))) cliFlags.push('--add-host')
+    if (isDsmRestrictedCmd) {
+      if (activeSvc.capAdd.some((c) => Boolean(c.trim()))) cliFlags.push('--cap-add')
+      if (activeSvc.hostname.trim() !== '') cliFlags.push('--hostname')
+      if (activeSvc.extraHosts.some((h) => Boolean(h.trim()))) cliFlags.push('--add-host')
+    }
+    if ((activeSvc.envFiles ?? []).some((ef) => Boolean(ef.trim()))) {
+      cliFlags.push('--env-file')
+    }
     for (const ef of activeSvc.extraFlags) {
       const tok = ef.trim().split(/\s+/)[0]
       if (tok && !cliFlags.includes(tok)) {
@@ -596,21 +612,40 @@ export default function ConfigVisualEditor({
     }
     const cliFlagsUnsupported = cliFlags.length > 0
 
-    const volRowReasons = new Map<number, 'named_volume' | 'system_bind'>()
+    if (!isDsmRestrictedCmd) {
+      return {
+        totalCount: cliFlagsUnsupported ? 1 : 0,
+        userUnsupported: false,
+        cliFlagsUnsupported,
+        cliFlags,
+        volRowReasons: emptyMap,
+        devCount: 0,
+      }
+    }
+
+    const userUnsupported = activeSvc.user.trim() !== ''
+
+    const volRowReasons = new Map<number, 'named_volume' | 'system_bind' | 'anon_volume'>()
     activeSvc.volumes.forEach((v, idx) => {
       const rowKey = `${activeSvc.name}:${idx}`
       const hpTrim = v.hostPath.trim()
+      const cpTrim = v.containerPath.trim()
+      if (!hpTrim && !cpTrim) return
       const inferredKind: 'bind' | 'volume' =
         hpTrim === '' ? 'bind' : isBindMountPath(hpTrim) ? 'bind' : 'volume'
       const curKind = volKindOverrides[rowKey] ?? inferredKind
       if (curKind === 'volume') {
         volRowReasons.set(idx, 'named_volume')
+      } else if (!hpTrim && cpTrim) {
+        volRowReasons.set(idx, 'anon_volume')
       } else if (hpTrim && isDsmStandaloneUnsupportedBindPath(hpTrim, suggestedDirPaths)) {
         volRowReasons.set(idx, 'system_bind')
       }
     })
 
-    const devCount = activeSvc.devices.length
+    const devCount = activeSvc.devices.filter(
+      (d) => Boolean(d.hostPath.trim()) || Boolean(d.containerPath.trim()),
+    ).length
     const totalCount =
       (userUnsupported ? 1 : 0) +
       (cliFlagsUnsupported ? 1 : 0) +
@@ -624,7 +659,7 @@ export default function ConfigVisualEditor({
       volRowReasons,
       devCount,
     }
-  }, [activeSvc, isDsmRestrictedCmd, suggestedDirPaths, volKindOverrides])
+  }, [activeSvc, isDsmRestrictedCmd, isStandaloneCmd, suggestedDirPaths, volKindOverrides])
 
   // 表单内重复端口检测、未解析/非法端口拦截、必填变量缺失拦截与总阻断项统计
   const validationState = useMemo(() => {
@@ -632,22 +667,7 @@ export default function ConfigVisualEditor({
     let missingDirs = 0
     const missingReqCount = hasDotEnvSupport ? missingRequiredVars.length : 0
     const dsmUnsupportedCount = dsmUnsupportedState.totalCount
-    const portFreq = new Map<string, number>()
-
-    for (const s of effectiveConfigs) {
-      const nm = normalizeNetMode(s.networkMode)
-      if (nm !== 'host' && nm !== 'none') {
-        for (const p of s.ports) {
-          const rawHp = p.hostPort.trim()
-          if (!rawHp) continue
-          const hp = mode === 'yaml' ? expandComposeValue(rawHp, envMap).value.trim() : rawHp
-          if (!isValidResolvedPortSpec(hp)) continue
-          const proto = (p.protocol || 'tcp').toLowerCase()
-          const k = `${hp}/${proto}`
-          portFreq.set(k, (portFreq.get(k) ?? 0) + 1)
-        }
-      }
-    }
+    const portFreq = buildPortBindConflictMap(effectiveConfigs, mode, envMap)
 
     for (const s of effectiveConfigs) {
       const nm = normalizeNetMode(s.networkMode)
@@ -682,6 +702,14 @@ export default function ConfigVisualEditor({
           missingDirs++
         }
       })
+      if (!isDsmRestrictedCmd) {
+        for (const d of s.devices) {
+          const devCheck = validateDeviceRow(d, { mode, envMap })
+          if (devCheck.hasError) {
+            missingDirs++
+          }
+        }
+      }
     }
 
     let summary = ''
@@ -776,14 +804,23 @@ export default function ConfigVisualEditor({
   }
 
   const handleRestorePersonalizedAll = () => {
+    let nextEnvText = envText
     const restoredList = effectiveConfigs.map((cs) => {
       const os =
         origConfigs.find((o) => o.name === cs.name) ??
         (origConfigs.length === 1 && effectiveConfigs.length === 1 ? origConfigs[0] : undefined)
-      return os ? restoreServiceChangedValues(os, cs) : cloneEditableConfig(cs)
+      if (!os) return cloneEditableConfig(cs)
+      if (hasDotEnvSupport) {
+        nextEnvText = restoreDotEnvBoundVars(os, cs, origEnvMap, nextEnvText)
+      }
+      return restoreServiceChangedValues(os, cs)
     })
     setVisualDrafts({})
     setVolKindOverrides({})
+    setCustomUserForceOpen({})
+    if (hasDotEnvSupport && nextEnvText !== envText) {
+      onChangeEnvText?.(nextEnvText)
+    }
     onRestoreAllChangedValues(restoredList)
   }
 
@@ -792,6 +829,13 @@ export default function ConfigVisualEditor({
   ) => {
     if (!activeSvc || !origActiveSvc) return
     const nextSvc = restoreServiceChangedValues(origActiveSvc, activeSvc, section)
+    if (section === 'runtime') {
+      setCustomUserForceOpen((prev) => {
+        const copy = { ...prev }
+        delete copy[activeSvc.name]
+        return copy
+      })
+    }
     if (section === 'volumes') {
       const prefix = `${activeSvc.name}:`
       setVolKindOverrides((prev) => {
@@ -804,7 +848,35 @@ export default function ConfigVisualEditor({
         return copy
       })
     }
+    if (hasDotEnvSupport && (section === 'envs' || section === 'ports')) {
+      const nextEnvText = restoreDotEnvBoundVars(
+        origActiveSvc,
+        activeSvc,
+        origEnvMap,
+        envText,
+        section,
+      )
+      if (nextEnvText !== envText) {
+        onChangeEnvText?.(nextEnvText)
+      }
+    }
     emitServiceChange(activeSvc.name, nextSvc)
+  }
+
+  const restoreDotEnvKeys = (varNames: string[]) => {
+    if (!hasDotEnvSupport || !onChangeEnvText || varNames.length === 0) return
+    const unique = Array.from(new Set(varNames.map((v) => v.trim()).filter(Boolean)))
+    if (unique.length === 0) return
+    let nextEnvText = envText
+    for (const varName of unique) {
+      const hasOrig = Object.prototype.hasOwnProperty.call(origEnvMap, varName)
+      nextEnvText = hasOrig
+        ? mergeDotEnvText(nextEnvText, { [varName]: origEnvMap[varName] })
+        : removeDotEnvKey(nextEnvText, varName)
+    }
+    if (nextEnvText !== envText) {
+      onChangeEnvText(nextEnvText)
+    }
   }
 
   const handleRestoreSingleDiffItem = (it: DiffChangedItem) => {
@@ -824,6 +896,11 @@ export default function ConfigVisualEditor({
         break
       case 'user':
         draft.user = targetOrig.user
+        setCustomUserForceOpen((prev) => {
+          const copy = { ...prev }
+          delete copy[targetCur.name]
+          return copy
+        })
         break
       case 'priv':
         draft.privileged = targetOrig.privileged
@@ -831,11 +908,14 @@ export default function ConfigVisualEditor({
       case 'env': {
         const oe = targetOrig.envs.find((x) => x.key.trim() === it.itemKey)
         if (oe) {
-          draft.envs = draft.envs.map((ce) =>
-            ce.key.trim() === it.itemKey
-              ? { ...ce, value: oe.value, passthrough: oe.passthrough }
-              : ce,
-          )
+          const envVarsToRestore: string[] = []
+          draft.envs = draft.envs.map((ce) => {
+            if (ce.key.trim() !== it.itemKey) return ce
+            const bound = extractSingleVarBinding(oe.value) ?? extractSingleVarBinding(ce.value)
+            if (bound) envVarsToRestore.push(bound.name)
+            return { ...ce, value: oe.value, passthrough: oe.passthrough }
+          })
+          restoreDotEnvKeys(envVarsToRestore)
         }
         break
       }
@@ -844,11 +924,28 @@ export default function ConfigVisualEditor({
           (x) => `${x.containerPort.trim()}/${(x.protocol || 'tcp').toLowerCase()}` === it.itemKey,
         )
         if (op) {
-          draft.ports = draft.ports.map((cp) =>
-            `${cp.containerPort.trim()}/${(cp.protocol || 'tcp').toLowerCase()}` === it.itemKey
-              ? { ...cp, hostPort: op.hostPort, ...(op.hostIp ? { hostIp: op.hostIp } : {}) }
-              : cp,
-          )
+          const portVarsToRestore: string[] = []
+          draft.ports = draft.ports.map((cp) => {
+            if (
+              `${cp.containerPort.trim()}/${(cp.protocol || 'tcp').toLowerCase()}` !== it.itemKey
+            ) {
+              return cp
+            }
+            const hpBound =
+              extractSingleVarBinding(op.hostPort) ?? extractSingleVarBinding(cp.hostPort)
+            if (hpBound) portVarsToRestore.push(hpBound.name)
+            const ipBound =
+              extractSingleVarBinding(op.hostIp ?? '') ?? extractSingleVarBinding(cp.hostIp ?? '')
+            if (ipBound) portVarsToRestore.push(ipBound.name)
+            const restored = { ...cp, hostPort: op.hostPort }
+            if (op.hostIp && op.hostIp.trim() !== '') {
+              restored.hostIp = op.hostIp
+            } else {
+              delete restored.hostIp
+            }
+            return restored
+          })
+          restoreDotEnvKeys(portVarsToRestore)
         }
         break
       }
@@ -874,11 +971,16 @@ export default function ConfigVisualEditor({
           (x) => (x.containerPath || x.hostPath).trim() === it.itemKey,
         )
         if (od) {
-          draft.devices = draft.devices.map((cd) =>
-            (cd.containerPath || xOrHost(cd)) === it.itemKey
-              ? { ...cd, hostPath: od.hostPath }
-              : cd,
-          )
+          draft.devices = draft.devices.map((cd) => {
+            if ((cd.containerPath || xOrHost(cd)) !== it.itemKey) return cd
+            const restored = { ...cd, hostPath: od.hostPath }
+            if (od.permissions && od.permissions.trim() !== '') {
+              restored.permissions = od.permissions
+            } else {
+              delete restored.permissions
+            }
+            return restored
+          })
         }
         break
       }
@@ -933,10 +1035,9 @@ export default function ConfigVisualEditor({
     try {
       const text = await file.text()
       const importedMap = parseDotEnvText(text)
-      // 若当前已有用户填写的变量值则合并覆盖，否则直接载入完整注释与键值
+      // 仅更新前端草稿态，由用户最终点击保存/安装时原子落盘，避免提前改写目标机器线上 .env
       const nextText =
         envText.trim() === '' ? text : mergeDotEnvText(text, parseDotEnvText(envText))
-      // 但用户刚主动导入文件时，以导入文件中的非空值为准覆盖默认空值
       const finalMerged =
         envText.trim() === ''
           ? text
@@ -947,23 +1048,7 @@ export default function ConfigVisualEditor({
               ),
             )
       onChangeEnvText(finalMerged)
-      if (hostId && effectiveEnvPath.startsWith('/')) {
-        setUploadingKey('dotenv')
-        try {
-          const uploaded = await api.uploadHostFile(hostId, new File([finalMerged], '.env'), {
-            targetPath: effectiveEnvPath,
-            mode: '0600',
-          })
-          onChangeEnvPath?.(uploaded.path)
-          message.success(t.configEditor.uploadedFileMsg.replace('{path}', uploaded.path))
-          return
-        } catch {
-          // 创建阶段目标目录可能尚未建立，将在点击立即安装时连同目录一并写入
-        } finally {
-          setUploadingKey(null)
-        }
-      }
-      message.success(t.configEditor.uploadedFileMsg.replace('{path}', effectiveEnvPath))
+      message.success(t.configEditor.dotEnvImportedMsg)
     } catch (e) {
       showApiError(e)
     }
@@ -976,12 +1061,10 @@ export default function ConfigVisualEditor({
       composeBaseDir ||
       defaultUploadDir ||
       `/volume1/docker/${activeSvc.name.trim() || 'app'}`
-    const targetPath =
-      curPath.trim().startsWith('/')
-        ? curPath.trim()
-        : buildUploadTargetPath('', baseDir, file.name || '.env')
+    const targetPath = buildUploadTargetPath(curPath, baseDir, file.name || '.env')
     setUploadingKey('envfile')
     try {
+      const fileText = await file.text()
       const res = await api.uploadHostFile(hostId, file, {
         targetPath,
         mode: '0600',
@@ -990,6 +1073,11 @@ export default function ConfigVisualEditor({
         const rest = (d.envFiles ?? []).slice(1)
         d.envFiles = [res.path, ...rest]
       })
+      const normUploaded = res.path.trim().replace(/\/+$/, '')
+      const normProjectEnv = effectiveEnvPath.trim().replace(/\/+$/, '')
+      if (hasDotEnvSupport && normUploaded && normUploaded === normProjectEnv) {
+        onChangeEnvText?.(fileText)
+      }
       message.success(t.configEditor.uploadedFileMsg.replace('{path}', res.path))
     } catch (e) {
       showApiError(e)
@@ -1049,6 +1137,7 @@ export default function ConfigVisualEditor({
     const out: string[] = []
     const seen = new Set<string>()
     activeSvc.volumes.forEach((v, idx) => {
+      if (isDsmRestrictedCmd && dsmUnsupportedState.volRowReasons.has(idx)) return
       const rowKey = `${activeSvc.name}:${idx}`
       const resolvedHostExpr =
         mode === 'yaml' ? expandComposeValue(v.hostPath, envMap).value.trim() : v.hostPath.trim()
@@ -1064,7 +1153,16 @@ export default function ConfigVisualEditor({
       }
     })
     return out
-  }, [activeSvc, composeBaseDir, dirExistsMap, envMap, mode, volKindOverrides])
+  }, [
+    activeSvc,
+    composeBaseDir,
+    dirExistsMap,
+    dsmUnsupportedState.volRowReasons,
+    envMap,
+    isDsmRestrictedCmd,
+    mode,
+    volKindOverrides,
+  ])
 
   const handleCreateAllActiveDirs = async () => {
     if (!hostId || activeMissingBindDirs.length === 0) return
@@ -1512,10 +1610,10 @@ export default function ConfigVisualEditor({
         <Alert
           type="warning"
           showIcon
-          title={t.configEditor.dsmUnsupportedAlertTitle.replace(
-            '{n}',
-            String(dsmUnsupportedState.totalCount),
-          )}
+          title={(isDsmRestrictedCmd
+            ? t.configEditor.dsmUnsupportedAlertTitle
+            : t.configEditor.standaloneUnsupportedAlertTitle
+          ).replace('{n}', String(dsmUnsupportedState.totalCount))}
           description={t.configEditor.dsmUnsupportedAlertDesc}
           action={
             onSwitchToCompose ? (
@@ -1637,10 +1735,15 @@ export default function ConfigVisualEditor({
 
             <Button
               size="small"
-              disabled={textValue === origTextValue && envText === origEnvText}
+              disabled={
+                textValue === origTextValue &&
+                envText === origEnvText &&
+                Object.keys(visualDrafts).length === 0
+              }
               onClick={() => {
                 setVisualDrafts({})
                 setVolKindOverrides({})
+                setCustomUserForceOpen({})
                 onResetAll()
               }}
             >
@@ -1807,6 +1910,7 @@ export default function ConfigVisualEditor({
                   lastEmittedTextRef.current = val
                   setVisualDrafts({})
                   setVolKindOverrides({})
+                  setCustomUserForceOpen({})
                   onChangeText(val)
                 }}
                 style={{
@@ -1877,7 +1981,8 @@ export default function ConfigVisualEditor({
               </Typography.Text>
               <Input
                 size="small"
-                value={effectiveEnvPath}
+                value={envPath !== undefined ? envPath : effectiveEnvPath}
+                placeholder={effectiveEnvPath}
                 onChange={(e) => onChangeEnvPath?.(e.target.value)}
                 style={{
                   flex: 1,
@@ -2095,7 +2200,8 @@ export default function ConfigVisualEditor({
               </Typography.Text>
               <Input
                 size="small"
-                value={effectiveEnvPath}
+                value={envPath !== undefined ? envPath : effectiveEnvPath}
+                placeholder={effectiveEnvPath}
                 onChange={(e) => onChangeEnvPath?.(e.target.value)}
                 style={{
                   flex: 1,
@@ -2596,7 +2702,30 @@ export default function ConfigVisualEditor({
                               `${x.containerPort.trim()}/${(x.protocol || 'tcp').toLowerCase()}` ===
                                 pk,
                           )
-                          const isChanged = Boolean(origPort && origPort.hostPort.trim() !== rawHp)
+                          const origResolvedHp = origPort
+                            ? mode === 'yaml'
+                              ? expandComposeValue(origPort.hostPort.trim(), origEnvMap).value.trim()
+                              : origPort.hostPort.trim()
+                            : ''
+                          const origResolvedIp = origPort
+                            ? mode === 'yaml' && origPort.hostIp
+                              ? expandComposeValue(origPort.hostIp.trim(), origEnvMap).value.trim()
+                              : (origPort.hostIp ?? '').trim()
+                            : ''
+                          const curResolvedIp =
+                            mode === 'yaml' && p.hostIp
+                              ? expandComposeValue(p.hostIp.trim(), envMap).value.trim()
+                              : (p.hostIp ?? '').trim()
+                          const origPortDisplay = origResolvedIp
+                            ? `${origResolvedIp}:${origResolvedHp}`
+                            : origResolvedHp
+                          const isChanged = Boolean(
+                            origPort &&
+                              (origPort.hostPort.trim() !== rawHp ||
+                                origResolvedHp !== resolvedHp ||
+                                (origPort.hostIp ?? '').trim() !== (p.hostIp ?? '').trim() ||
+                                origResolvedIp !== curResolvedIp),
+                          )
 
                           return (
                             <div key={`port-${idx}`}>
@@ -2789,11 +2918,28 @@ export default function ConfigVisualEditor({
                                     })
                                   }
                                 />
-                                {renderTrashBtn(`port-${idx}`, () =>
+                                {renderTrashBtn(`port-${idx}`, () => {
+                                  const svcPrefix = `${activeSvc.name}:`
+                                  setRolledPortRows((prev) => {
+                                    const next: Record<string, boolean> = {}
+                                    for (const [k, val] of Object.entries(prev)) {
+                                      if (!k.startsWith(svcPrefix)) {
+                                        next[k] = val
+                                        continue
+                                      }
+                                      const rowNum = Number(k.slice(svcPrefix.length))
+                                      if (!Number.isInteger(rowNum) || rowNum === idx) {
+                                        continue
+                                      }
+                                      next[`${svcPrefix}${rowNum > idx ? rowNum - 1 : rowNum}`] =
+                                        val
+                                    }
+                                    return next
+                                  })
                                   updateActiveSvc((d) => {
                                     d.ports.splice(idx, 1)
-                                  }),
-                                )}
+                                  })
+                                })}
                               </Flex>
 
                               {boundPortVar && (
@@ -2841,11 +2987,27 @@ export default function ConfigVisualEditor({
                                 origPort &&
                                 renderOldHintBar(
                                   t.configEditor.oldPortLabel,
-                                  origPort.hostPort.trim(),
-                                  () =>
+                                  origPortDisplay || origPort.hostPort.trim(),
+                                  () => {
+                                    const varsToRestore: string[] = []
+                                    const hpBound =
+                                      extractSingleVarBinding(origPort.hostPort) ??
+                                      extractSingleVarBinding(p.hostPort)
+                                    if (hpBound) varsToRestore.push(hpBound.name)
+                                    const ipBound =
+                                      extractSingleVarBinding(origPort.hostIp ?? '') ??
+                                      extractSingleVarBinding(p.hostIp ?? '')
+                                    if (ipBound) varsToRestore.push(ipBound.name)
+                                    restoreDotEnvKeys(varsToRestore)
                                     updateActiveSvc((d) => {
                                       d.ports[idx].hostPort = origPort.hostPort
-                                    }),
+                                      if (origPort.hostIp && origPort.hostIp.trim() !== '') {
+                                        d.ports[idx].hostIp = origPort.hostIp
+                                      } else {
+                                        delete d.ports[idx].hostIp
+                                      }
+                                    })
+                                  },
                                 )}
                             </div>
                           )
@@ -3199,7 +3361,9 @@ export default function ConfigVisualEditor({
                             >
                               {dsmVolUnsupportedReason === 'named_volume'
                                 ? t.configEditor.dsmUnsupportedNamedVolMsg
-                                : t.configEditor.dsmUnsupportedSystemBindMsg}
+                                : dsmVolUnsupportedReason === 'anon_volume'
+                                  ? t.configEditor.dsmUnsupportedAnonVolMsg
+                                  : t.configEditor.dsmUnsupportedSystemBindMsg}
                             </div>
                           )}
 
@@ -3454,7 +3618,17 @@ export default function ConfigVisualEditor({
                       const origEnv = origActiveSvc?.envs.find(
                         (x) => env.key.trim() !== '' && x.key.trim() === env.key.trim(),
                       )
-                      const isChanged = Boolean(origEnv && origEnv.value !== env.value)
+                      const origExpandedEnv = origEnv
+                        ? mode === 'yaml' && origEnv.value.includes('$')
+                          ? expandComposeValue(origEnv.value, origEnvMap).value
+                          : origEnv.value
+                        : ''
+                      const isChanged = Boolean(
+                        origEnv &&
+                          (origEnv.value !== env.value ||
+                            origExpandedEnv !== expandedEnv ||
+                            Boolean(origEnv.passthrough) !== Boolean(env.passthrough)),
+                      )
 
                       return (
                         <div key={`env-${idx}`}>
@@ -3564,12 +3738,17 @@ export default function ConfigVisualEditor({
                             origEnv &&
                             renderOldHintBar(
                               t.configEditor.oldValueLabel,
-                              origEnv.value || t.configEditor.emptyVal,
-                              () =>
+                              origExpandedEnv || origEnv.value || t.configEditor.emptyVal,
+                              () => {
+                                const bound =
+                                  extractSingleVarBinding(origEnv.value) ??
+                                  extractSingleVarBinding(env.value)
+                                if (bound) restoreDotEnvKeys([bound.name])
                                 updateActiveSvc((d) => {
                                   d.envs[idx].value = origEnv.value
                                   d.envs[idx].passthrough = origEnv.passthrough
-                                }),
+                                })
+                              },
                             )}
                         </div>
                       )
@@ -3670,15 +3849,26 @@ export default function ConfigVisualEditor({
                       const origDev = origActiveSvc?.devices.find(
                         (x) => target !== '' && (x.containerPath || x.hostPath).trim() === target,
                       )
+                      const origDevPerm = origDev?.permissions?.trim() || 'rwm'
+                      const curDevPerm = dev.permissions?.trim() || 'rwm'
+                      const devPermChanged = Boolean(origDev && origDevPerm !== curDevPerm)
                       const isChanged = Boolean(
-                        origDev && origDev.hostPath.trim() !== dev.hostPath.trim(),
+                        origDev &&
+                          (origDev.hostPath.trim() !== dev.hostPath.trim() || devPermChanged),
                       )
+                      const devCheck = !isDsmRestrictedCmd
+                        ? validateDeviceRow(dev, { mode, envMap })
+                        : { isEmpty: true, hasError: false, isInvalidHostPath: false, isInvalidContainerPath: false }
 
                       return (
                         <div key={`dev-${idx}`}>
                           <Flex align="center" gap={6}>
                             <Input
-                              status={dsmUnsupportedState.devCount > 0 ? 'error' : undefined}
+                              status={
+                                dsmUnsupportedState.devCount > 0 || devCheck.isInvalidHostPath
+                                  ? 'error'
+                                  : undefined
+                              }
                               value={dev.hostPath}
                               placeholder={t.configEditor.devHostPh}
                               style={{
@@ -3686,7 +3876,7 @@ export default function ConfigVisualEditor({
                                 minWidth: 0,
                                 fontFamily: token.fontFamilyCode,
                                 fontSize: 12.5,
-                                ...(dsmUnsupportedState.devCount === 0
+                                ...(dsmUnsupportedState.devCount === 0 && !devCheck.isInvalidHostPath
                                   ? modifiedInputStyle(isChanged)
                                   : {}),
                               }}
@@ -3695,8 +3885,9 @@ export default function ConfigVisualEditor({
                                   const nextHost = e.target.value
                                   const prevHost = d.devices[idx].hostPath
                                   if (
-                                    !d.devices[idx].containerPath ||
-                                    d.devices[idx].containerPath === prevHost
+                                    !isUpdateScene &&
+                                    (!d.devices[idx].containerPath ||
+                                      d.devices[idx].containerPath === prevHost)
                                   ) {
                                     d.devices[idx].containerPath = nextHost
                                   }
@@ -3711,7 +3902,11 @@ export default function ConfigVisualEditor({
                               :
                             </Typography.Text>
                             <Input
-                              status={dsmUnsupportedState.devCount > 0 ? 'error' : undefined}
+                              status={
+                                dsmUnsupportedState.devCount > 0 || devCheck.isInvalidContainerPath
+                                  ? 'error'
+                                  : undefined
+                              }
                               value={dev.containerPath}
                               placeholder={t.configEditor.devCtrPh}
                               style={{
@@ -3746,14 +3941,34 @@ export default function ConfigVisualEditor({
                             </div>
                           )}
 
+                          {!isDsmRestrictedCmd && devCheck.hasError && (
+                            <div
+                              style={{
+                                marginTop: 4,
+                                fontSize: 12,
+                                color: token.colorError,
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              {t.configEditor.devInvalidMsg}
+                            </div>
+                          )}
+
                           {isChanged &&
                             origDev &&
                             renderOldHintBar(
                               t.configEditor.oldDeviceLabel,
-                              origDev.hostPath.trim(),
+                              devPermChanged
+                                ? `${origDev.hostPath.trim()}:${origDevPerm}`
+                                : origDev.hostPath.trim(),
                               () =>
                                 updateActiveSvc((d) => {
                                   d.devices[idx].hostPath = origDev.hostPath
+                                  if (origDev.permissions && origDev.permissions.trim() !== '') {
+                                    d.devices[idx].permissions = origDev.permissions
+                                  } else {
+                                    delete d.devices[idx].permissions
+                                  }
                                 }),
                             )}
                         </div>
@@ -3787,7 +4002,19 @@ export default function ConfigVisualEditor({
           pickMode="directory"
           hostName={hostName}
           suggestedDirs={suggestedDirs}
-          initialFile={activeSvc.volumes[folderPickerRowIdx]?.hostPath || ''}
+          initialFile={(() => {
+            const rawHp = activeSvc.volumes[folderPickerRowIdx]?.hostPath || ''
+            const expanded =
+              mode === 'yaml' && rawHp.includes('$')
+                ? expandComposeValue(rawHp, envMap).value.trim()
+                : rawHp.trim()
+            return (
+              resolveCheckBindPath(expanded, composeBaseDir || defaultUploadDir) ||
+              composeBaseDir ||
+              defaultUploadDir ||
+              ''
+            )
+          })()}
           onClose={() => setFolderPickerRowIdx(null)}
           onConfirmFile={(dirPath) => {
             const targetIdx = folderPickerRowIdx
@@ -3809,11 +4036,30 @@ export default function ConfigVisualEditor({
           pickMode="directory"
           hostName={hostName}
           suggestedDirs={suggestedDirs}
-          initialFile={
-            specialFolderPicker === 'dotenv'
-              ? effectiveEnvPath.replace(/\/[^/]+$/, '') || '/'
-              : (activeSvc?.envFiles?.[0] || effectiveEnvPath).replace(/\/[^/]+$/, '') || '/'
-          }
+          initialFile={(() => {
+            const rawTarget = (
+              specialFolderPicker === 'dotenv'
+                ? effectiveEnvPath
+                : activeSvc?.envFiles?.[0] || effectiveEnvPath
+            ).trim()
+            const relNormalized =
+              rawTarget &&
+              !rawTarget.startsWith('/') &&
+              !rawTarget.startsWith('./') &&
+              !rawTarget.startsWith('../') &&
+              rawTarget !== '.'
+                ? `./${rawTarget}`
+                : rawTarget
+            const resolved =
+              resolveCheckBindPath(relNormalized, composeBaseDir || defaultUploadDir) ||
+              (rawTarget.startsWith('/') ? rawTarget : '')
+            return (
+              (resolved.startsWith('/') ? resolved.replace(/\/[^/]+$/, '') : '') ||
+              composeBaseDir ||
+              defaultUploadDir ||
+              '/'
+            )
+          })()}
           onClose={() => setSpecialFolderPicker(null)}
           onConfirmFile={(dirPath) => {
             const target = specialFolderPicker
