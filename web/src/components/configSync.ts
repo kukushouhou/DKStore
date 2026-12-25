@@ -294,7 +294,8 @@ export function validatePortRow(
     opts.mode === 'yaml' && rawIp ? expandComposeValue(rawIp, opts.envMap).value.trim() : rawIp
   const isUnresolved =
     opts.mode === 'yaml' && rawHp.includes('$') && !isValidResolvedPortSpec(resolvedHp)
-  const isInvalidHostPort = !isUnresolved && !isValidResolvedPortSpec(resolvedHp)
+  // 空 hostPort 表示 Docker 随机分配宿主机端口（如 ports: ["80"] 或 -p 80），仅当 hostPort 非空时校验端口合法性
+  const isInvalidHostPort = !isUnresolved && rawHp !== '' && !isValidResolvedPortSpec(resolvedHp)
   const isInvalidContainerPort = !rawCp || !isValidResolvedPortSpec(resolvedCp)
   const proto = (p.protocol || 'tcp').toLowerCase()
   const freqKey = `${resolvedHp}/${proto}`
@@ -612,7 +613,8 @@ export function buildDockerRunCommand(cfg: EditableServiceConfig): string {
       const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
       const proto = (p.protocol || 'tcp').toLowerCase()
       const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-      parts.push(`-p ${shellQuote(`${ipPart}${hp}:${cp}${protoPart}`)}`)
+      const portSpec = hp ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
+      parts.push(`-p ${shellQuote(portSpec)}`)
     }
   }
   for (const e of cfg.envs) {
@@ -771,7 +773,7 @@ export function parsePortSpec(raw: string): ServicePortItem {
   if (parts.length === 2) {
     return { hostPort: parts[0].trim(), containerPort: parts[1].trim(), protocol }
   }
-  return { hostPort: s.trim(), containerPort: s.trim(), protocol }
+  return { hostPort: '', containerPort: s.trim(), protocol }
 }
 
 export function parseVolumeSpec(raw: string): ServiceVolumeItem {
@@ -1427,7 +1429,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
       if (!curObjItem || !curObjKind) return
       if (curObjKind === 'ports') {
         const target = (curObjItem.target ?? '').trim()
-        const published = (curObjItem.published ?? target).trim()
+        const published = (curObjItem.published ?? '').trim()
         const hostIp = (curObjItem.host_ip ?? '').trim()
         const protocol = (curObjItem.protocol || 'tcp').trim().toLowerCase()
         if (published || target) {
@@ -1440,6 +1442,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
         }
       } else if (curObjKind === 'volumes') {
         const volType = (curObjItem.type ?? '').trim().toLowerCase()
+        // NOTE: 可视化编辑器仅管理 bind/volume 挂载，长语法 tmpfs/npipe 等高级挂载可直接使用原始 YAML 文本模式编辑。
         if (volType === 'tmpfs' || volType === 'npipe') {
           curObjItem = null
           curObjKind = null
@@ -1560,6 +1563,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
         }
 
         if (curProp === 'environment') {
+          // NOTE: 轻量行解析仅处理单行键值对，含 YAML 多行块标量（| / >）的复杂环境变量请直接使用原始 YAML 文本模式编辑。
           if (trimmed.startsWith('-')) {
             cfg.envStyle = 'list'
             const item = unquoteYamlScalar(trimmed.replace(/^-\s*/, ''))
@@ -1854,18 +1858,18 @@ export function patchComposeServiceInYaml(
     !sameJson(effNextPorts, effCurPorts) ||
     ((nextNetMode === 'host' || nextNetMode === 'none') && currentParsed.ports.length > 0)
   ) {
-    const validPorts = effNextPorts.filter(
-      (p) => Boolean(p.hostPort.trim()) && Boolean(p.containerPort.trim()),
-    )
+    const validPorts = effNextPorts.filter((p) => Boolean(p.containerPort.trim()))
     if (validPorts.length === 0) {
       applyKeyPatch(work, 'ports', null)
     } else {
       const pLines = [`${pad}ports:`]
       for (const p of validPorts) {
+        const hp = p.hostPort.trim()
+        const cp = p.containerPort.trim()
         const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
         const proto = (p.protocol || 'tcp').toLowerCase()
         const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-        const spec = `${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}`
+        const spec = hp ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
         pLines.push(`${itemPad}- "${escapeYamlDoubleQuoted(spec)}"`)
       }
       applyKeyPatch(work, 'ports', pLines)
@@ -2155,14 +2159,16 @@ export function buildComposeYamlFromConfig(
   const validPorts =
     net === 'host' || net === 'none'
       ? []
-      : cfg.ports.filter((p) => Boolean(p.hostPort.trim()) && Boolean(p.containerPort.trim()))
+      : cfg.ports.filter((p) => Boolean(p.containerPort.trim()))
   if (validPorts.length > 0) {
     lines.push('    ports:')
     for (const p of validPorts) {
+      const hp = p.hostPort.trim()
+      const cp = p.containerPort.trim()
       const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
       const proto = (p.protocol || 'tcp').toLowerCase()
       const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-      const spec = `${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}`
+      const spec = hp ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
       lines.push(`      - "${escapeYamlDoubleQuoted(spec)}"`)
     }
   }

@@ -973,7 +973,7 @@ export default function ConfigVisualEditor({
         )
         if (od) {
           draft.devices = draft.devices.map((cd) => {
-            if ((cd.containerPath || xOrHost(cd)) !== it.itemKey) return cd
+            if (xOrHost(cd) !== it.itemKey) return cd
             const restored = { ...cd, hostPath: od.hostPath }
             if (od.permissions && od.permissions.trim() !== '') {
               restored.permissions = od.permissions

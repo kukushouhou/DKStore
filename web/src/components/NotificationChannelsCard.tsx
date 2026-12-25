@@ -60,17 +60,9 @@ export default function NotificationChannelsCard() {
     providers.find((p) => p.type === chType)?.name ?? chType
 
   const handleIntervalChange = async (nextVal: number) => {
-    if (nextVal === curInterval || savingInterval) return
+    if (nextVal === curInterval || savingInterval || !settingsQuery.data) return
     setSavingInterval(true)
-    const base: AppSettings = settingsQuery.data ?? {
-      locale,
-      progressStyle: useUIStore.getState().progressStyle,
-      checkIntervalHours: nextVal,
-      channel: '',
-      webhookUrl: '',
-      telegramBotToken: '',
-      telegramChatId: '',
-    }
+    const base: AppSettings = settingsQuery.data
     try {
       const updated = await api.saveSettings({
         ...base,
@@ -242,7 +234,7 @@ export default function NotificationChannelsCard() {
                 size={isMobile ? 'small' : 'middle'}
                 block={isMobile}
                 style={isMobile ? { width: '100%' } : undefined}
-                disabled={savingInterval || settingsQuery.isLoading}
+                disabled={savingInterval || settingsQuery.isLoading || settingsQuery.isError || !settingsQuery.data}
                 value={curInterval}
                 onChange={(v) => void handleIntervalChange(Number(v))}
                 options={[

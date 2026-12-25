@@ -315,6 +315,7 @@ export function detectComposeOverwriteRisks(
   const volRegex = /^\s*-\s*["']?(\/[A-Za-z0-9._\-/]+):/
   const sourceRegex = /^\s*source:\s*["']?(\/[A-Za-z0-9._\-/]+)["']?\s*$/
 
+  // NOTE: 覆盖风险检测为非阻塞辅助提示，保持轻量 ASCII/无引号正则扫描即可，不引入复杂全量 YAML 解析。
   for (const line of lines) {
     const m = volRegex.exec(line) || sourceRegex.exec(line)
     if (m && m[1]) {
@@ -333,6 +334,7 @@ export function detectComposeOverwriteRisks(
   const envMapRegex =
     /^\s*([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|KEY|TOKEN)[A-Z0-9_]*)\s*:\s*(.+?)\s*$/i
 
+  // NOTE: 覆盖风险检测为非阻塞辅助提示，保持轻量 ASCII/无引号正则扫描即可，不引入复杂全量 YAML 解析。
   for (const line of lines) {
     const m = envListRegex.exec(line) || envMapRegex.exec(line)
     if (m && m[1] && m[2]) {

@@ -220,9 +220,10 @@ function DeleteAppModalBody({
     setSubmitting(true)
     onSubmittingChange(true)
     try {
+      const effectiveDeleteImages = deleteImages && images.length > 0
       if (composeRemoval) {
         await composeRemoval.onConfirm({
-          deleteImages,
+          deleteImages: effectiveDeleteImages,
           fileIds: effectiveFileItems.map((f) => f.id),
         })
         setSecondConfirmOpen(false)
@@ -232,7 +233,7 @@ function DeleteAppModalBody({
 
       const res = await api.deleteApp({
         appKey,
-        deleteImages,
+        deleteImages: effectiveDeleteImages,
         fileIds: effectiveFileItems.map((f) => f.id),
       })
       setSecondConfirmOpen(false)
