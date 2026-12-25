@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowRightOutlined,
   CheckCircleFilled,
@@ -118,6 +118,22 @@ function AdGuardMiniIcon() {
   )
 }
 
+function detectDefaultSynologyDsmUrl(): string {
+  if (typeof window !== 'undefined' && window.location) {
+    const { protocol, port, origin, pathname } = window.location
+    if (pathname.startsWith('/dkstore/') && (protocol === 'http:' || protocol === 'https:')) {
+      return origin
+    }
+    if (protocol === 'https:' && port && port !== '8090') {
+      return `https://127.0.0.1:${port}`
+    }
+    if (protocol === 'http:' && port && port !== '8090') {
+      return `http://127.0.0.1:${port}`
+    }
+  }
+  return 'http://127.0.0.1:5000'
+}
+
 export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
   const { t } = useI18n()
   const { token } = theme.useToken()
@@ -164,13 +180,32 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
   // 步骤 2（套件安装模式：当场绑定本机表单状态）
   const [spkMode, setSpkMode] = useState<'dsm_api' | 'ssh'>('dsm_api')
   const [hostName, setHostName] = useState('')
-  const [dsmUrl, setDsmUrl] = useState('http://127.0.0.1:5000')
+  const [dsmUrl, setDsmUrl] = useState(() => detectDefaultSynologyDsmUrl())
   const [sshAddress, setSshAddress] = useState('127.0.0.1')
   const [sshPort, setSshPort] = useState<number>(22)
   const [username, setUsername] = useState('')
   const [secret, setSecret] = useState('')
   const [connecting, setConnecting] = useState(false)
+  const connectingRef = useRef(false)
+  const finishingRef = useRef(false)
   const [whyModalOpen, setWhyModalOpen] = useState(false)
+
+  // 监听后端鉴权与本机接入状态变化，自动收敛第 2/3 步（避免自动接入后仍卡第 2 步、或掉线/重置后卡在后续步骤）
+  useEffect(() => {
+    if (!authStatus || step === 1) return
+    if (authStatus.mode === 'setup_required') {
+      onStepChange?.(false)
+      setStep(1)
+      return
+    }
+    if (!authStatus.authenticated) {
+      onStepChange?.(false)
+      return
+    }
+    if (step === 2 && authStatus.hasLocalHost) {
+      setStep(3)
+    }
+  }, [authStatus, onStepChange, step])
 
   // 2FA 即时弹窗状态
   const [otpModalOpen, setOtpModalOpen] = useState(false)
@@ -206,6 +241,9 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
       setPw('')
       setPw2('')
       message.success(t.auth.setupDone)
+      qc.setQueryData<AuthStatus>(['authStatus'], (prev) =>
+        prev ? { ...prev, mode: 'password', authenticated: true } : prev,
+      )
       onStepChange?.(true)
       if (!needsStep2) {
         setStep(3)
@@ -223,6 +261,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
   }
 
   const submitSpkHost = async (extraOtp?: string) => {
+    if (connectingRef.current) return
     const finalName = hostName.trim() || t.auth.spkDefaultName
     const payload: HostInput =
       spkMode === 'dsm_api'
@@ -230,7 +269,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
             name: finalName,
             kind: 'synology',
             transport: 'dsm_api',
-            dsmUrl: dsmUrl.trim() || 'http://127.0.0.1:5000',
+            dsmUrl: dsmUrl.trim() || detectDefaultSynologyDsmUrl(),
             dsmUser: username.trim(),
             dsmSecret: secret,
             dsmOtpCode: extraOtp?.trim() || undefined,
@@ -247,6 +286,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
             sshSecret: secret,
           }
 
+    connectingRef.current = true
     setConnecting(true)
     try {
       await api.createHost(payload)
@@ -261,12 +301,16 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
         if (e.testResult?.deviceTokenNonce) {
           setDeviceTokenNonce(e.testResult.deviceTokenNonce)
         }
+        if (extraOtp?.trim()) {
+          message.error(e.message)
+        }
         setOtpCode('')
         setOtpModalOpen(true)
         return
       }
       message.error((e as Error).message)
     } finally {
+      connectingRef.current = false
       setConnecting(false)
     }
   }
@@ -279,6 +323,8 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
   }
 
   const finishWizard = async () => {
+    if (finishingRef.current) return
+    finishingRef.current = true
     setFinishing(true)
     try {
       await api.saveSelfUpdateConfig(suCfg)
@@ -288,6 +334,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
     } catch (e) {
       showApiError(e)
     } finally {
+      finishingRef.current = false
       setFinishing(false)
     }
   }

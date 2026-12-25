@@ -236,7 +236,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     const jobState = activeJob?.state
-    if (localSucceeded || (jobState !== 'running' && jobState !== 'restarting')) {
+    if (localSucceeded || uploadingPkg || (jobState !== 'running' && jobState !== 'restarting')) {
       sawRestartDisconnectRef.current = false
       pollErrCountRef.current = 0
       return
@@ -245,8 +245,19 @@ export default function SettingsPage() {
     let timer: ReturnType<typeof setTimeout> | undefined
     const beforeVersion = selfUpdateQuery.data?.currentVersion || healthQuery.data?.version || ''
     const beforeCommit = healthQuery.data?.commit || ''
+    const beforeRolledBackVer = selfUpdateQuery.data?.rolledBackVersion || ''
+    const beforeRolledBackErr = selfUpdateQuery.data?.rolledBackError || ''
 
-    const beforeRolledBack = selfUpdateQuery.data?.rolledBackVersion || ''
+    const hasFreshRollback = (st: { rolledBackVersion?: string; rolledBackError?: string }) => {
+      const nextVer = st.rolledBackVersion || ''
+      const nextErr = st.rolledBackError || ''
+      if (!nextVer && !nextErr) return false
+      return (
+        nextVer !== beforeRolledBackVer ||
+        nextErr !== beforeRolledBackErr ||
+        sawRestartDisconnectRef.current
+      )
+    }
 
     const pollRunning = async () => {
       try {
@@ -260,7 +271,7 @@ export default function SettingsPage() {
           }
         } else {
           // 后端已快速完成重启且不再持有内存 job：收敛退出轮询并核验最终状态
-          if (st.rolledBackVersion && st.rolledBackVersion !== beforeRolledBack) {
+          if (hasFreshRollback(st)) {
             setLocalJob(null)
             qc.setQueryData(['selfUpdate', locale], st)
             return
@@ -289,6 +300,11 @@ export default function SettingsPage() {
         if (!likelyInstalling) {
           if (pollErrCountRef.current < 10) {
             timer = setTimeout(pollRunning, 750)
+          } else {
+            // 连续轮询超时收敛状态，避免升级动画永久卡死
+            setLocalJob(null)
+            void qc.invalidateQueries({ queryKey: ['selfUpdate'] })
+            showApiError(err)
           }
           return
         }
@@ -320,7 +336,7 @@ export default function SettingsPage() {
             try {
               const su = await api.selfUpdateStatus(false)
               if (cancelled) return
-              if (su.rolledBackVersion && su.rolledBackVersion !== beforeRolledBack) {
+              if (hasFreshRollback(su)) {
                 setLocalJob(null)
                 qc.setQueryData(['selfUpdate', locale], su)
                 return
@@ -340,6 +356,11 @@ export default function SettingsPage() {
       }
       if (!cancelled && attempt < 45) {
         timer = setTimeout(() => void pollRestarting(attempt + 1), 650)
+      } else if (!cancelled) {
+        // 轮询达上限后收敛退出动画并回刷最新状态
+        setLocalJob(null)
+        void qc.invalidateQueries({ queryKey: ['selfUpdate'] })
+        void qc.invalidateQueries({ queryKey: ['health'] })
       }
     }
 
@@ -358,8 +379,13 @@ export default function SettingsPage() {
     healthQuery.data?.commit,
     healthQuery.data?.version,
     localSucceeded,
+    locale,
+    qc,
     selfUpdateQuery.data?.currentVersion,
+    selfUpdateQuery.data?.rolledBackError,
+    selfUpdateQuery.data?.rolledBackVersion,
     t.selfUpdate.upgradedReloading,
+    uploadingPkg,
   ])
 
   const [credModalOpen, setCredModalOpen] = useState(false)
@@ -367,9 +393,12 @@ export default function SettingsPage() {
   const [oldPw, setOldPw] = useState('')
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
+  const [updatingPw, setUpdatingPw] = useState(false)
+  const updatingPwRef = useRef(false)
   const isPasswordSet = authQuery.data?.passwordSet !== false
 
   const onUpdatePw = async () => {
+    if (updatingPwRef.current) return
     if (isPasswordSet && (!oldPw || !newPw)) {
       message.error(t.settings.pwRequired)
       return
@@ -386,6 +415,8 @@ export default function SettingsPage() {
       message.error(t.settings.pwMismatch)
       return
     }
+    updatingPwRef.current = true
+    setUpdatingPw(true)
     try {
       await api.setPassword(isPasswordSet ? oldPw : '', newPw)
       setOldPw('')
@@ -395,6 +426,9 @@ export default function SettingsPage() {
       message.success(isPasswordSet ? t.settings.pwUpdated : t.settings.pwSetMsg)
     } catch (e) {
       showApiError(e)
+    } finally {
+      updatingPwRef.current = false
+      setUpdatingPw(false)
     }
   }
 
@@ -433,6 +467,9 @@ export default function SettingsPage() {
     try {
       const res = await api.saveSelfUpdateConfig(suCfg)
       setSuCfg(res.config)
+      qc.setQueryData(['selfUpdate', locale], (prev: typeof selfUpdateQuery.data) =>
+        prev ? { ...prev, config: res.config } : prev,
+      )
       setShowSuSettings(false)
       message.success(t.selfUpdate.savedMsg)
       const fresh = await api.selfUpdateStatus(true)
@@ -727,7 +764,12 @@ export default function SettingsPage() {
               <Button
                 type="text"
                 size="small"
-                onClick={() => setShowSuSettings((v) => !v)}
+                onClick={() => {
+                  if (showSuSettings && selfUpdateQuery.data?.config) {
+                    setSuCfg(selfUpdateQuery.data.config)
+                  }
+                  setShowSuSettings((v) => !v)
+                }}
                 style={{
                   color: showSuSettings ? token.colorPrimary : token.colorTextSecondary,
                   background: showSuSettings ? token.colorFillSecondary : undefined,
@@ -812,8 +854,7 @@ export default function SettingsPage() {
                           {t.selfUpdate.statusChecking}
                         </div>
                       </>
-                    ) : localSucceeded ||
-                      (!hasSuUpdate && !isUpgrading && activeJob?.state !== 'failed') ? (
+                    ) : localSucceeded || (!hasSuUpdate && !isUpgrading) ? (
                       <>
                         <div
                           style={{
@@ -975,7 +1016,9 @@ export default function SettingsPage() {
                     extraRightAction={
                       <Upload
                         showUploadList={false}
+                        disabled={isUpgrading || uploadingPkg}
                         beforeUpload={(file) => {
+                          if (isUpgrading || uploadingPkg) return false
                           void onUploadPackage(file)
                           return false
                         }}
@@ -1244,7 +1287,11 @@ export default function SettingsPage() {
             />
           </Col>
           <Col xs={24} md={isPasswordSet ? 3 : 6}>
-            <Button type={isPasswordSet ? 'default' : 'primary'} onClick={onUpdatePw}>
+            <Button
+              type={isPasswordSet ? 'default' : 'primary'}
+              loading={updatingPw}
+              onClick={onUpdatePw}
+            >
               {isPasswordSet ? t.settings.updatePw : t.settings.setPwBtn}
             </Button>
           </Col>
