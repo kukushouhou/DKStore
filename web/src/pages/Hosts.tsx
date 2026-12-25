@@ -295,10 +295,46 @@ export default function HostsPage() {
     setModalOpen(true)
   }
 
+  const sanitizeHostPayload = (raw: HostInput): HostInput => {
+    const out: HostInput = { ...raw }
+    if (out.transport === 'local') {
+      delete out.address
+      delete out.port
+      delete out.sshUser
+      delete out.sshAuth
+      delete out.sshSecret
+      delete out.sshPassphrase
+      delete out.dsmUrl
+      delete out.dsmUser
+      delete out.dsmSecret
+      delete out.dsmOtpCode
+      delete out.deviceTokenNonce
+    } else if (out.transport === 'dsm_api') {
+      delete out.address
+      delete out.port
+      delete out.sshUser
+      delete out.sshAuth
+      delete out.sshSecret
+      delete out.sshPassphrase
+    } else if (out.transport === 'ssh') {
+      if (out.sshAuth !== 'key') {
+        delete out.sshPassphrase
+      }
+      if (!out.dsmUrl?.trim()) {
+        delete out.dsmUrl
+        delete out.dsmUser
+        delete out.dsmSecret
+        delete out.dsmOtpCode
+        delete out.deviceTokenNonce
+      }
+    }
+    return out
+  }
+
   const testSeqRef = useRef(0)
   const runTest = async (extraOtp?: string) => {
     const seq = ++testSeqRef.current
-    const vals = { ...(form.getFieldsValue(true) as HostInput) }
+    const vals = sanitizeHostPayload(form.getFieldsValue(true) as HostInput)
     if (extraOtp?.trim()) {
       vals.dsmOtpCode = extraOtp.trim()
     }
@@ -348,7 +384,7 @@ export default function HostsPage() {
     } catch {
       return
     }
-    const vals = { ...(form.getFieldsValue(true) as HostInput) }
+    const vals = sanitizeHostPayload(form.getFieldsValue(true) as HostInput)
     if (extraOtp?.trim()) {
       vals.dsmOtpCode = extraOtp.trim()
     }
@@ -804,7 +840,10 @@ export default function HostsPage() {
                   <Col xs={24} sm={12}>
                     <Form.Item name="sshAuth" label={t.hosts.authTypeLabel}>
                       <Radio.Group
-                        onChange={() => form.setFields([{ name: 'sshSecret', errors: [] }])}
+                        onChange={() => {
+                          form.setFieldsValue({ sshSecret: '', sshPassphrase: '' })
+                          form.setFields([{ name: 'sshSecret', errors: [] }])
+                        }}
                       >
                         <Radio value="password">{t.hosts.authPassword}</Radio>
                         <Radio value="key">{t.hosts.authKey}</Radio>

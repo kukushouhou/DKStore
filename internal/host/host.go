@@ -174,27 +174,29 @@ type Registry struct {
 	rtClosed      bool
 	openAdapterFn func(ctx context.Context, hostID string) (platform.Adapter, *Host, error)
 	infoProbeAt   map[string]time.Time
-	bgEnabled     bool
-	bgCtx         context.Context
-	bgCancel      context.CancelFunc
-	bgRefreshing  map[string]bool
-	mirrorSyncing map[string]bool
-	bgWg          sync.WaitGroup
+	bgEnabled        bool
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
+	bgRefreshing     map[string]bool
+	bgRefreshPending map[string]bool
+	mirrorSyncing    map[string]bool
+	bgWg             sync.WaitGroup
 }
 
 // NewRegistry 创建主机注册表。
 func NewRegistry(st *store.Store, box *secret.Box) *Registry {
 	return &Registry{
-		st:            st,
-		box:           box,
-		tokens:        make(map[string]stashedToken),
-		dsmPool:       make(map[string]*pooledDSMSession),
-		rtPool:        make(map[string]*pooledRuntimeAdapter),
-		rtInflight:    make(map[string]*dialRuntimeCall),
-		rtGen:         make(map[string]uint64),
-		infoProbeAt:   make(map[string]time.Time),
-		bgRefreshing:  make(map[string]bool),
-		mirrorSyncing: make(map[string]bool),
+		st:               st,
+		box:              box,
+		tokens:           make(map[string]stashedToken),
+		dsmPool:          make(map[string]*pooledDSMSession),
+		rtPool:           make(map[string]*pooledRuntimeAdapter),
+		rtInflight:       make(map[string]*dialRuntimeCall),
+		rtGen:            make(map[string]uint64),
+		infoProbeAt:      make(map[string]time.Time),
+		bgRefreshing:     make(map[string]bool),
+		bgRefreshPending: make(map[string]bool),
+		mirrorSyncing:    make(map[string]bool),
 	}
 }
 
@@ -213,11 +215,19 @@ func (r *Registry) EnableBackgroundCollector(parent context.Context) {
 }
 
 // RefreshRuntimeAsync 在后台异步采集指定主机（为空表示全部主机）的最新容器运行态并落库到 host_runtime_snapshot。
-// 仅在 EnableBackgroundCollector 开启后执行，相同 hostID 并发触发自动合并去重。
+// 仅在 EnableBackgroundCollector 开启后执行，相同 hostID 并发触发自动合并去重并记录 pending，不丢弃在途变更刷新。
 func (r *Registry) RefreshRuntimeAsync(hostID string) {
 	key := strings.TrimSpace(hostID)
 	r.rtMu.Lock()
-	if !r.bgEnabled || r.bgCtx == nil || r.bgCtx.Err() != nil || r.bgRefreshing[key] {
+	if !r.bgEnabled || r.bgCtx == nil || r.bgCtx.Err() != nil {
+		r.rtMu.Unlock()
+		return
+	}
+	if r.bgRefreshing[key] {
+		if r.bgRefreshPending == nil {
+			r.bgRefreshPending = make(map[string]bool)
+		}
+		r.bgRefreshPending[key] = true
 		r.rtMu.Unlock()
 		return
 	}
@@ -227,16 +237,24 @@ func (r *Registry) RefreshRuntimeAsync(hostID string) {
 	r.rtMu.Unlock()
 
 	go func() {
-		defer func() {
+		defer r.bgWg.Done()
+		for {
+			cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			_, _ = r.ListRuntimeContainers(cCtx, key, true)
+			_, _ = r.ListHostMetrics(cCtx, key)
+			cancel()
+
 			r.rtMu.Lock()
+			if r.bgRefreshPending[key] && r.bgEnabled && r.bgCtx != nil && r.bgCtx.Err() == nil {
+				delete(r.bgRefreshPending, key)
+				r.rtMu.Unlock()
+				continue
+			}
 			delete(r.bgRefreshing, key)
+			delete(r.bgRefreshPending, key)
 			r.rtMu.Unlock()
-			r.bgWg.Done()
-		}()
-		cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		_, _ = r.ListRuntimeContainers(cCtx, key, true)
-		_, _ = r.ListHostMetrics(cCtx, key)
+			return
+		}
 	}()
 }
 
@@ -384,124 +402,127 @@ func (r *Registry) makeReleaseFn(hostID string, ent *pooledRuntimeAdapter) func(
 }
 
 func (r *Registry) acquireRuntimeAdapter(ctx context.Context, hostID string) (platform.Adapter, bool, func(bool), error) {
-	now := time.Now()
-	var stale []platform.Adapter
+	for {
+		now := time.Now()
+		var stale []platform.Adapter
 
-	r.rtMu.Lock()
-	if r.rtClosed {
-		r.rtMu.Unlock()
-		return nil, false, nil, context.Canceled
-	}
-	if r.rtGen == nil {
-		r.rtGen = make(map[string]uint64)
-	}
-	for id, e := range r.rtPool {
-		if e.refs <= 0 && now.Sub(e.lastUsed) > runtimeAdapterIdleTTL {
-			e.evicted = true
-			delete(r.rtPool, id)
-			stale = append(stale, e.ad)
+		r.rtMu.Lock()
+		if r.rtClosed {
+			r.rtMu.Unlock()
+			return nil, false, nil, context.Canceled
 		}
-	}
-	if ent := r.rtPool[hostID]; ent != nil && !ent.evicted {
-		ent.refs++
-		ent.lastUsed = now
+		if r.rtGen == nil {
+			r.rtGen = make(map[string]uint64)
+		}
+		for id, e := range r.rtPool {
+			if e.refs <= 0 && now.Sub(e.lastUsed) > runtimeAdapterIdleTTL {
+				e.evicted = true
+				delete(r.rtPool, id)
+				stale = append(stale, e.ad)
+			}
+		}
+		if ent := r.rtPool[hostID]; ent != nil && !ent.evicted {
+			ent.refs++
+			ent.lastUsed = now
+			rel := r.makeReleaseFn(hostID, ent)
+			r.rtMu.Unlock()
+			for _, ad := range stale {
+				_ = ad.Close()
+			}
+			return ent.ad, true, rel, nil
+		}
+		curGen := r.rtGen[hostID]
+		if dc := r.rtInflight[hostID]; dc != nil && dc.gen == curGen {
+			r.rtMu.Unlock()
+			for _, ad := range stale {
+				_ = ad.Close()
+			}
+			select {
+			case <-dc.done:
+				if dc.err != nil {
+					return nil, false, nil, dc.err
+				}
+				r.rtMu.Lock()
+				if r.rtClosed {
+					r.rtMu.Unlock()
+					return nil, false, nil, context.Canceled
+				}
+				ent := dc.ent
+				if ent != nil && !ent.evicted && r.rtGen[hostID] == dc.gen {
+					ent.refs++
+					ent.lastUsed = time.Now()
+					rel := r.makeReleaseFn(hostID, ent)
+					r.rtMu.Unlock()
+					return ent.ad, true, rel, nil
+				}
+				r.rtMu.Unlock()
+				// 唤醒后原拨号已被驱逐或代数变化，循环重检 rtPool/rtInflight 防止并发拨号踩踏
+				continue
+			case <-ctx.Done():
+				return nil, false, nil, ctx.Err()
+			}
+		}
+
+		dialGen := curGen
+		dc := &dialRuntimeCall{gen: dialGen, done: make(chan struct{})}
+		r.rtInflight[hostID] = dc
+		openFn := r.openAdapterFn
+		r.rtMu.Unlock()
+		for _, ad := range stale {
+			_ = ad.Close()
+		}
+		if openFn == nil {
+			openFn = r.OpenAdapter
+		}
+
+		dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		ad, _, err := openFn(dialCtx, hostID)
+		cancel()
+
+		r.rtMu.Lock()
+		if r.rtInflight[hostID] == dc {
+			delete(r.rtInflight, hostID)
+		}
+		if err != nil {
+			dc.err = err
+			close(dc.done)
+			r.rtMu.Unlock()
+			return nil, false, nil, err
+		}
+		if r.rtClosed || r.rtGen[hostID] != dialGen {
+			evictErr := errRuntimeAdapterEvicted
+			if r.rtClosed {
+				evictErr = context.Canceled
+			}
+			dc.err = evictErr
+			close(dc.done)
+			r.rtMu.Unlock()
+			_ = ad.Close()
+			return nil, false, nil, evictErr
+		}
+
+		var replacedToClose platform.Adapter
+		if prev := r.rtPool[hostID]; prev != nil {
+			prev.evicted = true
+			if prev.refs <= 0 {
+				replacedToClose = prev.ad
+			}
+		}
+		ent := &pooledRuntimeAdapter{
+			ad:       ad,
+			refs:     1,
+			lastUsed: time.Now(),
+		}
+		r.rtPool[hostID] = ent
+		dc.ent = ent
+		close(dc.done)
 		rel := r.makeReleaseFn(hostID, ent)
 		r.rtMu.Unlock()
-		for _, ad := range stale {
-			_ = ad.Close()
+		if replacedToClose != nil {
+			_ = replacedToClose.Close()
 		}
-		return ent.ad, true, rel, nil
+		return ad, false, rel, nil
 	}
-	curGen := r.rtGen[hostID]
-	if dc := r.rtInflight[hostID]; dc != nil && dc.gen == curGen {
-		r.rtMu.Unlock()
-		for _, ad := range stale {
-			_ = ad.Close()
-		}
-		stale = nil
-		select {
-		case <-dc.done:
-			if dc.err != nil {
-				return nil, false, nil, dc.err
-			}
-			r.rtMu.Lock()
-			if r.rtClosed {
-				r.rtMu.Unlock()
-				return nil, false, nil, context.Canceled
-			}
-			ent := dc.ent
-			if ent != nil && !ent.evicted && r.rtGen[hostID] == dc.gen {
-				ent.refs++
-				ent.lastUsed = time.Now()
-				rel := r.makeReleaseFn(hostID, ent)
-				r.rtMu.Unlock()
-				return ent.ad, true, rel, nil
-			}
-			curGen = r.rtGen[hostID]
-		case <-ctx.Done():
-			return nil, false, nil, ctx.Err()
-		}
-	}
-
-	dialGen := curGen
-	dc := &dialRuntimeCall{gen: dialGen, done: make(chan struct{})}
-	r.rtInflight[hostID] = dc
-	openFn := r.openAdapterFn
-	r.rtMu.Unlock()
-	for _, ad := range stale {
-		_ = ad.Close()
-	}
-	if openFn == nil {
-		openFn = r.OpenAdapter
-	}
-
-	dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	ad, _, err := openFn(dialCtx, hostID)
-	cancel()
-
-	r.rtMu.Lock()
-	if r.rtInflight[hostID] == dc {
-		delete(r.rtInflight, hostID)
-	}
-	if err != nil {
-		dc.err = err
-		close(dc.done)
-		r.rtMu.Unlock()
-		return nil, false, nil, err
-	}
-	if r.rtClosed || r.rtGen[hostID] != dialGen {
-		evictErr := errRuntimeAdapterEvicted
-		if r.rtClosed {
-			evictErr = context.Canceled
-		}
-		dc.err = evictErr
-		close(dc.done)
-		r.rtMu.Unlock()
-		_ = ad.Close()
-		return nil, false, nil, evictErr
-	}
-
-	var replacedToClose platform.Adapter
-	if prev := r.rtPool[hostID]; prev != nil {
-		prev.evicted = true
-		if prev.refs <= 0 {
-			replacedToClose = prev.ad
-		}
-	}
-	ent := &pooledRuntimeAdapter{
-		ad:       ad,
-		refs:     1,
-		lastUsed: time.Now(),
-	}
-	r.rtPool[hostID] = ent
-	dc.ent = ent
-	close(dc.done)
-	rel := r.makeReleaseFn(hostID, ent)
-	r.rtMu.Unlock()
-	if replacedToClose != nil {
-		_ = replacedToClose.Close()
-	}
-	return ad, false, rel, nil
 }
 
 // dbtx 同时被 *sql.DB 与 *sql.Tx 实现。
@@ -539,6 +560,9 @@ func (r *Registry) EnsureLocalHostAdded(ctx context.Context) (*Host, error) {
 	name := "本机 Docker"
 	kind := "docker"
 	switch hostauth.DetectInstallMode(hostauth.OSFS()) {
+	case hostauth.ModeSynology:
+		name = "本机群晖 NAS"
+		kind = "synology"
 	case hostauth.ModeFnOS:
 		name = "本机飞牛 NAS"
 		kind = "fnos"
@@ -854,7 +878,7 @@ func (r *Registry) synthesizeRuntimeFromInventory(ctx context.Context, h Host) [
 		}
 		cName := svcName
 		svcLabel := svcName
-		if srcStr == string(platform.SourceStandalone) || svcName == "main" {
+		if srcStr == string(platform.SourceStandalone) || srcStr == string(platform.SourceVendorManaged) {
 			cName = appName
 			svcLabel = ""
 		}
@@ -1123,7 +1147,7 @@ func (r *Registry) enrichRuntimeTrees(ctx context.Context, targets []Host, trees
 				if len(t.Containers) == 1 && len(appSvcs) == 1 {
 					matched = &appSvcs[0]
 				} else {
-					cNameLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Name), "/"))
+					cNameLow := strings.ToLower(stripHexRebuildPrefix(strings.TrimPrefix(strings.TrimSpace(c.Name), "/")))
 					projLow := strings.ToLower(strings.TrimSpace(t.Name))
 					for k := range appSvcs {
 						cand := &appSvcs[k]
@@ -1549,7 +1573,9 @@ func (r *Registry) RefreshHostsInfo(ctx context.Context) ([]Host, error) {
 				_, _ = r.st.DB.ExecContext(wCtx, `UPDATE host SET info_json=?, status='online', last_error='', last_seen_at=? WHERE id=?`, marshalInfo(info), now, item.ID)
 				wCancel()
 			}
-			_, _ = r.GetHostMirrors(hCtx, item.ID)
+			mCtx, mCancel := context.WithTimeout(ctx, 5*time.Second)
+			_, _ = r.GetHostMirrors(mCtx, item.ID)
+			mCancel()
 		}(h)
 	}
 	wg.Wait()
@@ -1586,6 +1612,16 @@ func normalizeInput(in *CreateOrUpdateInput, hasSavedDSMSecret bool) error {
 	}
 	switch in.Transport {
 	case "local":
+		in.Address = ""
+		in.Port = 0
+		in.SSHUser = ""
+		in.SSHAuth = ""
+		in.SSHSecret = ""
+		in.SSHPassphrase = ""
+		in.DSMURL = ""
+		in.DSMUser = ""
+		in.DSMSecret = ""
+		in.DSMOTPCode = ""
 	case "ssh":
 		if in.Address == "" || in.SSHUser == "" {
 			return i18n.NewHostError("host.ssh_required", nil)
@@ -1596,8 +1632,17 @@ func normalizeInput(in *CreateOrUpdateInput, hasSavedDSMSecret bool) error {
 		if in.SSHAuth == "" {
 			in.SSHAuth = "password"
 		}
+		if in.SSHAuth != "key" {
+			in.SSHPassphrase = ""
+		}
 	case "dsm_api":
 		in.Kind = "synology"
+		in.Address = ""
+		in.Port = 0
+		in.SSHUser = ""
+		in.SSHAuth = ""
+		in.SSHSecret = ""
+		in.SSHPassphrase = ""
 		if in.DSMURL == "" || in.DSMUser == "" || (in.DSMSecret == "" && !hasSavedDSMSecret) {
 			return i18n.NewHostError("host.dsm_required", nil)
 		}
@@ -1626,7 +1671,7 @@ func loadRefs(ctx context.Context, q dbtx, id string) (hostRefs, error) {
 // fillSavedCredentials 在输入未重填密码 / 私钥 / 设备令牌时，加载已保存的凭据用于实时连接（Update 与编辑时测试连接共用）。
 // 返回已保存的设备令牌明文（用于判断令牌是否变化）。
 func (r *Registry) fillSavedCredentials(ctx context.Context, cur *Host, refs hostRefs, in *CreateOrUpdateInput) (savedDID string, err error) {
-	if in.SSHSecret == "" && refs.ssh != "" && in.Transport == "ssh" {
+	if in.SSHSecret == "" && refs.ssh != "" && in.Transport == "ssh" && cur.Transport == "ssh" && in.SSHAuth == cur.SSHAuth {
 		raw, err := r.loadSecret(ctx, r.st.DB, refs.ssh)
 		if err != nil {
 			return "", i18n.NewHostError("host.secret_load", err)
@@ -1641,7 +1686,8 @@ func (r *Registry) fillSavedCredentials(ctx context.Context, cur *Host, refs hos
 			in.SSHSecret = raw
 		}
 	}
-	if in.DSMSecret == "" && refs.dsm != "" {
+	sameDSMAccount := strings.TrimSpace(in.DSMURL) != "" && in.DSMURL == cur.DSMURL && in.DSMUser == cur.DSMUser
+	if in.DSMSecret == "" && refs.dsm != "" && sameDSMAccount {
 		raw, err := r.loadSecret(ctx, r.st.DB, refs.dsm)
 		if err != nil {
 			return "", i18n.NewHostError("host.secret_load", err)
@@ -1649,7 +1695,7 @@ func (r *Registry) fillSavedCredentials(ctx context.Context, cur *Host, refs hos
 		in.DSMSecret = raw
 	}
 	// 设备令牌与 DSM 地址 + 账号绑定，二者未改动时才复用
-	if refs.did != "" && in.DSMURL == cur.DSMURL && in.DSMUser == cur.DSMUser {
+	if refs.did != "" && sameDSMAccount {
 		if tok, err := r.loadSecret(ctx, r.st.DB, refs.did); err == nil {
 			savedDID = tok
 			if in.DSMDeviceToken == "" {
@@ -1779,8 +1825,16 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 	if in.SSHAuth == "" {
 		in.SSHAuth = cur.SSHAuth
 	}
-	if err := normalizeInput(&in, refs.dsm != ""); err != nil {
+	sameDSMAccount := strings.TrimSpace(in.DSMURL) != "" && in.DSMURL == cur.DSMURL && in.DSMUser == cur.DSMUser
+	if err := normalizeInput(&in, refs.dsm != "" && sameDSMAccount); err != nil {
 		return nil, err
+	}
+	if in.Transport == "local" {
+		var localCnt int
+		_ = r.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM host WHERE transport = 'local' AND id <> ?`, id).Scan(&localCnt)
+		if localCnt > 0 {
+			return nil, i18n.NewHostError("host.err.local_exists", nil)
+		}
 	}
 	in.SSHHostKey = ""
 	in.DSMDeviceToken = ""
@@ -1813,7 +1867,12 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 	var obsolete []string
 	err = r.withTx(ctx, func(tx *sql.Tx) error {
 		sshRef, dsmRef, didRef := refs.ssh, refs.dsm, refs.did
-		if in.Transport == "ssh" && in.SSHSecret != "" {
+		if in.Transport != "ssh" {
+			if sshRef != "" {
+				obsolete = append(obsolete, sshRef)
+				sshRef = ""
+			}
+		} else if in.SSHSecret != "" {
 			blob, _ := json.Marshal(sshSecretPayload{Secret: in.SSHSecret, Passphrase: in.SSHPassphrase})
 			ref, err := r.saveSecret(ctx, tx, string(blob))
 			if err != nil {
@@ -1823,6 +1882,11 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 				obsolete = append(obsolete, sshRef)
 			}
 			sshRef = ref
+		} else if cur.Transport != "ssh" || in.SSHAuth != cur.SSHAuth {
+			if sshRef != "" {
+				obsolete = append(obsolete, sshRef)
+				sshRef = ""
+			}
 		}
 		if in.Transport != "dsm_api" && strings.TrimSpace(in.DSMURL) == "" {
 			if dsmRef != "" {
@@ -1843,8 +1907,11 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 					obsolete = append(obsolete, dsmRef)
 				}
 				dsmRef = ref
+			} else if !sameDSMAccount && dsmRef != "" {
+				obsolete = append(obsolete, dsmRef)
+				dsmRef = ""
 			}
-			// 令牌与已保存值相同时不重复写入
+			// 令牌与已保存值相同时不重复写入；更换 DSM 地址/账号时清理旧 2FA 设备令牌
 			if testRes.DeviceToken != "" && testRes.DeviceToken != savedDID {
 				ref, err := r.saveSecret(ctx, tx, testRes.DeviceToken)
 				if err != nil {
@@ -1854,6 +1921,9 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 					obsolete = append(obsolete, didRef)
 				}
 				didRef = ref
+			} else if !sameDSMAccount && didRef != "" {
+				obsolete = append(obsolete, didRef)
+				didRef = ""
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -1899,7 +1969,7 @@ func buildSaveVerifyError(res *TestResult, lang i18n.Lang) error {
 	}
 }
 
-// Delete 删除主机（级联删除其下的 app / service）及其加密凭据记录。
+// Delete 删除主机（级联删除其下的 app / service、孤儿 finding / ignore_rule）及其加密凭据记录。
 func (r *Registry) Delete(ctx context.Context, id string) error {
 	r.evictRuntimeAdapter(id)
 	r.closeDSMSession(id)
@@ -1910,6 +1980,18 @@ func (r *Registry) Delete(ctx context.Context, id string) error {
 			if errors.As(err, &he) {
 				return nil // 已不存在，视为删除成功
 			}
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM finding WHERE service_key IN (
+				SELECT s.key FROM service s JOIN app a ON s.app_key=a.key WHERE a.host_id=?
+			)`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM ignore_rule WHERE service_key IN (
+				SELECT s.key FROM service s JOIN app a ON s.app_key=a.key WHERE a.host_id=?
+			)`, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM host WHERE id=?`, id); err != nil {
@@ -2211,7 +2293,11 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 
 	var dsmSecret, dsmDeviceToken string
 	if refs.dsm != "" {
-		dsmSecret, _ = r.loadSecret(ctx, r.st.DB, refs.dsm)
+		sec, secErr := r.loadSecret(ctx, r.st.DB, refs.dsm)
+		if secErr != nil {
+			return nil, h, i18n.NewHostError("host.secret_load", secErr)
+		}
+		dsmSecret = sec
 	}
 	if refs.did != "" {
 		dsmDeviceToken, _ = r.loadSecret(ctx, r.st.DB, refs.did)
@@ -2237,11 +2323,13 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 	if h.Transport == "dsm_api" {
 		h.TransportMode = "dsm_api"
 		ad := newSynologyAdapter(nil)
-		// 首次建立或重连时确保已拥有有效 SID：登录失败时立即标记离线
+		// 首次建立或重连时确保已拥有有效 SID：登录失败时使用独立超时上下文标记离线
 		if err := ad.Login(ctx); err != nil {
 			_ = ad.Close()
 			if !errors.Is(ctx.Err(), context.Canceled) {
-				r.MarkOffline(ctx, h.ID, err)
+				wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				r.MarkOffline(wCtx, h.ID, err)
+				wCancel()
 			}
 			h.Status = "offline"
 			h.LastError = i18n.EncodeHostConnError(err)
@@ -2252,6 +2340,10 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 	if h.Transport == "local" {
 		tr := transport.NewLocal("")
 		if h.Kind == "synology" || isSynologyTarget(ctx, tr) {
+			if h.Kind != "synology" {
+				h.Kind = "synology"
+				_, _ = r.st.DB.ExecContext(ctx, `UPDATE host SET kind='synology' WHERE id=?`, h.ID)
+			}
 			return newSynologyAdapter(tr), h, nil
 		}
 		return docker.New(h.ID, tr), h, nil
@@ -2286,7 +2378,9 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 	}
 	if err != nil {
 		if !errors.Is(ctx.Err(), context.Canceled) {
-			r.MarkOffline(ctx, h.ID, err)
+			wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			r.MarkOffline(wCtx, h.ID, err)
+			wCancel()
 		}
 		h.Status = "offline"
 		h.LastError = i18n.EncodeHostConnError(err)
@@ -2395,6 +2489,23 @@ func normalizeDSMTokenURL(raw string) string {
 	return strings.ToLower(strings.TrimRight(u, "/"))
 }
 
+func stripHexRebuildPrefix(name string) string {
+	if len(name) > 13 && name[12] == '_' {
+		allHex := true
+		for i := 0; i < 12; i++ {
+			c := name[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			return name[13:]
+		}
+	}
+	return name
+}
+
 func (r *Registry) persistRefreshedDeviceToken(ctx context.Context, hostID, newDID string) {
 	if r.st == nil || r.st.DB == nil || newDID == "" {
 		return
@@ -2403,7 +2514,12 @@ func (r *Registry) persistRefreshedDeviceToken(ctx context.Context, hostID, newD
 	defer cancel()
 	_ = r.withTx(pCtx, func(tx *sql.Tx) error {
 		var curDIDRef string
-		_ = tx.QueryRowContext(pCtx, `SELECT COALESCE(dsm_device_token_ref,'') FROM host WHERE id=?`, hostID).Scan(&curDIDRef)
+		if err := tx.QueryRowContext(pCtx, `SELECT COALESCE(dsm_device_token_ref,'') FROM host WHERE id=?`, hostID).Scan(&curDIDRef); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil // 主机已解绑，禁止写入孤儿密钥
+			}
+			return err
+		}
 		ref, err := r.saveSecret(pCtx, tx, newDID)
 		if err != nil {
 			return err

@@ -256,16 +256,54 @@ func (r *Registry) ListHostMirrorContainers(ctx context.Context, hostID string) 
 		apps, _ = r.ListRuntimeContainers(lCtx, hostID, false)
 		cancel()
 	}
+	// 读取已配置私有仓库凭据作用域，避免测速抽检选中需要私有认证的镜像导致公开加速源误报受限/404
+	var privateScopes []string
+	if r.st != nil && r.st.DB != nil {
+		if rows, qErr := r.st.DB.QueryContext(ctx, `SELECT registry FROM registry_credential`); qErr == nil {
+			for rows.Next() {
+				var reg string
+				if rows.Scan(&reg) == nil {
+					norm := strings.ToLower(strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(reg), "https://"), "http://"), "/"))
+					if norm != "" && norm != "docker.io" {
+						privateScopes = append(privateScopes, norm)
+					}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	hasPrivateScope := func(src, repoPath string) bool {
+		if len(privateScopes) == 0 {
+			return false
+		}
+		target := strings.ToLower(src + "/" + repoPath)
+		for _, sc := range privateScopes {
+			if target == sc || strings.HasPrefix(target, sc+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
 	var out []platform.HostMirrorContainerItem
 	seen := make(map[string]bool)
 	for _, app := range apps {
+		if app.Source == platform.SourceVendorManaged {
+			continue
+		}
 		for _, c := range app.Containers {
+			if c.Uncomparable {
+				continue
+			}
 			rawImg := strings.TrimSpace(c.Image)
 			if rawImg == "" || strings.HasPrefix(rawImg, "sha256:") {
 				continue
 			}
 			src, repoPath, tag := docker.SplitImageRegistryAndRepoPath(rawImg)
 			if src == "" || repoPath == "" {
+				continue
+			}
+			if hasPrivateScope(src, repoPath) {
 				continue
 			}
 			fullImg := repoPath + ":" + tag
@@ -309,8 +347,10 @@ func parseProbeCandidateForSource(source, rawTarget string) platform.MirrorProbe
 	if s == "" {
 		return platform.MirrorProbeCandidate{}
 	}
+	var digestRef string
 	if at := strings.IndexByte(s, '@'); at >= 0 {
-		s = s[:at]
+		digestRef = strings.TrimSpace(s[at+1:])
+		s = strings.TrimSpace(s[:at])
 	}
 	tag := "latest"
 	lastSlash := strings.LastIndexByte(s, '/')
@@ -321,6 +361,9 @@ func parseProbeCandidateForSource(source, rawTarget string) platform.MirrorProbe
 		if tag == "" {
 			tag = "latest"
 		}
+	} else if strings.HasPrefix(strings.ToLower(digestRef), "sha256:") {
+		// 无标签纯摘要引用保留 sha256:... 探针，不误改为 :latest
+		tag = digestRef
 	}
 	s = strings.Trim(s, "/")
 	if s == "" {
@@ -500,11 +543,11 @@ func (r *Registry) SearchRegistryRepositories(ctx context.Context, hostID, sourc
 	sCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	trySearch := func(hc *http.Client) ([]string, bool) {
+	trySearch := func(reqCtx context.Context, hc *http.Client) ([]string, bool) {
 		switch normSource {
 		case "docker.io":
 			u := "https://hub.docker.com/v2/search/repositories/?page_size=8&query=" + url.QueryEscape(q)
-			req, err := http.NewRequestWithContext(sCtx, http.MethodGet, u, nil)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 			if err != nil {
 				return nil, false
 			}
@@ -534,7 +577,7 @@ func (r *Registry) SearchRegistryRepositories(ctx context.Context, hostID, sourc
 			return out, true
 		case "quay.io":
 			u := "https://quay.io/api/v1/find/repositories?query=" + url.QueryEscape(q)
-			req, err := http.NewRequestWithContext(sCtx, http.MethodGet, u, nil)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 			if err != nil {
 				return nil, false
 			}
@@ -575,20 +618,26 @@ func (r *Registry) SearchRegistryRepositories(ctx context.Context, hostID, sourc
 	}
 
 	if strings.TrimSpace(hostID) != "" {
-		if ad, _, err := r.OpenAdapter(sCtx, hostID); err == nil {
-			defer ad.Close()
-			if hAd, ok := ad.(hostHTTPClientAdapter); ok {
+		if ad, _, release, err := r.acquireRuntimeAdapter(sCtx, hostID); err == nil {
+			var res []string
+			var ok bool
+			if hAd, okH := ad.(hostHTTPClientAdapter); okH {
 				hc, cleanup := hAd.NewHostHTTPClient(sCtx)
-				defer cleanup()
-				if res, ok := trySearch(hc); ok {
-					return res
-				}
+				res, ok = trySearch(sCtx, hc)
+				cleanup()
+			}
+			release(false)
+			if ok {
+				return res
 			}
 		}
 	}
 
+	// 回退本机直连时使用独立超时上下文，避免复用已耗尽的 sCtx
+	fbCtx, fbCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer fbCancel()
 	hc, cleanup := transport.DefaultMirrorHTTPClient()
 	defer cleanup()
-	res, _ := trySearch(hc)
+	res, _ := trySearch(fbCtx, hc)
 	return res
 }
