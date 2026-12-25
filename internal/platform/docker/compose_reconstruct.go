@@ -16,10 +16,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func isASCIIAlphaByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func normalizeComposePosixPath(raw string) string {
 	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
 	if s == "" {
 		return ""
+	}
+	// 保留 Windows 盘符绝对路径，不强行前置 "/"
+	if len(s) >= 2 && isASCIIAlphaByte(s[0]) && s[1] == ':' {
+		rest := s[2:]
+		if rest == "" || !strings.HasPrefix(rest, "/") {
+			rest = "/" + strings.TrimPrefix(rest, "/")
+		}
+		return s[:2] + path.Clean(rest)
 	}
 	if !strings.HasPrefix(s, "/") {
 		s = "/" + s
@@ -35,6 +47,13 @@ func posixDirOf(filePath string) string {
 	clean := normalizeComposePosixPath(filePath)
 	if clean == "" || clean == "/" {
 		return "/"
+	}
+	if len(clean) >= 3 && isASCIIAlphaByte(clean[0]) && clean[1] == ':' && clean[2] == '/' {
+		d := path.Dir(clean[2:])
+		if d == "" || d == "." {
+			return clean[:2] + "/"
+		}
+		return clean[:2] + d
 	}
 	d := path.Dir(clean)
 	if d == "" || d == "." {
@@ -377,6 +396,8 @@ func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*pla
 			probePaths = append(probePaths,
 				path.Join(subFull, "compose.yaml"),
 				path.Join(subFull, "docker-compose.yml"),
+				path.Join(subFull, "docker-compose.yaml"),
+				path.Join(subFull, "compose.yml"),
 				path.Join(subFull, ".env"),
 			)
 		}
@@ -404,10 +425,11 @@ func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*pla
 			}
 		} else {
 			for subFull, idx := range probeDirIdx {
-				if st, pErr := fsTr.ProbeFileAccess(ctx, path.Join(subFull, "compose.yaml")); pErr == nil && st.Exists {
-					entries[idx].HasCompose = true
-				} else if st2, pErr2 := fsTr.ProbeFileAccess(ctx, path.Join(subFull, "docker-compose.yml")); pErr2 == nil && st2.Exists {
-					entries[idx].HasCompose = true
+				for _, cf := range []string{"compose.yaml", "docker-compose.yml", "docker-compose.yaml", "compose.yml"} {
+					if st, pErr := fsTr.ProbeFileAccess(ctx, path.Join(subFull, cf)); pErr == nil && st.Exists {
+						entries[idx].HasCompose = true
+						break
+					}
 				}
 				if stEnv, eErr := fsTr.ProbeFileAccess(ctx, path.Join(subFull, ".env")); eErr == nil && stEnv.Exists {
 					entries[idx].HasEnv = true
@@ -1008,7 +1030,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		cs := picked[svcName]
 		rawInspect := make(map[string]any)
 		if err := a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &rawInspect); err != nil {
-			continue
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
 		}
 		cfgMap, _ := rawInspect["Config"].(map[string]any)
 		hostCfg, _ := rawInspect["HostConfig"].(map[string]any)
@@ -1036,7 +1058,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		spec.Image = imageRef
 
 		rawName, _ := rawInspect["Name"].(string)
-		cName := strings.TrimPrefix(strings.TrimSpace(rawName), "/")
+		cName := stripComposeRebuildHexPrefix(strings.TrimPrefix(strings.TrimSpace(rawName), "/"))
 		defaultNameV2 := projName + "-" + svcName + "-1"
 		defaultNameV1 := projName + "_" + svcName + "_1"
 		if cName != "" && cName != defaultNameV2 && cName != defaultNameV1 {
@@ -1157,10 +1179,10 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 				spec.WorkingDir = curWD
 			}
 			if !sameJSONValue(cfgMap["Entrypoint"], imgCfg["Entrypoint"]) {
-				spec.Entrypoint = toStringSlice(cfgMap["Entrypoint"])
-				spec.Command = toStringSlice(cfgMap["Cmd"])
+				spec.Entrypoint = escapeComposeDollarsSlice(toStringSlice(cfgMap["Entrypoint"]))
+				spec.Command = escapeComposeDollarsSlice(toStringSlice(cfgMap["Cmd"]))
 			} else if !sameJSONValue(cfgMap["Cmd"], imgCfg["Cmd"]) {
-				spec.Command = toStringSlice(cfgMap["Cmd"])
+				spec.Command = escapeComposeDollarsSlice(toStringSlice(cfgMap["Cmd"]))
 			}
 		}
 
@@ -1193,11 +1215,12 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 			if imgEnvSet[rawEnv] {
 				continue
 			}
-			k, _, ok := strings.Cut(rawEnv, "=")
+			k, v, ok := strings.Cut(rawEnv, "=")
 			if !ok || strings.TrimSpace(k) == "" {
 				continue
 			}
-			spec.Environment = append(spec.Environment, rawEnv)
+			// 反推运行时环境变量中的字面 $ 必须转义为 $$，避免 bcrypt/argon2 哈希或含 $ 密码在 Compose 插值时被破坏
+			spec.Environment = append(spec.Environment, k+"="+strings.ReplaceAll(v, "$", "$$"))
 		}
 
 		seenVolTarget := make(map[string]bool)
@@ -1382,6 +1405,34 @@ func isAnonymousVolumeID(name string) bool {
 	return true
 }
 
+func escapeComposeDollarsSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = strings.ReplaceAll(s, "$", "$$")
+	}
+	return out
+}
+
+func stripComposeRebuildHexPrefix(name string) string {
+	if len(name) > 13 && name[12] == '_' {
+		allHex := true
+		for i := 0; i < 12; i++ {
+			c := name[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			return name[13:]
+		}
+	}
+	return name
+}
+
 // RelocateComposeRelativePaths 在将原 compose.yaml 另存到新目录时，把相对于原工作目录的挂载路径与 env_file 转为绝对路径，防止换目录后读不到原数据。
 func RelocateComposeRelativePaths(rawYAML, oldWorkDir, newWorkDir string) string {
 	oldDir := normalizeComposePosixPath(oldWorkDir)
@@ -1398,12 +1449,29 @@ func RelocateComposeRelativePaths(rawYAML, oldWorkDir, newWorkDir string) string
 		return rawYAML
 	}
 	changed := false
-	resolveRel := func(rel string) (string, bool) {
+	joinOldDir := func(rel string) string {
+		if len(oldDir) >= 3 && isASCIIAlphaByte(oldDir[0]) && oldDir[1] == ':' && oldDir[2] == '/' {
+			return oldDir[:2] + path.Clean(path.Join(oldDir[2:], rel))
+		}
+		return path.Clean(path.Join(oldDir, rel))
+	}
+	resolveRelExplicit := func(rel string) (string, bool) {
 		trimmed := strings.TrimSpace(rel)
 		if trimmed == "." || trimmed == ".." || strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") {
-			return path.Clean(path.Join(oldDir, trimmed)), true
+			return joinOldDir(trimmed), true
 		}
 		return rel, false
+	}
+	// 适用于 env_file 与显式 type: bind 的 source：凡非绝对路径/非 ~/ 非变量开头均按相对路径转换
+	resolveRelAny := func(rel string) (string, bool) {
+		trimmed := strings.TrimSpace(rel)
+		if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "~") || strings.HasPrefix(trimmed, "$") {
+			return rel, false
+		}
+		if len(trimmed) >= 2 && isASCIIAlphaByte(trimmed[0]) && trimmed[1] == ':' {
+			return rel, false
+		}
+		return joinOldDir(trimmed), true
 	}
 
 	for i := 0; i+1 < len(top.Content); i += 2 {
@@ -1425,15 +1493,26 @@ func RelocateComposeRelativePaths(rawYAML, oldWorkDir, newWorkDir string) string
 						case yaml.ScalarNode:
 							src, rest, hasColon := strings.Cut(item.Value, ":")
 							if hasColon {
-								if abs, ok := resolveRel(src); ok {
+								if abs, ok := resolveRelExplicit(src); ok {
 									item.Value = abs + ":" + rest
 									changed = true
 								}
 							}
 						case yaml.MappingNode:
+							isBind := false
+							for m := 0; m+1 < len(item.Content); m += 2 {
+								if item.Content[m].Value == "type" && strings.EqualFold(strings.TrimSpace(item.Content[m+1].Value), "bind") {
+									isBind = true
+									break
+								}
+							}
 							for m := 0; m+1 < len(item.Content); m += 2 {
 								if item.Content[m].Value == "source" && item.Content[m+1].Kind == yaml.ScalarNode {
-									if abs, ok := resolveRel(item.Content[m+1].Value); ok {
+									fn := resolveRelExplicit
+									if isBind {
+										fn = resolveRelAny
+									}
+									if abs, ok := fn(item.Content[m+1].Value); ok {
 										item.Content[m+1].Value = abs
 										changed = true
 									}
@@ -1443,16 +1522,26 @@ func RelocateComposeRelativePaths(rawYAML, oldWorkDir, newWorkDir string) string
 					}
 				} else if field == "env_file" {
 					if val.Kind == yaml.ScalarNode {
-						if abs, ok := resolveRel(val.Value); ok {
+						if abs, ok := resolveRelAny(val.Value); ok {
 							val.Value = abs
 							changed = true
 						}
 					} else if val.Kind == yaml.SequenceNode {
 						for _, item := range val.Content {
-							if item.Kind == yaml.ScalarNode {
-								if abs, ok := resolveRel(item.Value); ok {
+							switch item.Kind {
+							case yaml.ScalarNode:
+								if abs, ok := resolveRelAny(item.Value); ok {
 									item.Value = abs
 									changed = true
+								}
+							case yaml.MappingNode:
+								for m := 0; m+1 < len(item.Content); m += 2 {
+									if item.Content[m].Value == "path" && item.Content[m+1].Kind == yaml.ScalarNode {
+										if abs, ok := resolveRelAny(item.Content[m+1].Value); ok {
+											item.Content[m+1].Value = abs
+											changed = true
+										}
+									}
 								}
 							}
 						}

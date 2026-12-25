@@ -137,7 +137,17 @@ func (a *Adapter) UpdateService(
 		var readableList []readableCF
 		for _, cf := range req.Project.ConfigFiles {
 			full := resolvePath(req.Project.WorkingDir, cf)
-			if b, err := a.tr.ReadFile(ctx, full); err == nil && len(b) > 0 {
+			b, err := a.tr.ReadFile(ctx, full)
+			if err != nil {
+				if transport.IsNotExistError(err) {
+					continue
+				}
+				return nil, &platform.UpdateError{
+					Code:    "recreate_failed",
+					Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, full, err.Error()),
+				}
+			}
+			if len(b) > 0 {
 				if fallbackPath == "" {
 					fallbackPath = full
 					fallbackBytes = b
@@ -145,24 +155,8 @@ func (a *Adapter) UpdateService(
 				readableList = append(readableList, readableCF{full: full, raw: b})
 			}
 		}
-		for i := len(readableList) - 1; i >= 0; i-- {
-			imgs := parseComposeImages(readableList[i].raw, nil)
-			if strings.TrimSpace(imgs[req.ServiceName]) != "" {
-				composePath = readableList[i].full
-				composeBytes = readableList[i].raw
-				break
-			}
-		}
-		if composePath == "" && fallbackPath != "" {
-			composePath = fallbackPath
-			composeBytes = fallbackBytes
-		}
-		if len(composeBytes) > 0 {
-			sum := sha256.Sum256(composeBytes)
-			origComposeSHA = hex.EncodeToString(sum[:])
-		}
 		var envErr error
-		svcEnvPath, _, envErr = a.resolveProjectEnvFileAndContent(ctx, req.Project, composePath)
+		svcEnvPath, _, envErr = a.resolveProjectEnvFileAndContent(ctx, req.Project, fallbackPath)
 		if envErr != nil {
 			return nil, &platform.UpdateError{
 				Code:    "recreate_failed",
@@ -180,6 +174,30 @@ func (a *Adapter) UpdateService(
 				}
 			}
 		}
+		envForLookup := ParseDotEnv(svcOrigEnvBytes)
+		for i := len(readableList) - 1; i >= 0; i-- {
+			// 先按原始结构查找（不因变量为空漏选 override 文件），再用 .env 兜底
+			rawImgs, _ := ValidateComposeYAML(string(readableList[i].raw))
+			if strings.TrimSpace(rawImgs[req.ServiceName]) != "" {
+				composePath = readableList[i].full
+				composeBytes = readableList[i].raw
+				break
+			}
+			imgs := parseComposeImages(readableList[i].raw, envForLookup)
+			if strings.TrimSpace(imgs[req.ServiceName]) != "" {
+				composePath = readableList[i].full
+				composeBytes = readableList[i].raw
+				break
+			}
+		}
+		if composePath == "" && fallbackPath != "" {
+			composePath = fallbackPath
+			composeBytes = fallbackBytes
+		}
+		if len(composeBytes) > 0 {
+			sum := sha256.Sum256(composeBytes)
+			origComposeSHA = hex.EncodeToString(sum[:])
+		}
 	}
 
 	// restoreComposeAndService 在 Compose 文件或 .env 已改写、或 Compose 重建/校验失败时写回原配置，
@@ -196,7 +214,10 @@ func (a *Adapter) UpdateService(
 					return i18n.EngineDetail(i18n.MsgDockerComposeRestoreErr, detail, err.Error())
 				}
 			} else if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
-				_ = cleanTr.RemoveHostPaths(rctx, []string{svcEnvPath})
+				if rmErr := cleanTr.RemoveHostPaths(rctx, []string{svcEnvPath}); rmErr != nil {
+					addLog("remove newly created env file %s failed: %v", svcEnvPath, rmErr)
+					return i18n.EngineDetail(i18n.MsgDockerComposeRestoreErr, detail, rmErr.Error())
+				}
 			}
 			svcEnvRewritten = false
 			filesRestored = true
@@ -212,8 +233,9 @@ func (a *Adapter) UpdateService(
 		}
 
 		retagRestored := false
-		// 若为浮动标签（如 :latest）更新，拉取阶段已覆盖本地标签，先将旧镜像重新打回原标签
-		if req.OldImageRef != "" && req.OldImageRef == req.TargetImageRef &&
+		// 若为浮动标签（如 :latest 或省略 :latest / 带 docker.io/ 前缀）更新，拉取阶段已覆盖本地标签，先将旧镜像重新打回原标签
+		if req.OldImageRef != "" && req.TargetImageRef != "" &&
+			sameNormalizedImageRef(req.OldImageRef, req.TargetImageRef) &&
 			curImageID != "" && curImageID != pulledImageID {
 			if err := a.retagLocalImage(rctx, execTr, curImageID, req.OldImageRef); err != nil {
 				addLog("retag previous image %s -> %s skipped/failed: %v", shortID(curImageID), req.OldImageRef, err)
@@ -303,9 +325,15 @@ func (a *Adapter) UpdateService(
 	if (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) &&
 		composePath != "" && req.Project != nil {
 		// 若镜像引用发生变化（如版本标签升级或回退），优先检查标签是否由 .env 变量控制，否则原子更新 YAML 中对应服务的 image 行
-		if req.OldImageRef != "" && req.TargetImageRef != "" && req.OldImageRef != req.TargetImageRef {
+		if req.OldImageRef != "" && req.TargetImageRef != "" && !sameNormalizedImageRef(req.OldImageRef, req.TargetImageRef) {
 			updatedYAML, yamlChanged, updatedEnv, envVarName, ok := UpdateServiceImageOrEnv(composeBytes, svcOrigEnvBytes, req.ServiceName, req.TargetImageRef)
-			if ok && envVarName != "" && svcEnvPath != "" {
+			if !ok {
+				return nil, &platform.UpdateError{
+					Code:    "recreate_failed",
+					Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, "failed to update image field for service "+req.ServiceName),
+				}
+			}
+			if envVarName != "" && svcEnvPath != "" {
 				if err := a.WriteHostFile(ctx, svcEnvPath, updatedEnv, 0o600); err != nil {
 					return nil, &platform.UpdateError{
 						Code:    "recreate_failed",
@@ -949,10 +977,24 @@ func normalizeRepoName(s string) string {
 	return s
 }
 
+func sameNormalizedImageRef(a, b string) bool {
+	ra, ta := splitPullImageAndTag(a)
+	rb, tb := splitPullImageAndTag(b)
+	return normalizeRepoName(ra) == normalizeRepoName(rb) && strings.EqualFold(strings.TrimSpace(ta), strings.TrimSpace(tb))
+}
+
 func splitPullImageAndTag(ref string) (fromImage, tag string) {
 	s := strings.TrimSpace(ref)
 	if at := strings.Index(s, "@"); at >= 0 {
-		return s[:at], s[at+1:]
+		base := s[:at]
+		dig := s[at+1:]
+		// 兼容 repo:tag@sha256:... 格式，剥离 base 中的 :tag（保留带端口的 registry:5000/repo）
+		lastSlash := strings.LastIndex(base, "/")
+		colon := strings.LastIndex(base, ":")
+		if colon > lastSlash {
+			base = base[:colon]
+		}
+		return base, dig
 	}
 	lastSlash := strings.LastIndex(s, "/")
 	colon := strings.LastIndex(s, ":")
@@ -989,24 +1031,51 @@ func replaceServiceImageInYAML(raw []byte, serviceName, newImage string) ([]byte
 				for k := 0; k+1 < len(svcBody.Content); k += 2 {
 					imgKey := svcBody.Content[k]
 					imgVal := svcBody.Content[k+1]
-					if imgKey.Value == "image" && imgVal.Kind == yaml.ScalarNode && imgKey.Line == imgVal.Line &&
-						imgVal.Line >= 1 && imgVal.Line <= len(lines) {
-						idx := imgVal.Line - 1
-						cr := ""
-						lineNoCR := lines[idx]
-						if strings.HasSuffix(lineNoCR, "\r") {
-							cr = "\r"
-							lineNoCR = strings.TrimSuffix(lineNoCR, "\r")
-						}
-						if m := reImg.FindStringSubmatch(lineNoCR); m != nil {
-							replVal := newImage
-							if len(m[2]) >= 2 && ((m[2][0] == '"' && m[2][len(m[2])-1] == '"') || (m[2][0] == '\'' && m[2][len(m[2])-1] == '\'')) {
-								q := string(m[2][0])
-								replVal = q + newImage + q
+					if imgKey.Value == "image" && imgVal.Kind == yaml.ScalarNode {
+						if svcBody.Style&yaml.FlowStyle == 0 && imgKey.Line == imgVal.Line && imgVal.Line >= 1 && imgVal.Line <= len(lines) {
+							idx := imgVal.Line - 1
+							cr := ""
+							lineNoCR := lines[idx]
+							if strings.HasSuffix(lineNoCR, "\r") {
+								cr = "\r"
+								lineNoCR = strings.TrimSuffix(lineNoCR, "\r")
 							}
-							lines[idx] = m[1] + replVal + m[3] + cr
-							return []byte(strings.Join(lines, "\n")), true
+							if m := reImg.FindStringSubmatch(lineNoCR); m != nil {
+								replVal := newImage
+								if len(m[2]) >= 2 && ((m[2][0] == '"' && m[2][len(m[2])-1] == '"') || (m[2][0] == '\'' && m[2][len(m[2])-1] == '\'')) {
+									q := string(m[2][0])
+									replVal = q + newImage + q
+								}
+								lines[idx] = m[1] + replVal + m[3] + cr
+								return []byte(strings.Join(lines, "\n")), true
+							}
 						}
+						// 兼容跨行、流式映射或非标准格式：回退使用 AST 节点修改后序列化输出
+						imgVal.Value = newImage
+						var buf bytes.Buffer
+						enc := yaml.NewEncoder(&buf)
+						enc.SetIndent(2)
+						if encErr := enc.Encode(&doc); encErr == nil {
+							_ = enc.Close()
+							return buf.Bytes(), true
+						}
+					}
+				}
+				// 兼容通过 `<<: *anchor` 继承 image 的服务：在服务映射中显式插入覆写 image 键
+				for k := 0; k+1 < len(svcBody.Content); k += 2 {
+					if svcBody.Content[k].Value == "<<" {
+						svcBody.Content = append(svcBody.Content,
+							&yaml.Node{Kind: yaml.ScalarNode, Value: "image"},
+							&yaml.Node{Kind: yaml.ScalarNode, Value: newImage},
+						)
+						var buf bytes.Buffer
+						enc := yaml.NewEncoder(&buf)
+						enc.SetIndent(2)
+						if encErr := enc.Encode(&doc); encErr == nil {
+							_ = enc.Close()
+							return buf.Bytes(), true
+						}
+						break
 					}
 				}
 			}
@@ -1623,6 +1692,11 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	} else if b, rErr := a.tr.ReadFile(ctx, composePath); rErr == nil {
 		prevTargetBytes = b
 		targetExistedBefore = true
+	} else if !transport.IsNotExistError(rErr) {
+		return &platform.UpdateError{
+			Code:    "recreate_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, composePath, rErr.Error()),
+		}
 	}
 
 	lastPhase := "precheck"
@@ -1647,6 +1721,13 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		cleanEnv, vErr := transport.ValidateFullWriteFilePath(opts.EnvPath)
 		if vErr != nil {
 			return vErr
+		}
+		// 另存至新目录时，若传入的仍是原项目同目录的 .env，自动重定位至新目录避免写回只读/已删旧目录
+		if relocated && strings.TrimSpace(project.WorkingDir) != "" {
+			oldDefaultEnv := normalizeComposePosixPath(project.WorkingDir) + "/.env"
+			if normalizeComposePosixPath(cleanEnv) == oldDefaultEnv {
+				cleanEnv = defaultEnvPath
+			}
 		}
 		targetEnvPath = cleanEnv
 	} else if len(project.EnvFiles) > 0 && strings.TrimSpace(project.EnvFiles[0]) != "" && !relocated {
@@ -1715,9 +1796,17 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	if relocated || origReadErr != nil || len(cfgFiles) == 0 {
 		cfgFiles = []string{composePath}
 		if relocated {
+			oldDefaultEnv := ""
+			if strings.TrimSpace(project.WorkingDir) != "" {
+				oldDefaultEnv = normalizeComposePosixPath(project.WorkingDir) + "/.env"
+			}
 			var validEnv []string
 			for _, ef := range envFiles {
 				fullEnv := resolvePath(project.WorkingDir, ef)
+				if oldDefaultEnv != "" && normalizeComposePosixPath(fullEnv) == oldDefaultEnv {
+					// 已另存至新目录：跳过旧目录默认 .env，避免显式 --env-file 覆盖新目录重定位后的 .env
+					continue
+				}
 				if _, eErr := a.tr.ReadFile(ctx, fullEnv); eErr == nil {
 					validEnv = append(validEnv, fullEnv)
 				}
@@ -1757,6 +1846,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		}
 	}
 	preserveStopped := opts.StartAfter != nil && !*opts.StartAfter
+	allBeforeRunningSvcs := a.listRunningComposeServiceNames(ctx, projName, effectiveBefore)
 	var beforeRunningSvcs []string
 	if preserveStopped {
 		beforeRunningSvcs = a.listRunningComposeServiceNames(ctx, projName, effectiveAfter)
@@ -1779,6 +1869,21 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	var runErr error
 	pullViaCompose := true
 	if svcImgs, vErr := ValidateComposeYAML(newYAML); vErr == nil && len(svcImgs) > 0 {
+		// 合并 cfgFiles[1:] 覆盖文件的镜像定义，避免多文件 Compose 预拉取遗漏覆盖镜像
+		if !relocated && len(cfgFiles) > 1 {
+			for _, extraCF := range cfgFiles[1:] {
+				fullExtra := resolvePath(effectiveWorkDir, extraCF)
+				if eb, eErr := a.tr.ReadFile(ctx, fullExtra); eErr == nil && len(eb) > 0 {
+					if extraImgs, evErr := ValidateComposeYAML(string(eb)); evErr == nil {
+						for sName, sImg := range extraImgs {
+							if strings.TrimSpace(sImg) != "" {
+								svcImgs[sName] = sImg
+							}
+						}
+					}
+				}
+			}
+		}
 		envMap := ParseDotEnv(curEnvBytes)
 		resolvedRefs := make([]string, 0, len(svcImgs))
 		hasAuthOrMirror := false
@@ -1788,7 +1893,8 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			if ref == "" {
 				continue
 			}
-			if strings.Contains(ref, "$") {
+			// 含未展开变量或展开后出现悬挂冒号（如 `${TAG}` 未赋值变成 `nginx:`）时交回 compose pull
+			if strings.Contains(ref, "$") || strings.HasSuffix(ref, ":") || strings.HasSuffix(ref, "@") {
 				allConcrete = false
 				break
 			}
@@ -1892,6 +1998,9 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			_ = cleanTr.RemoveHostPaths(rctx, []string{composePath})
 		}
 
+		if len(addedSvcs) > 0 {
+			a.ensureRemovedComposeServicesDeleted(rctx, execTr, projName, addedSvcs)
+		}
 		if origReadErr == nil {
 			rbWorkDir := project.WorkingDir
 			rbCfgFiles := project.ConfigFiles
@@ -1899,12 +2008,9 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 				rbCfgFiles = []string{origComposePath}
 			}
 			var rbErr error
-			if preserveStopped {
-				if lcTr, ok := execTr.(transport.ComposeLifecycleTransport); ok {
-					_, rbErr = lcTr.ExecComposeProjectNoStart(rctx, rbWorkDir, rbCfgFiles, project.EnvFiles, projName, false, false, beforeRunningSvcs, nil)
-				} else {
-					_, rbErr = execTr.ExecComposeProject(rctx, rbWorkDir, rbCfgFiles, project.EnvFiles, projName, false)
-				}
+			if lcTr, ok := execTr.(transport.ComposeLifecycleTransport); ok {
+				// 回滚严格按更新前真实运行集合 allBeforeRunningSvcs 还原启停态，不强启原本已停止的服务
+				_, rbErr = lcTr.ExecComposeProjectNoStart(rctx, rbWorkDir, rbCfgFiles, project.EnvFiles, projName, false, false, allBeforeRunningSvcs, nil)
 			} else {
 				_, rbErr = execTr.ExecComposeProject(rctx, rbWorkDir, rbCfgFiles, project.EnvFiles, projName, false)
 			}

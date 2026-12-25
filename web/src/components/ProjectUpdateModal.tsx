@@ -407,8 +407,17 @@ function ProjectUpdateModalBody({
       envText !== origEnvText ||
       envText.trim() !== '' ||
       scanComposeTemplateVars(yamlText).length > 0
+    const isRelocatingNew = needYamlSaveChoice && yamlSaveMode === 'new' && Boolean(yamlPickedNewFile)
+    const origComposeDir = yamlComposePath.includes('/')
+      ? yamlComposePath.slice(0, yamlComposePath.lastIndexOf('/'))
+      : ''
+    const trimmedEnvPath = envPath.trim()
     const finalEnvPath =
-      envPath.trim() || (composeBaseDir ? `${composeBaseDir}/.env` : undefined)
+      isRelocatingNew &&
+      composeBaseDir &&
+      (!trimmedEnvPath || (origComposeDir && trimmedEnvPath === `${origComposeDir}/.env`))
+        ? `${composeBaseDir}/.env`
+        : trimmedEnvPath || (composeBaseDir ? `${composeBaseDir}/.env` : undefined)
     const res = await api.updateAppCompose({
       appKey: app.key,
       content: yamlText,

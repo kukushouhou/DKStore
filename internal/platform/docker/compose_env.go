@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // MissingRequiredVar 记录 Compose 文件中通过 ${VAR:?err} 或 ${VAR?err} 声明但当前尚未赋值的必填变量。
@@ -400,12 +402,36 @@ func SplitComposeColonFields(spec string) []string {
 }
 
 // ValidateComposeInterpolated 结合 .env 变量字典校验 Compose YAML，返回插值后的各服务镜像映射与缺失的必填变量列表。
+// 通过 yaml.Node 仅扫描非注释标量值，避免 YAML 注释中的示例 `${VAR:?err}` 误拦新建与更新。
 func ValidateComposeInterpolated(rawYAML string, env map[string]string) (map[string]string, []MissingRequiredVar, error) {
 	rawImgs, err := ValidateComposeYAML(rawYAML)
 	if err != nil {
 		return nil, nil, err
 	}
-	_, missing := ExpandComposeEnv(rawYAML, env)
+	var doc yaml.Node
+	var missing []MissingRequiredVar
+	seenMissing := make(map[string]bool)
+	if yaml.Unmarshal([]byte(rawYAML), &doc) == nil {
+		var walk func(n *yaml.Node)
+		walk = func(n *yaml.Node) {
+			if n == nil {
+				return
+			}
+			if n.Kind == yaml.ScalarNode && strings.Contains(n.Value, "$") {
+				_, m := ExpandComposeEnv(n.Value, env)
+				for _, item := range m {
+					if !seenMissing[item.Name] {
+						seenMissing[item.Name] = true
+						missing = append(missing, item)
+					}
+				}
+			}
+			for _, ch := range n.Content {
+				walk(ch)
+			}
+		}
+		walk(&doc)
+	}
 	resolved := make(map[string]string, len(rawImgs))
 	for svc, imgTpl := range rawImgs {
 		exp, _ := ExpandComposeEnv(imgTpl, env)
@@ -415,27 +441,29 @@ func ValidateComposeInterpolated(rawYAML string, env map[string]string) (map[str
 }
 
 // UpdateServiceImageOrEnv 在单服务升级/回退镜像标签时，优先检测该服务的 image: 标签是否由单个 ${VAR} 或 ${VAR:-default} 控制：
-// 若是，则只更新 .env 字典中的对应变量以保持 Compose 模板变量引用不被破坏；否则直接替换 YAML 中的 image: 行。
+// 若是（且目标镜像不含 @sha256: 固定摘要），则只更新 .env 字典中的对应变量以保持 Compose 模板变量引用不被破坏；否则直接替换 YAML 中的 image: 行。
 func UpdateServiceImageOrEnv(
 	rawYAML []byte,
 	existingEnv []byte,
 	serviceName string,
 	newImage string,
 ) (updatedYAML []byte, yamlChanged bool, updatedEnv []byte, envVarName string, ok bool) {
-	rawImgs, err := ValidateComposeYAML(string(rawYAML))
-	if err == nil {
-		if imgTpl, has := rawImgs[serviceName]; has && strings.Contains(imgTpl, "${") {
-			envMap := ParseDotEnv(existingEnv)
-			lastColon := findTopLevelLastColon(imgTpl)
-			if lastColon > 0 {
-				repoTpl := imgTpl[:lastColon]
-				tagTpl := strings.TrimSpace(imgTpl[lastColon+1:])
-				if varKey := extractSingleBracedVarName(tagTpl); varKey != "" {
-					newRepo, newTag := splitPullImageAndTag(newImage)
-					resolvedRepo := strings.TrimSpace(ExpandEnv(repoTpl, envMap))
-					if normalizeRepoName(resolvedRepo) == normalizeRepoName(newRepo) && newTag != "" {
-						mergedEnv := MergeDotEnvBytes(existingEnv, map[string]string{varKey: newTag})
-						return rawYAML, false, mergedEnv, varKey, true
+	if !strings.Contains(newImage, "@") {
+		rawImgs, err := ValidateComposeYAML(string(rawYAML))
+		if err == nil {
+			if imgTpl, has := rawImgs[serviceName]; has && strings.Contains(imgTpl, "${") {
+				envMap := ParseDotEnv(existingEnv)
+				lastColon := findTopLevelLastColon(imgTpl)
+				if lastColon > 0 {
+					repoTpl := imgTpl[:lastColon]
+					tagTpl := strings.TrimSpace(imgTpl[lastColon+1:])
+					if varKey := extractSingleBracedVarName(tagTpl); varKey != "" {
+						newRepo, newTag := splitPullImageAndTag(newImage)
+						resolvedRepo := strings.TrimSpace(ExpandEnv(repoTpl, envMap))
+						if normalizeRepoName(resolvedRepo) == normalizeRepoName(newRepo) && newTag != "" {
+							mergedEnv := MergeDotEnvBytes(existingEnv, map[string]string{varKey: newTag})
+							return rawYAML, false, mergedEnv, varKey, true
+						}
 					}
 				}
 			}
