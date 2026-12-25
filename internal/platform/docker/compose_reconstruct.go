@@ -212,10 +212,11 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 }
 
 type dirOccupant struct {
-	label   string
-	running bool
-	workDir string
-	mounts  []string
+	label      string
+	running    bool
+	workDir    string
+	configDirs []string
+	mounts     []string
 }
 
 func (a *Adapter) collectContainerDirOccupants(ctx context.Context, list []containerSummary) []dirOccupant {
@@ -257,13 +258,14 @@ func (a *Adapter) collectContainerDirOccupants(ctx context.Context, list []conta
 		if cWorkRaw != "" {
 			cWork = normalizeComposePosixPath(cWorkRaw)
 		}
-		var mounts []string
+		var configDirs []string
 		for _, cf := range splitFiles(cs.Labels["com.docker.compose.project.config_files"]) {
 			full := resolvePath(cWorkRaw, cf)
 			if dir := posixDirOf(full); dir != "" && dir != "/" {
-				mounts = append(mounts, dir)
+				configDirs = append(configDirs, dir)
 			}
 		}
+		var mounts []string
 		for _, m := range cs.Mounts {
 			if strings.EqualFold(strings.TrimSpace(m.Type), "bind") || m.Type == "" {
 				norm := platform.NormalizeHostPath(m.Source)
@@ -280,10 +282,11 @@ func (a *Adapter) collectContainerDirOccupants(ctx context.Context, list []conta
 			}
 		}
 		out = append(out, dirOccupant{
-			label:   label,
-			running: running,
-			workDir: cWork,
-			mounts:  mounts,
+			label:      label,
+			running:    running,
+			workDir:    cWork,
+			configDirs: configDirs,
+			mounts:     mounts,
 		})
 	}
 	return out
@@ -301,6 +304,14 @@ func matchDirOccupant(targetDir string, occupants []dirOccupant) (owner string, 
 		hit := false
 		if oc.workDir != "" && platform.IsSubPathOrSame(normDir, oc.workDir) {
 			hit = true
+		}
+		if !hit {
+			for _, cfgDir := range oc.configDirs {
+				if platform.IsSubPathOrSame(normDir, cfgDir) {
+					hit = true
+					break
+				}
+			}
 		}
 		if !hit {
 			for _, mp := range oc.mounts {
@@ -343,9 +354,9 @@ func (a *Adapter) ListComposeHostDirs(ctx context.Context, dirPath string) (*pla
 	cur := strings.TrimSpace(dirPath)
 	res, err := fsTr.ListDirectories(ctx, cur)
 	for depth := 0; err != nil && transport.IsNotExistError(err) && depth < 6; depth++ {
-		norm := path.Clean("/" + strings.ReplaceAll(cur, "\\", "/"))
-		parent := path.Dir(norm)
-		if parent == norm || parent == "." {
+		norm := normalizeComposePosixPath(cur)
+		parent := posixDirOf(norm)
+		if parent == "" || parent == norm || parent == "." {
 			break
 		}
 		cur = parent
@@ -1021,6 +1032,8 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		suggested = append(suggested, platform.SuggestedComposeDir{Kind: kind, Path: clean})
 	}
 
+	var reconSvcs []string
+	var lastInspectErr error
 	for _, svcName := range svcNames {
 		cs := picked[svcName]
 		rawInspect := make(map[string]any)
@@ -1028,6 +1041,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 			if ctx.Err() != nil {
 				return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
 			}
+			lastInspectErr = err
 			// NOTE: 多服务项目中单个一次性/异常容器 inspect 失败跳过继续反推其余服务。
 			continue
 		}
@@ -1199,6 +1213,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		}
 
 		if spec.NetworkMode != "host" && spec.NetworkMode != "none" {
+			seenPort := make(map[string]bool)
 			for _, p := range extractDockerPorts(hostCfg) {
 				if p.ContainerPort == "" {
 					continue
@@ -1219,6 +1234,10 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 				if proto != "" && proto != "tcp" {
 					entry += "/" + proto
 				}
+				if seenPort[entry] {
+					continue
+				}
+				seenPort[entry] = true
 				spec.Ports = append(spec.Ports, entry)
 			}
 		}
@@ -1236,6 +1255,32 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		}
 
 		seenVolTarget := make(map[string]bool)
+		formatMountModeSuffix := func(m map[string]any) string {
+			mode := strings.TrimSpace(anyToString(m["Mode"]))
+			if mode == "" {
+				if rw, ok := m["RW"].(bool); ok && !rw {
+					mode = "ro"
+				} else {
+					mode = "rw"
+				}
+			}
+			if prop := strings.TrimSpace(anyToString(m["Propagation"])); prop != "" && prop != "rprivate" {
+				hasProp := false
+				for _, seg := range strings.Split(mode, ",") {
+					if strings.EqualFold(strings.TrimSpace(seg), prop) {
+						hasProp = true
+						break
+					}
+				}
+				if !hasProp {
+					mode = mode + "," + prop
+				}
+			}
+			if mode == "" || strings.EqualFold(mode, "rw") {
+				return ""
+			}
+			return ":" + mode
+		}
 		if mountList, ok := rawInspect["Mounts"].([]any); ok {
 			for _, mRaw := range mountList {
 				m, ok := mRaw.(map[string]any)
@@ -1247,10 +1292,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 				if dst == "" || seenVolTarget[dst] {
 					continue
 				}
-				rw := true
-				if v, ok := m["RW"].(bool); ok {
-					rw = v
-				}
+				modeSuffix := formatMountModeSuffix(m)
 				switch mType {
 				case "bind":
 					src := strings.TrimSpace(anyToString(m["Source"]))
@@ -1258,11 +1300,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 						continue
 					}
 					seenVolTarget[dst] = true
-					line := src + ":" + dst
-					if !rw {
-						line += ":ro"
-					}
-					spec.Volumes = append(spec.Volumes, line)
+					spec.Volumes = append(spec.Volumes, src+":"+dst+modeSuffix)
 					if src != "/etc/localtime" && src != "/etc/timezone" && !strings.HasSuffix(src, "docker.sock") {
 						addSuggested("data_parent", posixDirOf(src))
 					}
@@ -1272,11 +1310,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 						continue
 					}
 					seenVolTarget[dst] = true
-					line := volName + ":" + dst
-					if !rw {
-						line += ":ro"
-					}
-					spec.Volumes = append(spec.Volumes, line)
+					spec.Volumes = append(spec.Volumes, volName+":"+dst+modeSuffix)
 					externalVols[volName] = true
 				}
 			}
@@ -1287,8 +1321,8 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 			}
 			seenVolTarget[v.ContainerPath] = true
 			line := v.HostPath + ":" + v.ContainerPath
-			if strings.EqualFold(v.Mode, "ro") {
-				line += ":ro"
+			if mode := strings.TrimSpace(v.Mode); mode != "" && !strings.EqualFold(mode, "rw") {
+				line += ":" + mode
 			}
 			spec.Volumes = append(spec.Volumes, line)
 			if strings.HasPrefix(v.HostPath, "/") && v.HostPath != "/etc/localtime" && v.HostPath != "/etc/timezone" {
@@ -1322,7 +1356,14 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 				&yaml.Node{Kind: yaml.ScalarNode, Value: svcName},
 				&svcValNode,
 			)
+			reconSvcs = append(reconSvcs, svcName)
 		}
+	}
+	if len(servicesNode.Content) == 0 {
+		if lastInspectErr != nil {
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(lastInspectErr))
+		}
+		return "", nil, nil, i18n.NewEngineError(i18n.MsgComposeNotEditable)
 	}
 
 	rootMap := &yaml.Node{Kind: yaml.MappingNode}
@@ -1397,7 +1438,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		}
 	}
 
-	return strings.TrimRight(buf.String(), "\n") + "\n", suggested, svcNames, nil
+	return strings.TrimRight(buf.String(), "\n") + "\n", suggested, reconSvcs, nil
 }
 
 func anyToString(v any) string {

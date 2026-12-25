@@ -1996,7 +1996,10 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			a.ensureRemovedComposeServicesDeleted(rctx, execTr, projName, addedSvcs)
 		}
 		if origReadErr == nil {
-			rbWorkDir := project.WorkingDir
+			rbWorkDir := strings.TrimSpace(project.WorkingDir)
+			if rbWorkDir == "" {
+				rbWorkDir = posixDirOf(origComposePath)
+			}
 			rbCfgFiles := project.ConfigFiles
 			if len(rbCfgFiles) == 0 {
 				rbCfgFiles = []string{origComposePath}
