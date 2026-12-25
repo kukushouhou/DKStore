@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"reflect"
 	"sort"
 	"strconv"
@@ -324,9 +325,11 @@ func (a *Adapter) findTargetContainer(ctx context.Context, req platform.UpdateRe
 		restarting, _ := st["Restarting"].(bool)
 		status, _ := st["Status"].(string)
 		statusTrim := strings.ToLower(strings.TrimSpace(status))
+		// restarting 崩溃循环中的容器仍占宿主机端口并持续写卷，更新/迁移前需视作运行态先停止并在修复后默认重启；
+		// verifyUpdatedService 会单独基于 State.Status == "running" && !Restarting 严格校验新容器。
 		if statusTrim != "" {
-			running = statusTrim == "running" && !restarting
-		} else if r, ok := st["Running"].(bool); ok && r && !restarting {
+			running = statusTrim == "running" || statusTrim == "restarting" || restarting
+		} else if r, ok := st["Running"].(bool); ok && (r || restarting) {
 			running = true
 		}
 	}
@@ -453,21 +456,34 @@ func volumeBindsFromMounts(binds []string, hcMounts any, mounts any) []string {
 }
 
 func volumeBindsFromMountsFiltered(binds []string, hcMounts any, mounts any, anonymousOnly bool) []string {
+	cleanMountDest := func(p string) string {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return ""
+		}
+		return path.Clean(p)
+	}
 	declared := make(map[string]bool)
 	for _, b := range binds {
 		// NOTE: DKStore 管理的容器宿主机均为 Linux Docker，Binds 路径不含 Windows 盘符冒号，保持轻量 strings.Split 即可。
 		parts := strings.Split(b, ":")
 		if len(parts) >= 2 {
-			declared[parts[1]] = true
+			if cd := cleanMountDest(parts[1]); cd != "" {
+				declared[cd] = true
+			}
 		} else if len(parts) == 1 {
-			declared[parts[0]] = true
+			if cd := cleanMountDest(parts[0]); cd != "" {
+				declared[cd] = true
+			}
 		}
 	}
 	if list, ok := hcMounts.([]any); ok {
 		for _, m := range list {
 			if mm, ok := m.(map[string]any); ok {
 				if tgt, _ := mm["Target"].(string); tgt != "" {
-					declared[tgt] = true
+					if cd := cleanMountDest(tgt); cd != "" {
+						declared[cd] = true
+					}
 				}
 			}
 		}
@@ -482,18 +498,19 @@ func volumeBindsFromMountsFiltered(binds []string, hcMounts any, mounts any, ano
 		typ, _ := mm["Type"].(string)
 		name, _ := mm["Name"].(string)
 		dest, _ := mm["Destination"].(string)
-		if typ != "volume" || name == "" || dest == "" || !IsValidContainerMountPath(dest) || declared[dest] {
+		cleanDest := cleanMountDest(dest)
+		if typ != "volume" || name == "" || cleanDest == "" || !IsValidContainerMountPath(cleanDest) || declared[cleanDest] {
 			continue
 		}
 		if anonymousOnly && !isAnonymousHexVolumeName(strings.TrimSpace(name)) {
 			continue
 		}
-		spec := name + ":" + dest
+		spec := name + ":" + cleanDest
 		if rw, ok := mm["RW"].(bool); ok && !rw {
 			spec += ":ro"
 		}
 		extra = append(extra, spec)
-		declared[dest] = true
+		declared[cleanDest] = true
 	}
 	return extra
 }
@@ -801,8 +818,19 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 		}
 	}
 
-	// 1. 若原容器正在运行，先优雅停止（204 已停止，304 原本已停止）
-	if wasRunning {
+	// 1. 若原容器正在运行、崩溃重启中或暂停，先优雅停止（204 已停止，304 原本已停止）
+	needStop := wasRunning
+	if !needStop {
+		if st, ok := rawInspect["State"].(map[string]any); ok {
+			stStr := strings.ToLower(strings.TrimSpace(anyToString(st["Status"])))
+			restarting, _ := st["Restarting"].(bool)
+			runningFlag, _ := st["Running"].(bool)
+			if runningFlag || restarting || stStr == "running" || stStr == "restarting" || stStr == "paused" {
+				needStop = true
+			}
+		}
+	}
+	if needStop {
 		resp, err := execTr.RequestDocker(ctx, http.MethodPost, "/containers/"+url.PathEscape(oldID)+"/stop?t=10", nil, nil)
 		if err != nil {
 			startOld()
@@ -1054,15 +1082,15 @@ func (a *Adapter) verifyUpdatedService(
 				if h, ok := st["Health"].(map[string]any); ok {
 					if hs, ok := h["Status"].(string); ok {
 						healthStr = hs
-						if hs == "healthy" {
+						if strings.EqualFold(strings.TrimSpace(hs), "healthy") {
 							break waitLoop
-						}
-						if hs == "unhealthy" {
-							return nil, i18n.NewEngineError(i18n.MsgDockerUnhealthy)
 						}
 					}
 				}
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(healthStr), "unhealthy") {
+			return nil, i18n.NewEngineError(i18n.MsgDockerUnhealthy)
 		}
 	}
 

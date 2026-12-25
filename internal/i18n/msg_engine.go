@@ -273,11 +273,11 @@ func DetailOf(err error) string {
 
 // LocalizeDetail 将 EngineDetail / Bilingual 编码的字符串按语言还原（支持带前后缀的内联 @msg:），并兼容清理历史双语拼接串。
 func LocalizeDetail(lang Lang, s string) string {
-	if strings.Contains(s, biOpen) {
-		s = resolveInlineBilingual(lang, s)
-	}
 	if strings.Contains(s, detailPrefix) {
 		s = resolveInlineDetails(lang, s)
+	}
+	if strings.Contains(s, biOpen) {
+		s = resolveInlineBilingual(lang, s)
 	}
 	return stripLegacyBilingual(lang, s)
 }
@@ -309,11 +309,16 @@ func resolveInlineDetails(lang Lang, s string) string {
 }
 
 func resolveInlineBilingual(lang Lang, s string) string {
-	for range 16 {
-		start := strings.Index(s, biOpen)
-		if start < 0 {
+	pos := 0
+	for range 32 {
+		if pos >= len(s) {
 			break
 		}
+		rel := strings.Index(s[pos:], biOpen)
+		if rel < 0 {
+			break
+		}
+		start := pos + rel
 		rest := s[start+len(biOpen):]
 		end := strings.Index(rest, biClose)
 		if end < 0 {
@@ -321,13 +326,15 @@ func resolveInlineBilingual(lang Lang, s string) string {
 		}
 		var b encodedBilingual
 		if err := json.Unmarshal([]byte(rest[:end]), &b); err != nil {
-			break
+			pos = start + len(biOpen)
+			continue
 		}
 		picked := b.Z
 		if lang == EnUS && b.E != "" {
 			picked = b.E
 		}
 		s = s[:start] + picked + rest[end+len(biClose):]
+		pos = start + len(picked)
 	}
 	return s
 }

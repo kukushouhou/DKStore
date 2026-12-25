@@ -653,6 +653,9 @@ func (a *Adapter) pullImageStreamOnce(
 	}
 
 	prevWasOverwrite := false
+	eventCount := 0
+	sawTerminalStatus := false
+	attemptLayers := make(map[string]bool)
 	dec := json.NewDecoder(resp.Body)
 	for {
 		var ev struct {
@@ -670,11 +673,15 @@ func (a *Adapter) pullImageStreamOnce(
 			}
 			return "", "", err
 		}
+		eventCount++
 		if ev.Error != "" {
 			return "", "", errors.New(ev.Error)
 		}
 
 		stLower := strings.ToLower(ev.Status)
+		if strings.HasPrefix(stLower, "status:") {
+			sawTerminalStatus = true
+		}
 		isLayerEv := ev.ID != "" && len(ev.ID) <= 16 && !strings.Contains(ev.ID, ":") &&
 			(strings.Contains(stLower, "waiting") ||
 				strings.Contains(stLower, "pulling fs layer") ||
@@ -688,6 +695,7 @@ func (a *Adapter) pullImageStreamOnce(
 
 		var logChunk string
 		if isLayerEv {
+			attemptLayers[ev.ID] = true
 			ls, ok := layers[ev.ID]
 			if !ok {
 				knownSz := platform.LookupLayerSize(layerSizes, ev.ID)
@@ -892,6 +900,17 @@ func (a *Adapter) pullImageStreamOnce(
 			PendingLayers:   pendingLayers,
 			LogChunk:        logChunk,
 		})
+	}
+
+	if eventCount == 0 {
+		return "", "", io.ErrUnexpectedEOF
+	}
+	if !sawTerminalStatus {
+		for id := range attemptLayers {
+			if ls := layers[id]; ls != nil && !ls.done {
+				return "", "", io.ErrUnexpectedEOF
+			}
+		}
 	}
 
 	if !gate.Ready() && len(*layerOrder) > 0 {
@@ -1863,11 +1882,28 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	var runErr error
 	pullViaCompose := true
 	if svcImgs, vErr := ValidateComposeYAML(newYAML); vErr == nil && len(svcImgs) > 0 {
+		collectBuildSvcs := func(raw string, dst map[string]bool) {
+			var doc struct {
+				Services map[string]struct {
+					Build any `yaml:"build"`
+				} `yaml:"services"`
+			}
+			if yaml.Unmarshal([]byte(raw), &doc) == nil {
+				for sName, svc := range doc.Services {
+					if svc.Build != nil {
+						dst[sName] = true
+					}
+				}
+			}
+		}
+		buildSvcs := make(map[string]bool)
+		collectBuildSvcs(newYAML, buildSvcs)
 		// 合并 cfgFiles[1:] 覆盖文件的镜像定义，避免多文件 Compose 预拉取遗漏覆盖镜像
 		if !relocated && len(cfgFiles) > 1 {
 			for _, extraCF := range cfgFiles[1:] {
 				fullExtra := resolvePath(effectiveWorkDir, extraCF)
 				if eb, eErr := a.tr.ReadFile(ctx, fullExtra); eErr == nil && len(eb) > 0 {
+					collectBuildSvcs(string(eb), buildSvcs)
 					if extraImgs, evErr := ValidateComposeYAML(string(eb)); evErr == nil {
 						for sName, sImg := range extraImgs {
 							if strings.TrimSpace(sImg) != "" {
@@ -1882,7 +1918,11 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		resolvedRefs := make([]string, 0, len(svcImgs))
 		hasAuthOrMirror := false
 		allConcrete := true
-		for _, rawRef := range svcImgs {
+		for sName, rawRef := range svcImgs {
+			if buildSvcs[sName] {
+				// 声明了 build 的本地构建服务不强行从远端拉取镜像
+				continue
+			}
 			ref := strings.TrimSpace(ExpandEnv(rawRef, envMap))
 			if ref == "" {
 				continue
