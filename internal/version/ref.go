@@ -26,6 +26,9 @@ func ParseImageRef(raw string) (ParsedRef, error) {
 	if s == "" {
 		return ParsedRef{}, fmt.Errorf("镜像引用为空")
 	}
+	if strings.HasPrefix(strings.ToLower(s), "sha256:") {
+		return ParsedRef{}, fmt.Errorf("裸镜像摘要无仓库名: %s", raw)
+	}
 	res := ParsedRef{Raw: s}
 
 	// 1. 拆分 @sha256:...

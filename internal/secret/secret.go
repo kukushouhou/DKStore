@@ -58,6 +58,9 @@ func (b *Box) Seal(plain []byte) (nonce, sealed []byte, err error) {
 
 // Open 解密。
 func (b *Box) Open(nonce, sealed []byte) ([]byte, error) {
+	if len(nonce) != b.aead.NonceSize() {
+		return nil, fmt.Errorf("invalid secret nonce length: %d", len(nonce))
+	}
 	return b.aead.Open(nil, nonce, sealed, nil)
 }
 

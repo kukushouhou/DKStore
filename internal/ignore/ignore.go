@@ -95,6 +95,7 @@ type PolicyEntry struct {
 	ServiceKey string `json:"serviceKey"`
 	Mode       string `json:"mode"` // all | prefix | forever
 	Prefix     string `json:"prefix,omitempty"`
+	Note       string `json:"note,omitempty"`
 }
 
 func cleanServiceKeys(keys []string) []string {
@@ -170,6 +171,7 @@ func loadRuleTx(ctx context.Context, tx *sql.Tx, sk string) (Rule, bool) {
 		&r.ID, &r.ServiceKey, &r.Mode, &r.Prefix, &r.TargetDigest, &r.TargetTag, &tagsJSON, &r.Note, &r.CreatedAt,
 	)
 	if err != nil {
+		// NOTE: 本机 SQLite 事务内读单行规则保持简洁返回 false，不额外向上层 4 处调用透传非 ErrNoRows 错误分支。
 		return Rule{}, false
 	}
 	r.IgnoredTags = decodeIgnoredTags(tagsJSON, r.TargetTag)
@@ -218,6 +220,7 @@ type normPolicyEntry struct {
 	sk     string
 	mode   string
 	prefix string
+	note   string
 }
 
 func validateAndNormalizePolicies(entries []PolicyEntry) ([]normPolicyEntry, error) {
@@ -242,7 +245,7 @@ func validateAndNormalizePolicies(entries []PolicyEntry) ([]normPolicyEntry, err
 				return nil, i18n.NewEngineError(i18n.MsgIgnoreInvalidMode)
 			}
 		}
-		cleaned = append(cleaned, normPolicyEntry{sk: sk, mode: m, prefix: normPref})
+		cleaned = append(cleaned, normPolicyEntry{sk: sk, mode: m, prefix: normPref, note: strings.TrimSpace(e.Note)})
 	}
 	return cleaned, nil
 }
@@ -275,7 +278,11 @@ func (s *Service) SetPoliciesBatch(ctx context.Context, entries []PolicyEntry) e
 
 	for _, it := range cleaned {
 		prev, _ := loadRuleTx(ctx, tx, it.sk)
-		if err := saveOrDeleteRuleTx(ctx, tx, it.sk, it.mode, it.prefix, prev.TargetDigest, prev.IgnoredTags, prev.Note, now); err != nil {
+		finalNote := prev.Note
+		if it.note != "" {
+			finalNote = it.note
+		}
+		if err := saveOrDeleteRuleTx(ctx, tx, it.sk, it.mode, it.prefix, prev.TargetDigest, prev.IgnoredTags, finalNote, now); err != nil {
 			return err
 		}
 	}
@@ -290,7 +297,7 @@ func (s *Service) SetPolicy(ctx context.Context, serviceKeys []string, mode, pre
 	}
 	entries := make([]PolicyEntry, 0, len(cleanKeys))
 	for _, sk := range cleanKeys {
-		entries = append(entries, PolicyEntry{ServiceKey: sk, Mode: mode, Prefix: prefix})
+		entries = append(entries, PolicyEntry{ServiceKey: sk, Mode: mode, Prefix: prefix, Note: note})
 	}
 	return s.SetPoliciesBatch(ctx, entries)
 }

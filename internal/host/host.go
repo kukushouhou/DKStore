@@ -1872,8 +1872,8 @@ func (r *Registry) Update(ctx context.Context, id string, in CreateOrUpdateInput
 				obsolete = append(obsolete, sshRef)
 				sshRef = ""
 			}
-		} else if in.SSHSecret != "" {
-			blob, _ := json.Marshal(sshSecretPayload{Secret: in.SSHSecret, Passphrase: in.SSHPassphrase})
+		} else if in.SSHSecret != "" || (in.SSHAuth == "key" && in.SSHPassphrase != "") {
+			blob, _ := json.Marshal(sshSecretPayload{Secret: verifyIn.SSHSecret, Passphrase: verifyIn.SSHPassphrase})
 			ref, err := r.saveSecret(ctx, tx, string(blob))
 			if err != nil {
 				return err

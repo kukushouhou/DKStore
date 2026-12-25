@@ -48,7 +48,12 @@ func (s *Service) ReconcileAllHosts(ctx context.Context) {
 		if oErr != nil {
 			continue
 		}
-		if rec, ok := ad.(platform.BackupContainerReconciler); ok {
+		if rec, ok := ad.(platform.BusyAwareBackupReconciler); ok {
+			hostID := h.ID
+			_ = rec.ReconcileBackupContainersIfIdle(ctx, func() bool {
+				return s.isHostBusy != nil && s.isHostBusy(hostID)
+			})
+		} else if rec, ok := ad.(platform.BackupContainerReconciler); ok {
 			_ = rec.ReconcileBackupContainers(ctx)
 		}
 		_ = ad.Close()
@@ -228,7 +233,8 @@ func (s *Service) saveHostInventory(ctx context.Context, hostID string, info *pl
 						SET kind='none', category='', reason='',
 						    current_version='', current_resolved_tag='',
 						    target_version='', target_resolved_tag='', target_ref='', target_digest='',
-						    target_tags_json=NULL, hint='', error_kind='', error_msg='', checked_at=?
+						    target_tags_json=NULL, links_json=NULL, hint='', error_kind='', error_msg='',
+						    notified_at=NULL, checked_at=?
 						WHERE service_key=?`,
 						now, svc.Key,
 					); err != nil {
