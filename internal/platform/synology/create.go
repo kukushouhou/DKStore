@@ -278,6 +278,10 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 			(cProj != "" && exemptSet[cProj]) ||
 			docker.MatchesExemptContainerName(c.Name, exemptSet)
 		isRunning := c.IsRunning()
+		if !isRunning {
+			// 仅统计运行中容器实际占用的端口，已停止冷备容器不占宿主机监听端口
+			continue
+		}
 
 		var allPts []platform.PortBinding
 		allPts = append(allPts, extractDSMPortItems(c.Ports)...)
@@ -959,6 +963,9 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 }
 
 func (a *Adapter) createDSMHostDirViaFileStation(ctx context.Context, parentDir, name string) (string, error) {
+	if a.dsmCli == nil {
+		return "", i18n.NewHostError("dsm.not_configured", nil)
+	}
 	trimmed := strings.TrimSpace(name)
 	if !transport.IsSafeDirSegment(trimmed) {
 		return "", i18n.NewEngineError(i18n.MsgTransportInvalidPath)
@@ -1589,15 +1596,38 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	if cListErr != nil {
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(cListErr)}
 	}
-	for _, c := range liveContainers {
+	var matchedContainer *dsmContainerListItem
+	matchedExact := false
+	for i := range liveContainers {
+		c := &liveContainers[i]
 		if matchesDSMLifecycleProject(strings.TrimSpace(c.Label("com.docker.compose.project")), projName, normProjName) {
 			return nil, i18n.NewEngineError(i18n.MsgCreateNameExists, projName)
 		}
-		// 兼容 <12hex>_ 重建前缀，解析原独立容器在 DSM 中的真实名称
-		if strings.TrimSpace(c.Label("com.docker.compose.project")) == "" && matchesDSMLifecycleContainerName(c.Name, cName) {
-			if realCN := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); realCN != "" {
-				cName = realCN
+		// 兼容 <12hex>_ 重建前缀，优先保留精确名称匹配，避免被后续前缀容器覆盖
+		if matchesDSMLifecycleContainerName(c.Name, origAppName) {
+			realCN := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+			isExact := strings.EqualFold(realCN, origAppName)
+			if matchedContainer == nil || (isExact && !matchedExact) {
+				matchedContainer = c
+				matchedExact = isExact
 			}
+		}
+	}
+	if matchedContainer != nil {
+		if matchedContainer.IsPackage || matchedContainer.Label("dkstore.self") == "true" {
+			return nil, &platform.UpdateError{
+				Code:    "vendor_managed_readonly",
+				Message: bi("受保护的系统套件或 DKStore 自身容器不允许迁移", "protected vendor-managed or DKStore self container cannot be migrated"),
+			}
+		}
+		if strings.TrimSpace(matchedContainer.Label("com.docker.compose.project")) != "" {
+			return nil, &platform.UpdateError{
+				Code:    "precheck_failed",
+				Message: bi("目标容器已属于 Compose 项目，无需迁移", "target container already belongs to a Compose project"),
+			}
+		}
+		if realCN := strings.TrimPrefix(strings.TrimSpace(matchedContainer.Name), "/"); realCN != "" {
+			cName = realCN
 		}
 	}
 	chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, origAppName, &platform.ProjectInfo{Name: origAppName, MigratingStandalone: true}, realPath, "")

@@ -877,7 +877,7 @@ func (a *Adapter) upgradeStandalone(ctx context.Context, req platform.UpdateRequ
 			lastReason = biErr(err)
 		} else if c := findStandaloneContainer(containers, req); c == nil {
 			lastReason = bi("升级后未找到容器 "+req.AppName, "Container not found after upgrade: "+req.AppName)
-		} else if c.ImageID == "" || (oldImageID != "" && sameImageID(c.ImageID, oldImageID)) || (expectedID != "" && !sameImageID(c.ImageID, expectedID)) || (oldImageID == "" && expectedID == "") {
+		} else if !imageSwitched(c.ImageID, expectedID, oldImageID) {
 			lastReason = bi(
 				fmt.Sprintf("容器镜像 ID 未改变或与新拉取的镜像不一致（当前 %s，原 %s，期望 %s）", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 				fmt.Sprintf("container image ID did not change or does not match the pulled image (current %s, old %s, expected %s)", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
@@ -3174,6 +3174,12 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 	}
 
 	// 将不属于任何 DSM Project 的容器归纳为 CLI Compose 项目（SourceCompose）、套件托管（vendor_managed）或普通独立容器（standalone）
+	dsmProjNames := make(map[string]bool, len(apps))
+	for _, existing := range apps {
+		if existing.Project != nil && existing.Project.DSMProjectID != "" {
+			dsmProjNames[strings.ToLower(existing.Name)] = true
+		}
+	}
 	cliComposeApps := make(map[string]*platform.App)
 	var cliComposeOrder []string
 	for _, c := range containers {
@@ -3200,15 +3206,8 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 		isPkg := c.IsPackage || strings.HasPrefix(workDir, "/var/packages/")
 
 		if projName := strings.TrimSpace(c.Label("com.docker.compose.project")); projName != "" {
-			// 已在 DSM Project 列表中处理过的同名项目跳过
-			already := false
-			for _, a := range apps {
-				if strings.EqualFold(a.Name, projName) {
-					already = true
-					break
-				}
-			}
-			if already {
+			// 已在 DSM Project 列表中处理过的同名项目跳过（不与独立容器名称混淆）
+			if dsmProjNames[strings.ToLower(projName)] {
 				continue
 			}
 			appKey := fmt.Sprintf("%s/compose/%s", a.hostID, projName)
@@ -3885,6 +3884,10 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 		out = append(out, tree)
 	}
 
+	dsmProjNames := make(map[string]bool, len(out))
+	for _, existing := range out {
+		dsmProjNames[strings.ToLower(existing.Name)] = true
+	}
 	composeGroups := make(map[string]*platform.AppRuntimeTree)
 	for _, c := range containers {
 		rawName := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
@@ -3904,14 +3907,7 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 		projName := strings.TrimSpace(c.Label("com.docker.compose.project"))
 		workDir := strings.TrimSpace(c.Label("com.docker.compose.project.working_dir"))
 		if projName != "" {
-			already := false
-			for _, existing := range out {
-				if strings.EqualFold(existing.Name, projName) {
-					already = true
-					break
-				}
-			}
-			if already {
+			if dsmProjNames[strings.ToLower(projName)] {
 				continue
 			}
 			appKey := fmt.Sprintf("%s/compose/%s", a.hostID, projName)
