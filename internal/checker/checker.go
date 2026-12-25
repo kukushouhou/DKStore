@@ -926,7 +926,7 @@ func (s *Service) checkSingleService(ctx context.Context, svc svcRow, bypassCach
 		IgnoredTags:         svc.IgnoredTags,
 	})
 	if s.reg != nil {
-		if mf != nil && out.TargetResolvedTag != "" && !strings.EqualFold(out.TargetResolvedTag, ref.Tag) {
+		if mf != nil && out.Kind == classify.KindDigestUpdate && out.TargetResolvedTag != "" && !strings.EqualFold(out.TargetResolvedTag, ref.Tag) {
 			remTagsToSave := append([]string(nil), remMatched...)
 			remTagsToSave = append(remTagsToSave, out.TargetResolvedTag)
 			s.reg.RecordImageTags(ctx, ref, []string{mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest}, remTagsToSave)

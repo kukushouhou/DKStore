@@ -25,11 +25,12 @@ func (a *Adapter) listRunningComposeServiceNames(ctx context.Context, projectNam
 	}
 	var out []string
 	seen := make(map[string]bool)
+	normProj := NormalizeComposeProjectPrefix(projectName)
 	for _, cs := range list {
 		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projectName) {
+		if !matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projectName, normProj) {
 			continue
 		}
 		if strings.ToLower(strings.TrimSpace(cs.State)) != "running" {
@@ -99,11 +100,12 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	var nonSelfServices []string
 	seenSvc := make(map[string]bool)
 	hasSelfContainer := false
+	normProj := NormalizeComposeProjectPrefix(projName)
 	for _, cs := range list {
 		if isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) {
+		if !matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projName, normProj) {
 			continue
 		}
 		if cs.Labels["dkstore.self"] == "true" {
@@ -179,10 +181,11 @@ func (a *Adapter) findLifecycleContainerID(ctx context.Context, req platform.Lif
 	}
 
 	isProjectScope := req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject
+	normProj := NormalizeComposeProjectPrefix(projName)
 	matchesScope := func(cs containerSummary) bool {
 		cProj := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
 		if isProjectScope {
-			return cProj != "" && strings.EqualFold(cProj, projName)
+			return cProj != "" && matchesComposeProjectName(cProj, projName, normProj)
 		}
 		if req.Source == platform.SourceStandalone {
 			return cProj == "" || strings.TrimSpace(cs.Labels["com.docker.compose.service"]) == ""
@@ -211,7 +214,7 @@ func (a *Adapter) findLifecycleContainerID(ctx context.Context, req platform.Lif
 			continue
 		}
 		if isProjectScope && wantSvc != "" {
-			if strings.EqualFold(strings.TrimSpace(cs.Labels["com.docker.compose.project"]), projName) &&
+			if matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projName, normProj) &&
 				strings.TrimSpace(cs.Labels["com.docker.compose.service"]) == wantSvc {
 				return cs.ID, nil
 			}

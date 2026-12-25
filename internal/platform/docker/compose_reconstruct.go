@@ -1079,9 +1079,30 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		}
 
 		nm := extractDockerNetworkMode(hostCfg, rawInspect["NetworkSettings"])
+		if strings.HasPrefix(nm, "container:") {
+			targetRef := strings.TrimSpace(strings.TrimPrefix(nm, "container:"))
+			normProj := NormalizeComposeProjectPrefix(projName)
+			for _, item := range list {
+				if targetRef != "" && (item.ID == targetRef || (len(targetRef) >= 12 && strings.HasPrefix(item.ID, targetRef))) {
+					if matchesComposeProjectName(item.Labels["com.docker.compose.project"], projName, normProj) {
+						if tSvc := strings.TrimSpace(item.Labels["com.docker.compose.service"]); tSvc != "" {
+							nm = "service:" + tSvc
+							break
+						}
+					}
+					for _, rawN := range item.Names {
+						if cn := stripComposeRebuildHexPrefix(strings.TrimPrefix(strings.TrimSpace(rawN), "/")); cn != "" {
+							nm = "container:" + cn
+							break
+						}
+					}
+					break
+				}
+			}
+		}
 		defaultProjNet := projName + "_default"
 		// NOTE: 仅在标准 network_mode 显式命中时输出 network_mode，不额外覆盖多自定义网络且 NetworkMode 为空的罕见容器反推分支。
-		if nm == "host" || nm == "none" || nm == "bridge" || strings.HasPrefix(nm, "container:") {
+		if nm == "host" || nm == "none" || nm == "bridge" || strings.HasPrefix(nm, "container:") || strings.HasPrefix(nm, "service:") {
 			spec.NetworkMode = nm
 		} else {
 			var attachedNets []string
@@ -1165,12 +1186,16 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		}
 		spec.User = customUser
 
-		customHostname := strings.TrimSpace(anyToString(cfgMap["Hostname"]))
-		domainName := strings.TrimSpace(anyToString(cfgMap["Domainname"]))
-		if customHostname != "" {
-			if strings.HasPrefix(strings.TrimPrefix(cs.ID, "sha256:"), customHostname) ||
-				(domainName == "" && isAutoDockerHexHostname(customHostname)) {
-				customHostname = ""
+		sharedNetNamespace := strings.HasPrefix(spec.NetworkMode, "container:") || strings.HasPrefix(spec.NetworkMode, "service:")
+		customHostname := ""
+		if spec.NetworkMode != "host" && !sharedNetNamespace {
+			customHostname = strings.TrimSpace(anyToString(cfgMap["Hostname"]))
+			domainName := strings.TrimSpace(anyToString(cfgMap["Domainname"]))
+			if customHostname != "" {
+				if strings.HasPrefix(strings.TrimPrefix(cs.ID, "sha256:"), customHostname) ||
+					(domainName == "" && isAutoDockerHexHostname(customHostname)) {
+					customHostname = ""
+				}
 			}
 		}
 		spec.Hostname = customHostname
@@ -1178,7 +1203,9 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		if hostCfg != nil {
 			spec.Privileged, _ = hostCfg["Privileged"].(bool)
 			spec.CapAdd = filterNonDefaultCapAdd(toStringSlice(hostCfg["CapAdd"]))
-			spec.ExtraHosts = toStringSlice(hostCfg["ExtraHosts"])
+			if !sharedNetNamespace {
+				spec.ExtraHosts = toStringSlice(hostCfg["ExtraHosts"])
+			}
 			if shm, ok := anyToInt64(hostCfg["ShmSize"]); ok && shm > 0 && shm != 67108864 {
 				spec.ShmSize = shm
 			}
@@ -1212,7 +1239,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 			}
 		}
 
-		if spec.NetworkMode != "host" && spec.NetworkMode != "none" {
+		if spec.NetworkMode != "host" && spec.NetworkMode != "none" && !sharedNetNamespace {
 			seenPort := make(map[string]bool)
 			for _, p := range extractDockerPorts(hostCfg) {
 				if p.ContainerPort == "" {

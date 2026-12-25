@@ -344,6 +344,11 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 	var envMap map[string]string
 	if req.EnvContent != nil {
 		envMap = docker.ParseDotEnv([]byte(*req.EnvContent))
+	} else if strings.Contains(content, "$") {
+		if ad, _, aErr := s.hosts.OpenAdapter(ctx, hostID); aErr == nil && ad != nil {
+			envMap = readCreateComposeHostEnvMap(ctx, ad, normComposePath, req.EnvPath, req.CleanResiduals)
+			_ = ad.Close()
+		}
 	}
 	svcImgs, missingReq, err := docker.ValidateComposeInterpolated(content, envMap)
 	if err != nil {
@@ -642,6 +647,37 @@ func extractComposeBindPaths(yamlContent, composePath, projName string, envMap m
 	return out
 }
 
+func readCreateComposeHostEnvMap(
+	ctx context.Context,
+	ad platform.Adapter,
+	normComposePath string,
+	reqEnvPath string,
+	cleanResiduals bool,
+) map[string]string {
+	upAd, ok := ad.(platform.HostFileUploadAdapter)
+	if !ok {
+		return nil
+	}
+	workDir := path.Dir(normComposePath)
+	candidate := strings.ReplaceAll(strings.TrimSpace(reqEnvPath), "\\", "/")
+	if candidate == "" && !cleanResiduals {
+		if workDir != "" && workDir != "." && workDir != "/" {
+			candidate = path.Join(workDir, ".env")
+		}
+	}
+	if candidate == "" {
+		return nil
+	}
+	if cleanResiduals && workDir != "" && workDir != "." && workDir != "/" && platform.IsSubPathOrSame(workDir, candidate) {
+		return nil
+	}
+	b, err := upAd.ReadHostFile(ctx, candidate)
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	return docker.ParseDotEnv(b)
+}
+
 func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest) {
 	tracker := newJobProgressTracker(s, &j)
 	defer func() {
@@ -672,17 +708,20 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 		return
 	}
 
+	normCompose := strings.ReplaceAll(strings.TrimSpace(req.ComposePath), "\\", "/")
+	if !strings.HasSuffix(strings.ToLower(normCompose), ".yaml") && !strings.HasSuffix(strings.ToLower(normCompose), ".yml") {
+		normCompose = path.Join(normCompose, "compose.yaml")
+	}
+
 	var envMap map[string]string
 	if req.EnvContent != nil {
 		envMap = docker.ParseDotEnv([]byte(*req.EnvContent))
+	} else {
+		envMap = readCreateComposeHostEnvMap(ctx, ad, normCompose, req.EnvPath, req.CleanResiduals)
 	}
 
 	// 服务端兜底校验：确认所有宿主机目录挂载均已在目标机器存在（若勾选清理旧残留，则跳过位于待清理项目目录内部的子目录预检，由清理后重建目录兜底）
 	if insAd, ok := ad.(platform.HostCreateInspectAdapter); ok {
-		normCompose := strings.ReplaceAll(strings.TrimSpace(req.ComposePath), "\\", "/")
-		if !strings.HasSuffix(strings.ToLower(normCompose), ".yaml") && !strings.HasSuffix(strings.ToLower(normCompose), ".yml") {
-			normCompose = path.Join(normCompose, "compose.yaml")
-		}
 		workDir := path.Dir(normCompose)
 		bindPaths := extractComposeBindPaths(req.Content, normCompose, req.ProjectName, envMap)
 		if len(bindPaths) > 0 {
