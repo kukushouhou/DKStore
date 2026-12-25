@@ -1609,6 +1609,8 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 // executeDSMServiceRemovalCleanup 在群晖免 SSH 项目按配置更新并移除旧服务后，二次核验引用保护并清理用户勾选的旧服务挂载目录与命名数据卷。
 func (a *Adapter) executeDSMServiceRemovalCleanup(
 	ctx context.Context,
+	projectID string,
+	projectName string,
 	shareWorkDir string,
 	realWorkDir string,
 	removalPreview *platform.DeleteAppPreview,
@@ -1622,7 +1624,7 @@ func (a *Adapter) executeDSMServiceRemovalCleanup(
 		return
 	}
 	files := append([]platform.DeleteFileItem(nil), removalPreview.Files...)
-	liveRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", false, nil)
+	liveRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, projectID, projectName, false, nil)
 	if refErr != nil {
 		return
 	}

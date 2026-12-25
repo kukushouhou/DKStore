@@ -1021,15 +1021,23 @@ func (a *Adapter) recreateStandalone(
 		if fullReq.NetworkMode != nil {
 			checkNet = strings.TrimSpace(*fullReq.NetworkMode)
 		}
+		checkNetLow := strings.ToLower(checkNet)
+		if checkNetLow == "host" || strings.HasPrefix(checkNetLow, "container:") || strings.HasPrefix(checkNetLow, "service:") {
+			checkHostname = ""
+		}
 		if vErr := validateDSMStandaloneSupported(shares, needShares, checkVols, checkDevs, checkUser, checkCaps, checkHostname, checkExtraHosts, checkNet); vErr != nil {
 			return nil, vErr
 		}
 	} else {
 		existingDevs := extractDSMDetDevices(origDet.HostConfig)
 		existingCaps := extractDSMDetNonDefaultCapAdd(origDet.HostConfig)
-		existingHostname := extractDSMDetCustomHostname(origDet)
-		existingExtraHosts := extractDSMDetStringSlice(origDet.HostConfig, "ExtraHosts")
 		existingNet := extractDSMStandaloneNetworkMode(origProfile, origDet.HostConfig)
+		existingHostname := extractDSMDetCustomHostname(origDet)
+		existingNetLow := strings.ToLower(existingNet)
+		if existingNetLow == "host" || strings.HasPrefix(existingNetLow, "container:") || strings.HasPrefix(existingNetLow, "service:") {
+			existingHostname = ""
+		}
+		existingExtraHosts := extractDSMDetStringSlice(origDet.HostConfig, "ExtraHosts")
 		if vErr := validateDSMStandaloneSupported(shares, needShares, existingVols, existingDevs, "", existingCaps, existingHostname, existingExtraHosts, existingNet); vErr != nil {
 			return nil, vErr
 		}
@@ -1264,6 +1272,11 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 	if len(ports) == 0 && det.HostConfig != nil {
 		ports = extractDSMDetPortBindings(det.HostConfig)
 	}
+	dsmHostname := extractDSMDetCustomHostname(det)
+	dsmNetLow := strings.ToLower(strings.TrimSpace(dsmNet))
+	if dsmNetLow == "host" || strings.HasPrefix(dsmNetLow, "container:") || strings.HasPrefix(dsmNetLow, "service:") {
+		dsmHostname = ""
+	}
 	return &platform.StandaloneConfig{
 		Editable:      true,
 		ContainerName: cName,
@@ -1272,7 +1285,7 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 		RestartPolicy: dsmRestart,
 		Privileged:    dsmPriv,
 		CapAdd:        extractDSMDetNonDefaultCapAdd(det.HostConfig),
-		Hostname:      extractDSMDetCustomHostname(det),
+		Hostname:      dsmHostname,
 		ExtraHosts:    extractDSMDetStringSlice(det.HostConfig, "ExtraHosts"),
 		Cmd:           dsmCmd,
 		Env:           extractDSMEnv(prof),
@@ -1635,6 +1648,12 @@ func extractDSMDetNonDefaultCapAdd(hostCfg map[string]any) []string {
 }
 
 func extractDSMDetCustomHostname(det dsmContainerDetailed) string {
+	if det.HostConfig != nil {
+		nm := strings.ToLower(strings.TrimSpace(anyString(det.HostConfig["NetworkMode"])))
+		if nm == "host" || strings.HasPrefix(nm, "container:") || strings.HasPrefix(nm, "service:") {
+			return ""
+		}
+	}
 	hn := strings.TrimSpace(det.Config.Hostname)
 	if hn == "" {
 		return ""
@@ -2650,7 +2669,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			if !ok {
 				realWork = platform.NormalizeHostPath(detail.Path)
 			}
-			a.executeDSMServiceRemovalCleanup(ctx, spWork, realWork, removalPreview, opts.DeleteRemovedFileIDs)
+			a.executeDSMServiceRemovalCleanup(ctx, project.DSMProjectID, projName, spWork, realWork, removalPreview, opts.DeleteRemovedFileIDs)
 		}
 		if opts.DeleteRemovedImages {
 			for _, imgRef := range removedImages {
@@ -3097,12 +3116,26 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 			if len(cPorts) == 0 && listPtr != nil {
 				cPorts = a.lookupContainerPorts(*listPtr)
 			}
+			cState := strings.ToLower(strings.TrimSpace(c.State.Status))
+			if strings.HasPrefix(cState, "up") {
+				cState = "running"
+			}
+			if cState == "" && listPtr != nil {
+				cState = listPtr.NormalizedState()
+			}
+			if cState == "" {
+				if c.State.Running {
+					cState = "running"
+				} else {
+					cState = "stopped"
+				}
+			}
 			if !exists {
 				digests := lookupDigests(imgRef, c.Image)
 				svc = &platform.Service{
 					Key:         fmt.Sprintf("%s/%s", appKey, svcName),
 					Name:        svcName,
-					State:       c.State.Status,
+					State:       cState,
 					ImageRef:    imgRef,
 					ImageID:     c.Image,
 					RepoDigests: digests,
@@ -3111,8 +3144,13 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 				}
 				svcMap[svcName] = svc
 				svcOrder = append(svcOrder, svcName)
-			} else if len(cPorts) > 0 {
-				svc.Ports = platform.FilterAndSortWebPorts(append(svc.Ports, cPorts...))
+			} else {
+				if cState == "running" {
+					svc.State = "running"
+				}
+				if len(cPorts) > 0 {
+					svc.Ports = platform.FilterAndSortWebPorts(append(svc.Ports, cPorts...))
+				}
 			}
 			svc.ContainerIDs = append(svc.ContainerIDs, c.ID)
 		}

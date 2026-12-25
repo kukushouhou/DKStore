@@ -240,45 +240,53 @@ func (c *dsmClient) login(ctx context.Context) (string, error) {
 	otp, did := c.otpCode, c.deviceToken
 	c.mu.Unlock()
 
-	loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dsmDefaultTimeout)
-	sid, newDID, err := c.doLogin(loginCtx, otp, did)
-	cancel()
+	go func() {
+		loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dsmDefaultTimeout)
+		sid, newDID, err := c.doLogin(loginCtx, otp, did)
+		cancel()
 
-	c.mu.Lock()
-	if err == nil {
-		c.sid = sid
-		if newDID != "" {
-			c.deviceToken = newDID
-		}
-		// OTP 为一次性口令，成功后不再重复提交，后续靠 device_id 续期
-		c.otpCode = ""
-		c.authFailCount = 0
-		c.cooldownUntil = time.Time{}
-		c.lastAuthErr = nil
-	} else {
-		var ae *DSMAuthError
-		if errors.As(err, &ae) && (ae.Kind == "login_failed" || ae.Kind == "need_otp" || ae.Kind == "otp_invalid") {
-			// 任意鉴权失败（密码错误 / 缺少或失效 OTP）均清空一次性 OTP，确保冷却窗口生效且不再重复提交触发 DSM 自动封锁
-			c.otpCode = ""
-			c.authFailCount++
-			var cd time.Duration
-			switch c.authFailCount {
-			case 1:
-				cd = 30 * time.Second
-			case 2:
-				cd = 2 * time.Minute
-			default:
-				cd = 10 * time.Minute
+		c.mu.Lock()
+		if err == nil {
+			c.sid = sid
+			if newDID != "" {
+				c.deviceToken = newDID
 			}
-			c.cooldownUntil = time.Now().Add(cd)
-			c.lastAuthErr = err
+			// OTP 为一次性口令，成功后不再重复提交，后续靠 device_id 续期
+			c.otpCode = ""
+			c.authFailCount = 0
+			c.cooldownUntil = time.Time{}
+			c.lastAuthErr = nil
+		} else {
+			var ae *DSMAuthError
+			if errors.As(err, &ae) && (ae.Kind == "login_failed" || ae.Kind == "need_otp" || ae.Kind == "otp_invalid") {
+				// 任意鉴权失败（密码错误 / 缺少或失效 OTP）均清空一次性 OTP，确保冷却窗口生效且不再重复提交触发 DSM 自动封锁
+				c.otpCode = ""
+				c.authFailCount++
+				var cd time.Duration
+				switch c.authFailCount {
+				case 1:
+					cd = 30 * time.Second
+				case 2:
+					cd = 2 * time.Minute
+				default:
+					cd = 10 * time.Minute
+				}
+				c.cooldownUntil = time.Now().Add(cd)
+				c.lastAuthErr = err
+			}
 		}
+		c.inflight = nil
+		lc.sid, lc.err = sid, err
+		c.mu.Unlock()
+		close(lc.done)
+	}()
+
+	select {
+	case <-lc.done:
+		return lc.sid, lc.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	c.inflight = nil
-	lc.sid, lc.err = sid, err
-	c.mu.Unlock()
-	close(lc.done)
-	return sid, err
 }
 
 func (c *dsmClient) doLogin(ctx context.Context, otp, did string) (string, string, error) {

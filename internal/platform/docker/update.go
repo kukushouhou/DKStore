@@ -991,7 +991,7 @@ func normalizeRepoName(s string) string {
 func sameNormalizedImageRef(a, b string) bool {
 	ra, ta := splitPullImageAndTag(a)
 	rb, tb := splitPullImageAndTag(b)
-	return normalizeRepoName(ra) == normalizeRepoName(rb) && strings.EqualFold(strings.TrimSpace(ta), strings.TrimSpace(tb))
+	return normalizeRepoName(ra) == normalizeRepoName(rb) && strings.TrimSpace(ta) == strings.TrimSpace(tb)
 }
 
 func splitPullImageAndTag(ref string) (fromImage, tag string) {
