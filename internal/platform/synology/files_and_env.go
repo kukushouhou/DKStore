@@ -415,10 +415,11 @@ func (c *dsmClient) deleteDSMFile(ctx context.Context, shareFilePath string) err
 }
 
 // ensureRegistryRegistered 确保第三方仓库域名已在群晖 SYNO.Docker.Registry 列表中注册（不写入全局账号密码，由每次 pull_start 按镜像独立传参认证，避免多作者同域名凭证覆盖）。
-func (c *dsmClient) ensureRegistryRegistered(ctx context.Context, registryURL string) {
+// 返回群晖中实际匹配或新注册的仓库 URL（保留用户已配置的 http:// 等协议）。
+func (c *dsmClient) ensureRegistryRegistered(ctx context.Context, registryURL string) string {
 	regURL := strings.TrimRight(strings.TrimSpace(registryURL), "/")
 	if regURL == "" {
-		return
+		return ""
 	}
 	stripScheme := func(u string) string {
 		low := strings.ToLower(u)
@@ -437,7 +438,10 @@ func (c *dsmClient) ensureRegistryRegistered(ctx context.Context, registryURL st
 			itemURL := strings.TrimRight(strings.TrimSpace(item.URL), "/")
 			itemHost := stripScheme(itemURL)
 			if strings.EqualFold(itemURL, regURL) || (regName != "" && strings.EqualFold(itemHost, regName)) {
-				return
+				if itemURL != "" {
+					return itemURL
+				}
+				return regURL
 			}
 		}
 	}
@@ -448,6 +452,7 @@ func (c *dsmClient) ensureRegistryRegistered(ctx context.Context, registryURL st
 		"username":         jsonParam(""),
 		"password":         jsonParam(""),
 	}, nil)
+	return regURL
 }
 
 // ReadHostFile 读取群晖设备指定绝对路径的单文件内容（SSH/Local 委托底层传输层，纯 DSM WebAPI 走 SYNO.FileStation.Download）。
@@ -618,7 +623,9 @@ func (a *Adapter) writeDSMProjectEnvWithBackup(ctx context.Context, projectRealD
 	if needMirror {
 		mirrorData := []byte(dsmEnvRefHeaderPrefix + targetEnv + "\n" + *envContent)
 		if err := a.WriteHostFile(ctx, defaultEnv, mirrorData, 0o600); err != nil {
-			a.rollbackDSMProjectEnv(ctx, bk)
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			a.rollbackDSMProjectEnv(rctx, bk)
+			cancel()
 			return nil, err
 		}
 		bk.mirrorWrote = true

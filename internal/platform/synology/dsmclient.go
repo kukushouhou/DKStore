@@ -120,15 +120,16 @@ type dsmClient struct {
 }
 
 func newDSMClient(cfg DSMConfig) *dsmClient {
-	u := strings.TrimSpace(cfg.URL)
-	if u != "" && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+	u := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
+	low := strings.ToLower(u)
+	if u != "" && !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
 		if strings.HasSuffix(u, ":5001") {
 			u = "https://" + u
 		} else {
 			u = "http://" + u
 		}
 	}
-	cfg.URL = strings.TrimRight(u, "/")
+	cfg.URL = u
 	return &dsmClient{
 		cfg: cfg,
 		// 不设置整体 Timeout：每次请求通过 context 控制超时（普通调用 60s，重建类调用更长）。
@@ -257,10 +258,8 @@ func (c *dsmClient) login(ctx context.Context) (string, error) {
 	} else {
 		var ae *DSMAuthError
 		if errors.As(err, &ae) && (ae.Kind == "login_failed" || ae.Kind == "need_otp" || ae.Kind == "otp_invalid") {
-			if ae.Kind == "otp_invalid" {
-				// 失效的一次性 OTP 必须清空，确保冷却期生效且不再重复提交触发 DSM 自动封锁
-				c.otpCode = ""
-			}
+			// 任意鉴权失败（密码错误 / 缺少或失效 OTP）均清空一次性 OTP，确保冷却窗口生效且不再重复提交触发 DSM 自动封锁
+			c.otpCode = ""
 			c.authFailCount++
 			var cd time.Duration
 			switch c.authFailCount {
@@ -914,7 +913,7 @@ func (c *dsmClient) ContainerStats(ctx context.Context) (map[string]dsmContainer
 		Containers []dsmContainerStat          `json:"containers"`
 		Stats      map[string]dsmContainerStat `json:"stats"`
 	}
-	if json.Unmarshal(raw, &wrap) == nil && (len(wrap.Containers) > 0 || len(wrap.Stats) > 0) {
+	if json.Unmarshal(raw, &wrap) == nil && (wrap.Containers != nil || wrap.Stats != nil) {
 		for k, v := range wrap.Stats {
 			out[strings.TrimPrefix(k, "/")] = v
 		}
@@ -1072,7 +1071,7 @@ func (c *dsmClient) PullImage(
 	}
 	registryURL, strippedRepo := splitDSMRegistryAndRepo(repository)
 	if registryURL != "" {
-		c.ensureRegistryRegistered(ctx, registryURL)
+		registryURL = c.ensureRegistryRegistered(ctx, registryURL)
 	}
 	params := map[string]string{
 		"registry":   jsonParam(registryURL),

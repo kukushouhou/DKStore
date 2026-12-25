@@ -213,6 +213,8 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 			actErr = a.dsmCli.StopContainer(ctx, n)
 		case string(platform.ActionRestart):
 			actErr = a.dsmCli.RestartContainer(ctx, n)
+		default:
+			return &platform.UpdateError{Code: "bad_request", Message: "unsupported action: " + action}
 		}
 		if actErr != nil {
 			a.invalidateProjectCache()
