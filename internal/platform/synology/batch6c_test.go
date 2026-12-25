@@ -35,8 +35,8 @@ func TestBatch6C_P1_36_CheckHostPortsAndDirsFailClosed(t *testing.T) {
 	if _, err := ad.CheckHostPorts(context.Background(), []platform.PortBinding{{HostPort: "8080", Protocol: "tcp"}}, nil); err == nil {
 		t.Fatalf("expected CheckHostPorts to fail closed on ListContainers error")
 	}
-	if _, err := ad.CheckHostDirs(context.Background(), []string{"/volume1/docker/app"}); err == nil {
-		t.Fatalf("expected CheckHostDirs to fail closed on listSharedFolders error")
+	if items, err := ad.CheckHostDirs(context.Background(), []string{"/volume1/docker/app"}); err != nil || len(items) != 0 {
+		t.Fatalf("expected CheckHostDirs to degrade gracefully on listSharedFolders error, got items=%v err=%v", items, err)
 	}
 }
 

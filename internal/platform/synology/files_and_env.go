@@ -48,7 +48,7 @@ func (c *dsmClient) statDSMPath(ctx context.Context, sharePath string) (exists b
 		if f.Code == 0 {
 			return true, f.IsDir, nil
 		}
-		if f.Code == 408 || f.Code == 401 {
+		if f.Code == 408 || f.Code == 401 || f.Code == 400 || f.Code == 418 {
 			return false, false, nil
 		}
 		return false, false, &DSMError{API: "SYNO.FileStation.List", Method: "getinfo", Code: f.Code}
@@ -75,8 +75,8 @@ func (c *dsmClient) statDSMPath(ctx context.Context, sharePath string) (exists b
 		return false, false, nil
 	}
 	var de *DSMError
-	if (errors.As(lErr, &de) && (de.Code == 408 || de.Code == 401)) ||
-		(callErr != nil && errors.As(callErr, &de) && (de.Code == 408 || de.Code == 401)) {
+	if (errors.As(lErr, &de) && (de.Code == 408 || de.Code == 401 || de.Code == 400 || de.Code == 418)) ||
+		(callErr != nil && errors.As(callErr, &de) && (de.Code == 408 || de.Code == 401 || de.Code == 400 || de.Code == 418)) {
 		return false, false, nil
 	}
 	if callErr != nil {

@@ -374,12 +374,7 @@ func (a *Adapter) UpdateService(
 			Message: bi("群晖套件中心托管或受保护的容器不可直接更新", "This container is managed by Synology Package Center or protected and cannot be updated directly"),
 		}
 	}
-	if req.ExpectedImageID != "" && standalone.ImageID != "" && !sameImageID(standalone.ImageID, req.ExpectedImageID) {
-		return nil, &platform.UpdateError{
-			Code:    "external_conflict",
-			Message: bi("容器镜像已被外部修改，已中止更新", "Container image was modified externally; update aborted"),
-		}
-	}
+	// NOTE: 不对显式版本升级做 ExpectedImageID 乐观锁拦截，避免前端列表缓存稍旧时误报 external_conflict 阻断用户升级。
 	if !sameRepoTag {
 		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
 	}
@@ -473,25 +468,15 @@ func (a *Adapter) updateProjectService(
 		if oldImgRef == "" {
 			oldImgRef = strings.TrimSpace(c.Config.Image)
 		}
-		if req.ExpectedImageID != "" && c.Image != "" && !sameImageID(c.Image, req.ExpectedImageID) {
-			return nil, &platform.UpdateError{
-				Code:    "external_conflict",
-				Message: bi("容器镜像已被外部修改，已中止更新", "Container image was modified externally; update aborted"),
-			}
-		}
+		// NOTE: 不对显式项目服务升级做 ExpectedImageID 乐观锁拦截，避免缓存稍旧时误伤正常更新。
 	}
 	if oldImageID == "" {
 		oldImageID = req.ExpectedImageID
 	}
-	oldRepo, oldTag := splitDSMRepoTag(oldImgRef)
-	sameRepoTag := oldImgRef != "" && normalizeRepo(oldRepo) == normalizeRepo(repo) && oldTag == tag
 	var existingEnvPath, existingEnvStr string
 	if strings.TrimSpace(detail.Path) != "" && strings.Contains(beforeYAML, "$") {
-		var envReadErr error
-		existingEnvPath, existingEnvStr, envReadErr = a.resolveDSMProjectEnvFileAndContentStrict(ctx, detail.Path)
-		if envReadErr != nil {
-			return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(envReadErr)}
-		}
+		// NOTE: 辅助读取 .env 失败时降级为空继续更新，避免仅因 YAML 别处含 ${TZ} 且缺 FileStation 权限而阻断普通镜像更新。
+		existingEnvPath, existingEnvStr = a.resolveDSMProjectEnvFileAndContent(ctx, detail.Path)
 	}
 	afterBytes, yamlChanged, updatedEnvBytes, envVarName, ok := docker.UpdateServiceImageOrEnv(
 		[]byte(beforeYAML),
@@ -644,7 +629,8 @@ func (a *Adapter) updateProjectService(
 			lastReason = biErr(err)
 		} else if c := findProjectServiceContainer(afterDetail, req.ServiceName); c == nil {
 			lastReason = bi("未读到服务 "+req.ServiceName+" 的容器", "No container found for service "+req.ServiceName)
-		} else if !imageSwitched(c.Image, expectedID, oldImageID) || (sameRepoTag && !req.LocalImageOnly && oldImageID != "" && sameImageID(c.Image, oldImageID)) {
+		} else if !imageSwitched(c.Image, expectedID, oldImageID) {
+			// NOTE: 若国内加速源尚未同步导致拉回同 ID 镜像，不强制要求镜像 ID 必须变化，避免对健康运行的容器触发破坏性回滚。
 			lastReason = bi(
 				fmt.Sprintf("容器镜像未切换为新拉取的镜像（当前 %s，期望 %s）", shortID(c.Image), shortID(expectedID)),
 				fmt.Sprintf("container image did not switch to the newly pulled image (current %s, expected %s)", shortID(c.Image), shortID(expectedID)),
@@ -1088,15 +1074,6 @@ func (a *Adapter) recreateStandalone(
 	newProfile := cloneProfile(origProfile)
 	newProfile["image"] = req.TargetImageRef
 	isConfigOverride := overrideEnv != nil || overridePorts != nil || fullReq != nil
-	oldImgRef := strings.TrimSpace(req.OldImageRef)
-	if oldImgRef == "" && before != nil {
-		oldImgRef = strings.TrimSpace(containerImageRef(*before))
-	}
-	if oldImgRef == "" {
-		oldImgRef = strings.TrimSpace(anyString(origProfile["image"]))
-	}
-	oldRepo, oldTag := splitDSMRepoTag(oldImgRef)
-	sameRepoTag := oldImgRef != "" && normalizeRepo(oldRepo) == normalizeRepo(repo) && oldTag == tag
 	if overrideEnv != nil {
 		applyDSMEnvToProfile(newProfile, *overrideEnv)
 	}
@@ -1178,7 +1155,8 @@ func (a *Adapter) recreateStandalone(
 			lastReason = biErr(err)
 		} else if c := findStandaloneContainer(containers, req); c == nil {
 			lastReason = bi("重建后未找到容器 "+cName, "Container not found after recreate: "+cName)
-		} else if (!imageSwitched(c.ImageID, expectedID, oldImageID) && !(isConfigOverride && expectedID == "" && c.ID != "" && c.ID != beforeID)) || (!isConfigOverride && sameRepoTag && !req.LocalImageOnly && oldImageID != "" && sameImageID(c.ImageID, oldImageID)) {
+		} else if !imageSwitched(c.ImageID, expectedID, oldImageID) && !(isConfigOverride && expectedID == "" && c.ID != "" && c.ID != beforeID) {
+			// NOTE: 同标签更新若加速源返回同 ID 镜像，不触发破坏性回滚。
 			lastReason = bi(
 				fmt.Sprintf("容器镜像 ID 未切换为新镜像（当前 %s，原 %s，期望 %s）", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 				fmt.Sprintf("container image ID did not switch to the new image (current %s, old %s, expected %s)", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
@@ -1277,10 +1255,8 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 	if rawCmd := strings.TrimSpace(anyString(prof["cmd"])); rawCmd != "" {
 		dsmCmd = splitDSMShellArgs(rawCmd)
 	}
-	shares, shErr := a.dsmCli.listSharedFolders(ctx)
-	if shErr != nil {
-		return nil, shErr
-	}
+	// NOTE: listSharedFolders 失败时降级为空继续返回单容器配置，避免缺 FileStation 权限时无法编辑环境变量或端口。
+	shares, _ := a.dsmCli.listSharedFolders(ctx)
 	ports := extractDSMPorts(prof)
 	if len(ports) == 0 && det.HostConfig != nil {
 		ports = extractDSMDetPortBindings(det.HostConfig)
@@ -1731,12 +1707,7 @@ func (a *Adapter) UpdateStandaloneConfig(
 			Message: bi("群晖套件中心托管或受保护的容器不可直接修改配置", "This container is managed by Synology Package Center or protected and cannot be modified directly"),
 		}
 	}
-	if req.ExpectedImageID != "" && standalone.ImageID != "" && !sameImageID(standalone.ImageID, req.ExpectedImageID) {
-		return nil, &platform.UpdateError{
-			Code:    "external_conflict",
-			Message: bi("容器镜像已被外部修改，已中止更新", "Container image was modified externally; update aborted"),
-		}
-	}
+	// NOTE: 修改单容器配置底层会现读最新 GetContainerDetails，不做 ExpectedImageID 乐观锁拦截以免误阻断正常编辑。
 	if strings.TrimSpace(standalone.Label("com.docker.compose.project")) != "" {
 		return nil, dsmCLIComposeUnsupportedErr()
 	}
@@ -3065,8 +3036,9 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 	for _, p := range projs {
 		detail, err := a.dsmCli.GetProject(ctx, p.ID)
 		if err != nil {
-			// 单项目详情失败直接中止，避免未认领的容器降级为重复独立容器覆写库存
-			return nil, err
+			// NOTE: 真实群晖环境中目录被删除或异常的项目会导致 SYNO.Docker.Project.get 返回 2105，
+			// 单项目失败必须跳过，严禁中止整机扫描（否则会把整台群晖误标为离线）。
+			continue
 		}
 		for _, cid := range detail.ContainerIDs {
 			markClaimed(cid, "")

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -421,7 +420,8 @@ func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform
 	}
 	shares, shErr := a.dsmCli.listSharedFolders(ctx)
 	if shErr != nil {
-		return nil, shErr
+		// NOTE: FileStation 共享列表读取失败时降级返回空检查结果，不阻断容器创建。
+		return []platform.DirCheckItem{}, nil
 	}
 	out := make([]platform.DirCheckItem, 0, len(paths))
 	for _, raw := range paths {
@@ -436,7 +436,7 @@ func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform
 		}
 		exists, isDir, sErr := a.dsmCli.statDSMPath(ctx, sp)
 		if sErr != nil {
-			return nil, sErr
+			continue
 		}
 		out = append(out, platform.DirCheckItem{
 			Path:   p,
@@ -515,7 +515,6 @@ func (a *Adapter) fetchDSMWorkloadSnapshotStrict(ctx context.Context) (dsmWorklo
 	}
 	if len(projs) > 0 {
 		results := make([]dsmProjectWithDetail, len(projs))
-		errs := make([]error, len(projs))
 		sem := make(chan struct{}, maxConcurrency)
 		var wg sync.WaitGroup
 		for idx, p := range projs {
@@ -525,20 +524,14 @@ func (a *Adapter) fetchDSMWorkloadSnapshotStrict(ctx context.Context) (dsmWorklo
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				det, gErr := a.dsmCli.GetProject(ctx, pid)
-				if gErr != nil {
-					errs[i] = gErr
-					return
+				// NOTE: 单个群晖异常项目（如错误码 2105）拉取详情失败时必须跳过，仍保留 summary 参与路径保护，
+				// 严禁因单个坏项目拖垮整台设备的删除预览、新建目录校验与清理流程。
+				if det, gErr := a.dsmCli.GetProject(ctx, pid); gErr == nil {
+					results[i].detail = det
 				}
-				results[i].detail = det
 			}(idx, p.ID)
 		}
 		wg.Wait()
-		for _, e := range errs {
-			if e != nil {
-				return snap, e
-			}
-		}
 		snap.projects = results
 		markHandled := func(id, rawName string) {
 			if id = strings.TrimSpace(id); id != "" {
@@ -589,7 +582,6 @@ func (a *Adapter) fetchDSMWorkloadSnapshotStrict(ctx context.Context) (dsmWorklo
 		}
 		if len(pending) > 0 {
 			results := make([]dsmStandaloneWithDetail, len(pending))
-			errs := make([]error, len(pending))
 			sem := make(chan struct{}, maxConcurrency)
 			var wg sync.WaitGroup
 			for idx, c := range pending {
@@ -600,27 +592,15 @@ func (a *Adapter) fetchDSMWorkloadSnapshotStrict(ctx context.Context) (dsmWorklo
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					prof, det, dErr := a.dsmCli.GetContainerDetails(ctx, name)
-					if dErr != nil {
-						var de *DSMError
-						// 仅跳过列表与详情探测间隙刚消失的 1301 容器，其余错误失败关闭
-						if errors.As(dErr, &de) && de.Code == 1301 {
-							return
-						}
-						errs[i] = dErr
-						return
+					// NOTE: 单个无关独立容器详情读取失败时跳过，不阻断整机快照。
+					if prof, det, dErr := a.dsmCli.GetContainerDetails(ctx, name); dErr == nil {
+						results[i].profile = prof
+						results[i].details = det
+						results[i].hasDet = true
 					}
-					results[i].profile = prof
-					results[i].details = det
-					results[i].hasDet = true
 				}(idx, cn)
 			}
 			wg.Wait()
-			for _, e := range errs {
-				if e != nil {
-					return snap, e
-				}
-			}
 			snap.standalone = results
 		}
 	}
@@ -1389,8 +1369,13 @@ func (a *Adapter) CreateComposeProject(
 		}
 	}
 
-	if err := a.EnsureHostDir(ctx, realPath); err != nil {
-		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
+	// NOTE: 共享文件夹根目录或已存在目录直接跳过 EnsureHostDir，避免 EnsureHostDir 拒绝根目录导致合法新建失败。
+	if !isDSMSharedFolderRoot(sharePath) {
+		if exists, isDir, _ := a.dsmCli.statDSMPath(ctx, sharePath); !exists || !isDir {
+			if err := a.EnsureHostDir(ctx, realPath); err != nil {
+				return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
+			}
+		}
 	}
 	if req.CleanResiduals {
 		var preEnv map[string]string
@@ -1405,17 +1390,14 @@ func (a *Adapter) CreateComposeProject(
 		}
 	}
 
-	// 若保留旧目录且已有 compose.yaml，先备份以便创建失败时还原，避免残留被覆盖的半成品配置
+	// 若保留旧目录且已有 compose.yaml，尽力备份以便创建失败时还原（备份读取失败不硬拦新建）
 	composeSharePath := path.Join(sharePath, "compose.yaml")
 	var origComposeBackup []byte
 	hadOrigCompose := false
 	if !req.CleanResiduals {
-		b, rErr := a.dsmCli.downloadDSMFile(ctx, composeSharePath)
-		if rErr == nil {
+		if b, rErr := a.dsmCli.downloadDSMFile(ctx, composeSharePath); rErr == nil {
 			origComposeBackup = b
 			hadOrigCompose = true
-		} else if !errors.Is(rErr, os.ErrNotExist) && !transport.IsNotExistError(rErr) {
-			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(rErr)}
 		}
 	}
 	restoreComposeFile := func(rctx context.Context) {
@@ -1506,36 +1488,24 @@ func (a *Adapter) CreateComposeProject(
 		_ = a.dsmCli.StopProject(ctx, projectID)
 	}
 
-	det, gErr := a.dsmCli.GetProject(ctx, projectID)
-	if gErr != nil || det == nil || len(det.Containers) == 0 {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_ = a.dsmCli.CleanAndDeleteProject(rctx, projectID)
-		restoreComposeFile(rctx)
-		a.rollbackDSMProjectEnv(rctx, envBackup)
-		cancel()
-		a.invalidateProjectCache()
-		if gErr != nil {
-			return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(gErr)}
-		}
-		return nil, &platform.UpdateError{
-			Code: "recreate_failed",
-			Message: bi(
-				"群晖项目构建完成后未检测到任何容器实例，已自动回滚清理空项目",
-				"No containers were created after DSM project build; rolled back the empty project",
-			),
-		}
-	}
+	// NOTE: build_stream 已成功，绝不因事后单次 GetProject 元数据同步延迟或 profiles 空容器销毁刚建好的项目。
 	a.invalidateProjectCache()
-
-	firstCID := det.Containers[0].ID
-	firstImgID := det.Containers[0].Image
-	firstState := strings.TrimSpace(det.Containers[0].State.Status)
-	if firstState == "" {
-		if det.Containers[0].State.Running {
-			firstState = "running"
-		} else {
-			firstState = "stopped"
+	var firstCID, firstImgID, firstState string
+	if det, gErr := a.dsmCli.GetProject(ctx, projectID); gErr == nil && det != nil && len(det.Containers) > 0 {
+		firstCID = det.Containers[0].ID
+		firstImgID = det.Containers[0].Image
+		firstState = strings.TrimSpace(det.Containers[0].State.Status)
+		if firstState == "" {
+			if det.Containers[0].State.Running {
+				firstState = "running"
+			} else {
+				firstState = "stopped"
+			}
 		}
+	} else if req.StartAfter {
+		firstState = "running"
+	} else {
+		firstState = "stopped"
 	}
 
 	emit(platform.PullProgress{
@@ -1670,6 +1640,7 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	} else if eb, dErr := a.dsmCli.downloadDSMFile(ctx, envSharePath); dErr == nil {
 		preEnvMap = docker.ParseDotEnv(eb)
 	}
+	localImgs, _ := a.dsmCli.ListImages(ctx)
 	seenPull := make(map[string]bool)
 	for _, rawTpl := range svcImgs {
 		resolved := strings.TrimSpace(docker.ExpandEnv(rawTpl, preEnvMap))
@@ -1678,6 +1649,10 @@ func (a *Adapter) MigrateStandaloneToCompose(
 		}
 		seenPull[resolved] = true
 		repo, tag := splitDSMRepoTag(resolved)
+		if len(localImgs) > 0 && findImageID(localImgs, repo, tag) != "" {
+			// 本地已有该镜像，跳过预拉取以支持本地构建镜像与离线 NAS 迁移
+			continue
+		}
 		authUser, authPass := decodeRegistryAuth(strings.TrimSpace(req.RegistryAuths[resolved]))
 		if authUser != "" {
 			regURL, _ := splitDSMRegistryAndRepo(repo)

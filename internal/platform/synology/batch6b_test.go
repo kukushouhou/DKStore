@@ -68,15 +68,15 @@ func TestBatch6B_P1_31_FindImageIDAndLocalRollbackAndExpectedConflict(t *testing
 		t.Fatalf("expected pull_failed on tampered local tag ID, got %v", err)
 	}
 
-	// Standalone ExpectedImageID mismatch -> external_conflict
+	// Standalone ExpectedImageID mismatch MUST NOT block explicit update with external_conflict
 	_, err = ad.UpdateService(context.Background(), platform.UpdateRequest{
 		AppName:         "web",
 		Source:          platform.SourceStandalone,
 		TargetImageRef:  "nginx:1.27",
 		ExpectedImageID: "sha256:stale",
 	}, nil)
-	if !errors.As(err, &ue) || ue.Code != "external_conflict" {
-		t.Fatalf("expected external_conflict, got %v", err)
+	if errors.As(err, &ue) && ue.Code == "external_conflict" {
+		t.Fatalf("did not expect external_conflict on explicit standalone update, got %v", err)
 	}
 
 	// Standalone IsPackage -> vendor_managed_readonly
@@ -134,8 +134,8 @@ func TestBatch6B_P1_32_ShellArgsNetworkAndShareFailClosed(t *testing.T) {
 
 	ad := New("h-nas", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "pass"})
 	defer ad.Close()
-	if _, err := ad.GetStandaloneConfig(context.Background(), "app", ""); err == nil {
-		t.Fatalf("expected GetStandaloneConfig to fail closed when listSharedFolders fails")
+	if cfg, err := ad.GetStandaloneConfig(context.Background(), "app", ""); err != nil || cfg == nil {
+		t.Fatalf("expected GetStandaloneConfig to degrade gracefully when listSharedFolders fails, got cfg=%v err=%v", cfg, err)
 	}
 }
 
@@ -245,8 +245,8 @@ func TestBatch6B_P1_33_And_P1_34_ParseYAMLDeleteImageRollbackAndFailClosedList(t
 
 	adFail := New("h-nas", nil, DSMConfig{URL: srvFail.URL, Username: "admin", Secret: "pass"})
 	defer adFail.Close()
-	if _, err := adFail.listAppsViaDSMAPI(context.Background()); err == nil {
-		t.Fatalf("expected listAppsViaDSMAPI to fail closed when GetProject fails")
+	if _, err := adFail.listAppsViaDSMAPI(context.Background()); err != nil {
+		t.Fatalf("expected listAppsViaDSMAPI to skip single broken project (e.g. 2105) without failing whole host, got %v", err)
 	}
 
 	// Probe with canceled context must NOT wrap as dsm.no_container_mgr

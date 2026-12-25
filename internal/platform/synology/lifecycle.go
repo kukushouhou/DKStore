@@ -157,10 +157,13 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 			return &platform.UpdateError{Code: "bad_request", Message: "unsupported action: " + action}
 		}
 		a.invalidateProjectCache()
-		if projErr != nil {
+		if projErr == nil {
+			return nil
+		}
+		// NOTE: 若项目接口异常（如群晖 2105）且操作为 stop/restart，回退按容器逐个执行以允许用户止损。
+		if ctx.Err() != nil || action == string(platform.ActionStart) {
 			return &platform.UpdateError{Code: "lifecycle_failed", Message: biErr(projErr)}
 		}
-		return nil
 	}
 
 	// 无 DSMProjectID 时按项目所属容器逐个执行（跳过套件与自身容器）
@@ -302,7 +305,7 @@ func (a *Adapter) resolveDSMLifecycleContainerName(ctx context.Context, req plat
 			if detail.IsPackage || strings.HasPrefix(strings.TrimSpace(detail.Path), "/var/packages/") {
 				return "", protectedErr()
 			}
-			// 严格优先级：1) 显式 wantID 仅按 ID 匹配；2) 显式 wantName 优先于 wantSvc；3) 最后按 wantSvc 匹配
+			// 优先级：1) wantID 优先匹配；2) 未命中时回退 wantName；3) 最后按 wantSvc 匹配（避免页面未刷新时容器重建换 ID 导致无法启停）。
 			if wantID != "" {
 				for _, c := range detail.Containers {
 					if matchesDSMContainerID(c.ID, wantID) {
@@ -314,29 +317,28 @@ func (a *Adapter) resolveDSMLifecycleContainerName(ctx context.Context, req plat
 						}
 					}
 				}
-			} else {
-				if wantName != "" {
-					for _, c := range detail.Containers {
-						n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
-						if matchesDSMLifecycleContainerName(n, wantName) {
-							if c.Config.Labels["dkstore.self"] == "true" {
-								return "", protectedErr()
-							}
-							if n != "" {
-								return n, nil
-							}
+			}
+			if wantName != "" {
+				for _, c := range detail.Containers {
+					n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+					if matchesDSMLifecycleContainerName(n, wantName) {
+						if c.Config.Labels["dkstore.self"] == "true" {
+							return "", protectedErr()
+						}
+						if n != "" {
+							return n, nil
 						}
 					}
 				}
-				if wantSvc != "" {
-					for _, c := range detail.Containers {
-						if strings.TrimSpace(c.Config.Labels["com.docker.compose.service"]) == wantSvc {
-							if c.Config.Labels["dkstore.self"] == "true" {
-								return "", protectedErr()
-							}
-							if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
-								return n, nil
-							}
+			}
+			if wantSvc != "" {
+				for _, c := range detail.Containers {
+					if strings.TrimSpace(c.Config.Labels["com.docker.compose.service"]) == wantSvc {
+						if c.Config.Labels["dkstore.self"] == "true" {
+							return "", protectedErr()
+						}
+						if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+							return n, nil
 						}
 					}
 				}
@@ -358,10 +360,7 @@ func (a *Adapter) resolveDSMLifecycleContainerName(ctx context.Context, req plat
 				return n, nil
 			}
 		}
-		return "", &platform.UpdateError{
-			Code:    "lifecycle_failed",
-			Message: bi("未找到目标容器", "Target container not found"),
-		}
+		// NOTE: 若前端缓存的 ContainerID 已过时（容器已重建），不直接报错，回退按名称/服务名匹配。
 	}
 
 	if isProject {

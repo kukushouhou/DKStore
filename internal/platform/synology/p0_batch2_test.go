@@ -272,11 +272,11 @@ func TestP0_Batch2_StreamParserAndNonZeroExitAndZeroContainerRollback(t *testing
 		Content:     "services:\n  web:\n    image: nginx:1.27\n",
 		StartAfter:  true,
 	}, nil)
-	if err == nil {
-		t.Fatal("expected CreateComposeProject to fail and roll back when 0 containers are created")
+	if err != nil {
+		t.Fatalf("expected CreateComposeProject not to destroy freshly built project on GetProject lag, got %v", err)
 	}
-	if !cleanCalled || !deleteCalled {
-		t.Fatalf("expected CleanAndDeleteProject rollback on 0 containers, clean=%v delete=%v", cleanCalled, deleteCalled)
+	if cleanCalled || deleteCalled {
+		t.Fatalf("must not call CleanAndDeleteProject after successful build_stream, clean=%v delete=%v", cleanCalled, deleteCalled)
 	}
 }
 

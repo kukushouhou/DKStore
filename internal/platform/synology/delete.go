@@ -285,7 +285,7 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 		}
 		if strings.TrimSpace(det.Content) != "" {
 			var envMap map[string]string
-			if strings.Contains(det.Content, "${") || strings.Contains(det.Content, "dkstore-env-source:") {
+			if normProjDir != "" {
 				var extEnv string
 				envMap, _, extEnv = a.inspectDSMProjectEnvFiles(ctx, normProjDir)
 				if extEnv != "" {
@@ -576,8 +576,8 @@ func (a *Adapter) inspectDSMDeletePlan(
 
 		var rawBinds []rawBindItem
 		if strings.TrimSpace(detail.Content) != "" {
-			for _, img := range parseServicesFromComposeYAML(detail.Content) {
-				addImg(docker.ExpandEnv(img, envMap))
+			for _, img := range parseServicesFromComposeYAMLWithEnv(detail.Content, envMap) {
+				addImg(img)
 			}
 			declVols, declBinds, _ := docker.ParseComposeDeclaredResources([]byte(detail.Content), normWorkDir, projName, envMap)
 			for _, dv := range declVols {
@@ -1082,9 +1082,9 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 	}
 
 	if strings.TrimSpace(detail.Content) != "" {
-		for svc, img := range parseServicesFromComposeYAML(detail.Content) {
+		for svc, img := range parseServicesFromComposeYAMLWithEnv(detail.Content, envMap) {
 			if removedSet[svc] {
-				addImg(docker.ExpandEnv(img, envMap))
+				addImg(img)
 			}
 		}
 		declVols, declBinds, _ := docker.ParseComposeDeclaredResources([]byte(detail.Content), normWorkDir, projName, envMap)
