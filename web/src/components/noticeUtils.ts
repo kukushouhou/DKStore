@@ -6,7 +6,11 @@ export function formatHostEndpoint(h: HostItem, localLabel: string): string {
     return clean || h.name
   }
   if (h.transport === 'ssh') {
-    return h.address ? `${h.address}:${h.port || 22}` : h.name
+    if (!h.address) return h.name
+    const addr = h.address.trim()
+    const formattedHost =
+      addr.includes(':') && !addr.startsWith('[') ? `[${addr}]` : addr
+    return `${formattedHost}:${h.port || 22}`
   }
   return localLabel
 }

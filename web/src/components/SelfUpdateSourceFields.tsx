@@ -86,8 +86,18 @@ export default function SelfUpdateSourceFields({
       : effectivePolicy === 'manual'
         ? t.selfUpdate.policyDescManual
         : t.selfUpdate.policyDescAuto
+  const normalizeGitHubRepo = (raw: string): string => {
+    const cleaned = raw
+      .trim()
+      .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
+      .replace(/^github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/\/(?:releases|tags|tree|blob)(?:\/.*)?$/i, '')
+      .replace(/^\/+|\/+$/g, '')
+    return cleaned || defaultRepo
+  }
   const hasOfficialMirror = Boolean(officialMirror.trim())
-  const cleanRepo = (value.repo || defaultRepo).trim().replace(/^\/+|\/+$/g, '') || defaultRepo
+  const cleanRepo = normalizeGitHubRepo(value.repo || defaultRepo)
   const isOfficialRepo = cleanRepo.toLowerCase() === defaultRepo.toLowerCase()
   const effectiveChannel =
     (!hasOfficialMirror || !isOfficialRepo) && value.channel === 'mirror'
@@ -128,7 +138,7 @@ export default function SelfUpdateSourceFields({
 
   const handleRepoChange = (nextRepo: string) => {
     setTestOkLatency(null)
-    const nextClean = nextRepo.trim().replace(/^\/+|\/+$/g, '') || defaultRepo
+    const nextClean = normalizeGitHubRepo(nextRepo)
     const nextOfficial = nextClean.toLowerCase() === defaultRepo.toLowerCase()
     onChange({
       ...value,

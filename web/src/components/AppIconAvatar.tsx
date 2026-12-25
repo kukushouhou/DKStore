@@ -14,7 +14,8 @@ function pickAvatarColor(name: string): string {
 
 function getInitials(name: string): string {
   const cleaned = name.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '')
-  return (cleaned.slice(0, 2) || name.slice(0, 2) || 'AP').toUpperCase()
+  const pick = Array.from(cleaned).slice(0, 2).join('') || Array.from(name.trim()).slice(0, 2).join('') || 'AP'
+  return pick.toUpperCase()
 }
 
 interface AppIconAvatarProps {

@@ -266,23 +266,13 @@ export function resolveHomeCardUrl(app: AppCardItem): string | null {
 
   if (isSplitSingleSvc) {
     const svc = app.services[0]
+    const direct = resolveContainerUrl(app.hostAddress, {
+      state: svc.state,
+      ports: svc.ports,
+      meta: svc.meta,
+    })
+    if (direct) return direct
     if (svc.meta?.accessMode === 'none') return null
-    if (svc.meta?.accessMode === 'custom') return normalizeCustomUrl(svc.meta.customUrl)
-    const usableSvcPorts = filterUsableWebPorts(svc.ports)
-    if (usableSvcPorts.length > 0) {
-      if (!svc.meta?.accessMode) {
-        if (app.meta?.accessMode === 'none') return null
-        if (app.meta?.accessMode === 'custom') {
-          const cu = normalizeCustomUrl(app.meta.customUrl)
-          if (cu) return cu
-        }
-      }
-      return resolveContainerUrl(app.hostAddress, {
-        state: svc.state,
-        ports: usableSvcPorts,
-        meta: svc.meta ?? app.meta,
-      })
-    }
     const rawProjName = app.projectName || app.appName || app.name
     return shouldChildInheritProjectCustomUrl(rawProjName, app.meta, svc, pool)
   }

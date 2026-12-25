@@ -345,6 +345,10 @@ export default function AppLayout() {
       setPw('')
       await qc.invalidateQueries()
     } catch (e) {
+      if (e instanceof ApiError && e.code === 'setup_required') {
+        void qc.invalidateQueries({ queryKey: ['authStatus'] })
+        return
+      }
       message.error((e as Error).message)
     } finally {
       loggingInRef.current = false
@@ -784,11 +788,18 @@ export default function AppLayout() {
                   wasAuthenticatedRef.current = false
                   try {
                     await api.logout()
+                    const ui = useUIStore.getState()
+                    ui.setActiveLogJobId(null)
+                    ui.setActiveMirrorHostId(null)
+                    ui.setActiveRegCredTarget(null)
+                    ui.closeCreateModal()
                     qc.setQueryData(['authStatus'], (prev: typeof auth.data) =>
                       prev ? { ...prev, authenticated: false } : prev,
                     )
                     qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'authStatus' })
                     await qc.invalidateQueries({ queryKey: ['authStatus'] })
+                  } catch (e) {
+                    showApiError(e)
                   } finally {
                     manualLogoutRef.current = false
                   }

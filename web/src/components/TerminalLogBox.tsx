@@ -102,22 +102,32 @@ const TerminalLogBox = forwardRef<TerminalLogBoxHandle, TerminalLogBoxProps>(
       }
     }, [status])
 
+    const extractLogicalLines = (term: Terminal): string[] => {
+      const buf = term.buffer.active
+      const lines: string[] = []
+      for (let i = 0; i < buf.length; i++) {
+        const line = buf.getLine(i)
+        if (!line) continue
+        const str = line.translateToString(true)
+        if (line.isWrapped && lines.length > 0) {
+          lines[lines.length - 1] += str
+        } else {
+          lines.push(str)
+        }
+      }
+      while (lines.length > 0 && lines[lines.length - 1] === '') {
+        lines.pop()
+      }
+      return lines
+    }
+
+    const initialFetchPromiseRef = useRef<Promise<void> | null>(null)
+
     const handleCopyLogs = useCallback(async () => {
       let text = ''
       const term = termRef.current
       if (term) {
-        const buf = term.buffer.active
-        const lines: string[] = []
-        for (let i = 0; i < buf.length; i++) {
-          const line = buf.getLine(i)
-          if (line) {
-            lines.push(line.translateToString(true))
-          }
-        }
-        while (lines.length > 0 && lines[lines.length - 1] === '') {
-          lines.pop()
-        }
-        text = lines.join('\n')
+        text = extractLogicalLines(term).join('\n')
       }
       if (!text.trim() && rawFallbackRef.current) {
         text = stripAnsiCodes(rawFallbackRef.current)
@@ -280,7 +290,7 @@ const TerminalLogBox = forwardRef<TerminalLogBoxHandle, TerminalLogBoxProps>(
         writeChunkWithDedup(chunk, offset)
       })
 
-      ;(async () => {
+      initialFetchPromiseRef.current = (async () => {
         try {
           const res = await api.getUpdateJob(jobId)
           if (disposed) return
@@ -343,6 +353,10 @@ const TerminalLogBox = forwardRef<TerminalLogBoxHandle, TerminalLogBoxProps>(
       let cancelled = false
       ;(async () => {
         try {
+          if (initialFetchPromiseRef.current) {
+            await initialFetchPromiseRef.current
+          }
+          if (cancelled) return
           const res = await api.getUpdateJob(jobId)
           if (cancelled) return
           onJobLoadedRef.current?.(res)
@@ -353,12 +367,12 @@ const TerminalLogBox = forwardRef<TerminalLogBoxHandle, TerminalLogBoxProps>(
           const wantTail = lastNonEmptyPlainLine(fullLogs)
           if (!wantTail) return
 
-          const buf = term.buffer.active
+          const logicalLines = extractLogicalLines(term)
           let curTail = ''
-          for (let i = buf.length - 1; i >= 0; i--) {
-            const line = buf.getLine(i)?.translateToString(true).trim() ?? ''
-            if (line) {
-              curTail = line
+          for (let i = logicalLines.length - 1; i >= 0; i--) {
+            const trimmed = logicalLines[i].trim()
+            if (trimmed) {
+              curTail = trimmed
               break
             }
           }

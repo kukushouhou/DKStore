@@ -577,6 +577,7 @@ export default function HostsPage() {
                     await api.deleteHost(item.id)
                     message.success(t.hosts.deleted)
                     qc.invalidateQueries({ queryKey: ['hosts'] })
+                    qc.invalidateQueries({ queryKey: ['authStatus'] })
                     qc.invalidateQueries({ queryKey: ['host-metrics'] })
                     qc.invalidateQueries({ queryKey: ['host-metrics-cached'] })
                     qc.invalidateQueries({ queryKey: ['overview'] })

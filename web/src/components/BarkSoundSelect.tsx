@@ -15,7 +15,9 @@ interface BarkSoundSelectProps {
 export default function BarkSoundSelect({ value, onChange, options, id }: BarkSoundSelectProps) {
   const { t } = useI18n()
   const { token } = theme.useToken()
-  const [forceImported, setForceImported] = useState(false)
+  const [forceImported, setForceImported] = useState(
+    () => Boolean(value && !options.some((opt) => opt.value === value)),
+  )
 
   const isCustomVal = Boolean(value && !options.some((opt) => opt.value === value))
   const imported = forceImported || isCustomVal
@@ -43,7 +45,10 @@ export default function BarkSoundSelect({ value, onChange, options, id }: BarkSo
           <Input
             value={value ?? ''}
             placeholder={t.settings.barkImportedPlaceholder}
-            onChange={(e) => onChange?.(e.target.value)}
+            onChange={(e) => {
+              setForceImported(true)
+              onChange?.(e.target.value)
+            }}
           />
           <div
             style={{

@@ -203,7 +203,15 @@ export default function HostCard({
 
   const cardMeta = getHostCardMeta(h)
   const effectiveStatus =
-    liveOnline !== undefined ? (liveOnline ? 'online' : 'offline') : h.status
+    liveOnline !== undefined
+      ? liveOnline
+        ? 'online'
+        : 'offline'
+      : metric !== undefined
+        ? metric.online
+          ? 'online'
+          : 'offline'
+        : h.status
   const isOffline = effectiveStatus === 'offline'
   const statusStyle =
     effectiveStatus === 'online'

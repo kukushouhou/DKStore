@@ -74,7 +74,15 @@ export default function StatusNoticeBar({
             <ExclamationCircleFilled style={{ color: accentColor, fontSize: 15, flexShrink: 0 }} />
           )}
 
-          <Typography.Text strong style={{ fontSize: token.fontSize, flexShrink: 0 }}>
+          <Typography.Text
+            strong
+            ellipsis={!expanded && summary ? { tooltip: title } : undefined}
+            style={{
+              fontSize: token.fontSize,
+              minWidth: 0,
+              overflowWrap: 'anywhere',
+            }}
+          >
             {title}
           </Typography.Text>
 

@@ -247,7 +247,25 @@ function ProviderConfigFields({
                 ? [{ required: true, message: t.settings.fieldReqPrefix.replace('{label}', field.label) }]
                 : []),
               ...(field.type === 'url'
-                ? [{ type: 'url' as const, message: t.settings.fieldUrlInvalid.replace('{label}', field.label) }]
+                ? [
+                    {
+                      validator: (_: unknown, value?: string) => {
+                        const raw = (value ?? '').trim()
+                        if (!raw) return Promise.resolve()
+                        try {
+                          const u = new URL(raw)
+                          if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname) {
+                            return Promise.resolve()
+                          }
+                        } catch {
+                          // fall through
+                        }
+                        return Promise.reject(
+                          new Error(t.settings.fieldUrlInvalid.replace('{label}', field.label)),
+                        )
+                      },
+                    },
+                  ]
                 : []),
             ]}
           >

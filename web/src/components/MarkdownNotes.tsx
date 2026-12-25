@@ -337,7 +337,7 @@ function renderHtmlTableBlock(rawTableHtml: string, key: string): ReactNode {
 }
 
 function parseMarkdownBlocks(markdown: string): ReactNode[] {
-  const lines = markdown.replace(/\r\n/g, '\n').split('\n')
+  const lines = markdown.replace(/\r\n|\r|\u2028|\u2029/g, '\n').split('\n')
   const blocks: ReactNode[] = []
   let i = 0
   let bIdx = 0
@@ -580,6 +580,8 @@ function parseMarkdownBlocks(markdown: string): ReactNode[] {
           {renderInline(joined, `${pKey}-p`)}
         </p>,
       )
+    } else {
+      i += 1
     }
   }
 

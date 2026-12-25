@@ -156,9 +156,7 @@ function prereleaseStageOf(kw: string): number {
   return 1
 }
 
-function parsePrereleaseFromRaw(raw?: string): ParsedPrereleaseMeta {
-  if (!raw) return { prerelease: false, stage: 0, nums: [] }
-  const base = raw.trim().split(' (')[0].trim()
+function parsePrereleaseFromSingle(base: string): ParsedPrereleaseMeta {
   const dashIdx = base.search(/[-+_]/)
   if (dashIdx < 0) return { prerelease: false, stage: 0, nums: [] }
   const suffix = base.slice(dashIdx + 1)
@@ -177,9 +175,32 @@ function parsePrereleaseFromRaw(raw?: string): ParsedPrereleaseMeta {
   return { prerelease: false, stage: 0, nums: [] }
 }
 
+function parsePrereleaseFromRaw(raw?: string): ParsedPrereleaseMeta {
+  if (!raw) return { prerelease: false, stage: 0, nums: [] }
+  const s = raw.trim()
+  const idx = s.indexOf(' (')
+  if (idx > 0 && s.endsWith(')')) {
+    const inner = s.slice(idx + 2, -1).trim()
+    if (inner && !isShortHexHash(inner)) {
+      const innerMeta = parsePrereleaseFromSingle(inner)
+      if (innerMeta.prerelease) return innerMeta
+    }
+    return parsePrereleaseFromSingle(s.slice(0, idx).trim())
+  }
+  return parsePrereleaseFromSingle(s)
+}
+
+function parseLsBuildNum(raw?: string): number {
+  if (!raw) return 0
+  const concrete = unwrapConcreteVersion(raw) || raw.trim()
+  const m = /(?:^|[-_.+])ls(\d+)(?:$|[-_.+])/i.exec(concrete)
+  return m ? Number(m[1]) : 0
+}
+
 /** 判断标签是否属于预发布版本（含 3.0.0-beta.1 及 :beta / :rc / :next / :nightly 通道标签） */
 export function isPrereleaseTagStr(tag?: string): boolean {
   if (!tag) return false
+  if (parsePrereleaseFromRaw(tag).prerelease) return true
   const clean = tag.trim().split(' (')[0].trim()
   if (!clean) return false
   const lower = clean.toLowerCase()
@@ -194,7 +215,6 @@ export function isPrereleaseTagStr(tag?: string): boolean {
   ) {
     return false
   }
-  if (parsePrereleaseFromRaw(clean).prerelease) return true
   if (!/^\d/.test(lower) && !/^v\d/.test(lower) && RE_CHANNEL_PRERELEASE.test(lower)) {
     return true
   }
@@ -226,6 +246,9 @@ export function compareNumericSegs(tagA?: string, tagB?: string): number {
       if (pa !== pb) return pa - pb
     }
   }
+  const lsA = parseLsBuildNum(tagA)
+  const lsB = parseLsBuildNum(tagB)
+  if (lsA !== lsB) return lsA - lsB
   return 0
 }
 

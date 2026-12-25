@@ -16,28 +16,35 @@ export function ServiceRoleTag({
   includeDbName = false,
 }: ServiceRoleTagProps) {
   const { t } = useI18n()
-  const isCautionRole = Boolean(
-    app?.group === 'caution' ||
-      app?.isDatabase ||
-      service?.category === 'caution' ||
-      service?.isDatabase ||
-      service?.databaseName ||
-      service?.roleKind === 'database' ||
-      service?.roleKind === 'mq' ||
-      service?.roleKind === 'middleware' ||
-      app?.roleKind === 'database' ||
-      app?.roleKind === 'mq' ||
-      app?.roleKind === 'middleware',
-  )
+  const hasExplicitSvc = Boolean(service)
+  const isCautionRole = hasExplicitSvc
+    ? Boolean(
+        service?.category === 'caution' ||
+          service?.isDatabase ||
+          service?.databaseName ||
+          service?.roleKind === 'database' ||
+          service?.roleKind === 'mq' ||
+          service?.roleKind === 'middleware',
+      )
+    : Boolean(
+        app?.group === 'caution' ||
+          app?.isDatabase ||
+          app?.roleKind === 'database' ||
+          app?.roleKind === 'mq' ||
+          app?.roleKind === 'middleware',
+      )
   if (!isCautionRole) return null
 
-  const rk = service?.roleKind || app?.roleKind
+  const rk = hasExplicitSvc ? service?.roleKind : app?.roleKind
   let text = ''
   if (rk === 'mq') {
     text = t.home.roleMq
   } else if (rk === 'middleware') {
     text = t.home.roleMiddleware
-  } else if (rk === 'database' || service?.isDatabase || service?.databaseName || app?.isDatabase) {
+  } else if (
+    rk === 'database' ||
+    (hasExplicitSvc ? service?.isDatabase || service?.databaseName : app?.isDatabase)
+  ) {
     text =
       includeDbName && service?.databaseName
         ? `${t.home.roleDatabase} · ${service.databaseName}`

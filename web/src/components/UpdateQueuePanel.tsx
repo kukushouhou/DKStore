@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   Button,
@@ -69,15 +69,32 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
   const setActiveLogJobId = useUIStore((s) => s.setActiveLogJobId)
   const dismissQueueJob = useUIStore((s) => s.dismissQueueJob)
   const upsertUpdateJob = useUIStore((s) => s.upsertUpdateJob)
-  const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({})
+  const retryingRef = useRef<Set<string>>(new Set())
   const [expandedErrIds, setExpandedErrIds] = useState<Record<string, boolean>>({})
 
   if (jobs.length === 0) return null
 
   const anyRunning = jobs.some((j) => j.status === 'queued' || j.status === 'running')
 
+  const isTargetBusyInQueue = (target: UpdateJobItem): boolean =>
+    jobs.some((j) => {
+      if (j.id === target.id) return false
+      if (j.status !== 'queued' && j.status !== 'running') return false
+      if (j.appKey && target.appKey && j.appKey === target.appKey) {
+        const jWhole = !j.serviceKey || j.serviceKey === j.appKey
+        const tWhole = !target.serviceKey || target.serviceKey === target.appKey
+        if (jWhole || tWhole) return true
+      }
+      return Boolean(j.serviceKey && target.serviceKey && j.serviceKey === target.serviceKey)
+    })
+
   const handleRetry = async (job: UpdateJobItem) => {
-    setRetryingId(job.id)
+    if (retryingRef.current.has(job.id) || job.retryable === false || isTargetBusyInQueue(job)) {
+      return
+    }
+    retryingRef.current.add(job.id)
+    setRetryingIds((prev) => ({ ...prev, [job.id]: true }))
     try {
       const next = await api.retryUpdateJob(job.id)
       dismissQueueJob(job.id)
@@ -86,7 +103,12 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
     } catch (e) {
       message.error((e as Error).message)
     } finally {
-      setRetryingId(null)
+      retryingRef.current.delete(job.id)
+      setRetryingIds((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
     }
   }
 
@@ -96,8 +118,9 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
     ;(async () => {
       try {
         const cfg = await api.getSettings()
-        await api.saveSettings({ ...cfg, progressStyle: next })
-        qc.invalidateQueries({ queryKey: ['settings'] })
+        const updated = { ...cfg, progressStyle: next }
+        await api.saveSettings(updated)
+        qc.setQueryData(['settings'], updated)
       } catch {
         // localStorage already updated for instant persistence
       }
@@ -409,11 +432,11 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
                       {t.queue.detailBtn}
                     </Button>
                   )}
-                  {job.status === 'failed' && (
+                  {job.status === 'failed' && job.retryable !== false && !isTargetBusyInQueue(job) && (
                     <Button
                       size="small"
                       type="primary"
-                      loading={retryingId === job.id}
+                      loading={Boolean(retryingIds[job.id])}
                       onClick={() => handleRetry(job)}
                     >
                       {t.queue.retryBtn}
@@ -454,11 +477,14 @@ export default function UpdateQueuePanel({ mode, onCollapse }: UpdateQueuePanelP
               {job.status === 'failed' ? (
                 (() => {
                   const errTitle =
-                    job.errorTitle || t.queue.statusFailed
+                    job.errorTitle ||
+                    (job.kind === 'create' ? t.createContainer.installFailedTitle : t.queue.statusFailed)
                   const errDetail =
                     job.errorTitle
                       ? job.errorDetail || ''
-                      : phaseText
+                      : phaseText && phaseText !== errTitle
+                        ? phaseText
+                        : ''
                   return (
                     <div
                       style={{
