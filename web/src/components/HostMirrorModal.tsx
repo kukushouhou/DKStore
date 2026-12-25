@@ -335,11 +335,7 @@ function HostMirrorModalBody({
   const handleTestPair = async (pairIdx: number, overrideTarget?: string) => {
     const pair = rows[pairIdx]
     if (!pair) return
-    const normSrc = normalizeSourceDomain(pair.source)
-    if (!normSrc) {
-      message.warning(t.hosts.mirrorSourcePlaceholder)
-      return
-    }
+    const normSrc = normalizeSourceDomain(pair.source) || 'docker.io'
     const pairUrls: string[] = []
     for (const u of pair.urls) {
       const cleaned = normalizeMirrorUrl(u.url)

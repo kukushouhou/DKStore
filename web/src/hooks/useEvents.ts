@@ -175,6 +175,7 @@ export function useEvents(enabled: boolean) {
             clearPendingTimer()
             lastOverviewInvalidateRef.current = Date.now()
             qc.invalidateQueries({ queryKey: ['overview'] })
+            qc.invalidateQueries({ queryKey: ['hosts'] })
             qc.invalidateQueries({ queryKey: ['containers'] })
             qc.invalidateQueries({ queryKey: ['containers-fast'] })
             qc.invalidateQueries({ queryKey: ['containers-cached'] })

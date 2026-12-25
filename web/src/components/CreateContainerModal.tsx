@@ -32,7 +32,6 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router'
 import {
-  ApiError,
   api,
   showApiError,
   type DeleteFileItem,
@@ -641,15 +640,11 @@ function CreateContainerModalBody({
           )
           return
         }
-        if (chk.existKind === 'other_stopped') {
-          message.error(
-            t.composeSaveLocation.errInUseStopped.replace('{owner}', chk.owner || ''),
-          )
-          return
-        }
         const vols = chk.orphanVolumes ?? []
         if (
-          (chk.existKind === 'same' || chk.existKind === 'other_untracked') &&
+          (chk.existKind === 'same' ||
+            chk.existKind === 'other_untracked' ||
+            chk.existKind === 'other_stopped') &&
           (chk.hasCompose || chk.hasEnv || vols.length > 0)
         ) {
           const defaults = vols.filter((v) => !v.protected && v.defaultSelect).map((v) => v.path)
@@ -661,11 +656,8 @@ function CreateContainerModalBody({
           return
         }
         lastCheckedComposeDirRef.current = checkSig
-      } catch (e) {
-        if (!(e instanceof ApiError && e.code === 'not_found')) {
-          showApiError(e)
-          return
-        }
+      } catch {
+        // NOTE: 新路径尚不存在或预检接口瞬时异常时直接放行，由创建阶段兜底处理，不卡死向导。
       } finally {
         setLoadingStep4(false)
       }
@@ -926,15 +918,11 @@ function CreateContainerModalBody({
               )
               return
             }
-            if (chk.existKind === 'other_stopped') {
-              message.error(
-                t.composeSaveLocation.errInUseStopped.replace('{owner}', chk.owner || ''),
-              )
-              return
-            }
             const vols = chk.orphanVolumes ?? []
             if (
-              (chk.existKind === 'same' || chk.existKind === 'other_untracked') &&
+              (chk.existKind === 'same' ||
+                chk.existKind === 'other_untracked' ||
+                chk.existKind === 'other_stopped') &&
               (chk.hasCompose || chk.hasEnv || vols.length > 0)
             ) {
               const defaults = vols
@@ -949,11 +937,8 @@ function CreateContainerModalBody({
               return
             }
             lastCheckedComposeDirRef.current = checkSig
-          } catch (e) {
-            if (!(e instanceof ApiError && e.code === 'not_found')) {
-              showApiError(e)
-              return
-            }
+          } catch {
+            // NOTE: 目录预检瞬时异常时直接放行，由后端创建流程兜底。
           }
         }
         const shouldSendEnv =

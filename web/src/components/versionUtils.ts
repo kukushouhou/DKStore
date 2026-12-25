@@ -21,29 +21,6 @@ export function unwrapConcreteVersion(tag?: string): string {
   return s
 }
 
-const ROLLING_CHANNEL_TAGS = new Set([
-  'latest',
-  'stable',
-  'release',
-  'prod',
-  'production',
-  'main',
-  'master',
-  'edge',
-  'nightly',
-  'canary',
-  'dev',
-  'devel',
-  'develop',
-  'next',
-  'beta',
-  'alpha',
-  'rc',
-  'preview',
-  'snapshot',
-  'testing',
-])
-
 const IGNORE_PLACEHOLDER_STRINGS = new Set([
   '@new_digest',
   '@republished',
@@ -95,7 +72,8 @@ export function sanitizeIgnoreTargetTag(
   const unwrapped = unwrapConcreteVersion(stripped).trim()
   if (!unwrapped || unwrapped.startsWith('@') || /\s/.test(unwrapped)) return undefined
   const low = unwrapped.toLowerCase()
-  if (ROLLING_CHANNEL_TAGS.has(low) || IGNORE_PLACEHOLDER_STRINGS.has(low)) {
+  // NOTE: 仅过滤 latest 与占位符；不把 beta/rc/stable/next 等通道标签一刀切吞掉，避免从固定版跳过这些标签时失效。
+  if (low === 'latest' || IGNORE_PLACEHOLDER_STRINGS.has(low)) {
     return undefined
   }
   for (const ph of allPlaceholders) {

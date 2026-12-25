@@ -317,7 +317,7 @@ export default function AppLayout() {
   const selected = items.find((i) => i.key !== '/' && pathname.startsWith(i.key))?.key ?? '/'
 
   const onSwitchLang = async (next: Locale) => {
-    const prevLocale = locale
+    // NOTE: 前端语言切换立即生效并持久存本地；后端同步仅影响后台通知语言，失败时不强行打回前端界面语言。
     setLocale(next)
     void qc.invalidateQueries({ queryKey: ['authStatus'] })
     try {
@@ -327,11 +327,8 @@ export default function AppLayout() {
         await api.saveSettings(updated)
       }
       qc.setQueryData(['settings'], updated)
-    } catch (e) {
-      if (canSubscribeEventsRef.current) {
-        setLocale(prevLocale)
-        showApiError(e)
-      }
+    } catch {
+      // ignore transient backend sync failure
     }
   }
 
@@ -360,6 +357,55 @@ export default function AppLayout() {
     return (
       <Flex className="dk-aurora-bg" align="center" justify="center" style={{ minHeight: '100vh' }}>
         <Spin />
+      </Flex>
+    )
+  }
+
+  if (auth.isError && !auth.data && !inSetupStep2) {
+    return (
+      <Flex
+        vertical
+        justify="space-between"
+        className="dk-aurora-bg"
+        style={{ minHeight: '100vh', padding: 20 }}
+      >
+        <Flex justify="flex-end">
+          <AuthToolbar />
+        </Flex>
+        <Flex align="center" justify="center" style={{ flex: 1, paddingBlock: 16 }}>
+          <div
+            className="dk-glass-card"
+            style={{
+              width: '100%',
+              maxWidth: 420,
+              borderRadius: 20,
+              padding: '34px 32px',
+              textAlign: 'center',
+            }}
+          >
+            <Flex vertical align="center" style={{ marginBottom: 20 }}>
+              <DKStoreLogo size={54} withHalo dark={isDark} />
+              <div style={{ fontSize: 22, fontWeight: 700, color: token.colorText, marginTop: 14 }}>
+                DKStore
+              </div>
+            </Flex>
+            <Typography.Paragraph type="secondary" style={{ fontSize: token.fontSizeSM, marginBottom: 20 }}>
+              {(auth.error as Error | null)?.message || t.auth.hostLoginDesc}
+            </Typography.Paragraph>
+            <Button
+              type="primary"
+              size="large"
+              block
+              icon={<ReloadOutlined />}
+              loading={auth.isFetching}
+              onClick={() => auth.refetch()}
+              style={{ height: 42, borderRadius: 10, fontWeight: 500 }}
+            >
+              {t.auth.hostLoginRetry}
+            </Button>
+          </div>
+        </Flex>
+        <div />
       </Flex>
     )
   }

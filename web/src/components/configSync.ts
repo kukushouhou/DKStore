@@ -337,7 +337,7 @@ export interface DeviceRowValidation {
 
 export function validateDeviceRow(
   d: ServiceDeviceItem,
-  opts: {
+  _opts: {
     mode: 'yaml' | 'cmd'
     envMap: Record<string, string>
   },
@@ -352,18 +352,9 @@ export function validateDeviceRow(
       isInvalidContainerPath: false,
     }
   }
-  const resolvedHp =
-    opts.mode === 'yaml' ? expandComposeValue(hpRaw, opts.envMap).value.trim() : hpRaw
-  const resolvedCp =
-    opts.mode === 'yaml' ? expandComposeValue(cpRaw, opts.envMap).value.trim() : cpRaw
-  const isValidHp =
-    Boolean(hpRaw) &&
-    (resolvedHp.startsWith('/') ||
-      (opts.mode === 'yaml' && hpRaw.includes('$') && resolvedHp.includes('$')))
-  const isValidCp =
-    !cpRaw ||
-    resolvedCp.startsWith('/') ||
-    (opts.mode === 'yaml' && cpRaw.includes('$') && resolvedCp.includes('$'))
+  // NOTE: 不强制要求路径以 / 开头，兼容 NVIDIA/Intel CDI 设备语法（如 nvidia.com/gpu=all）。
+  const isValidHp = Boolean(hpRaw)
+  const isValidCp = true
   return {
     isEmpty: false,
     hasError: !isValidHp || !isValidCp,
@@ -1482,7 +1473,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
       if (!trimmed || trimmed.startsWith('#')) continue
       const ind = countIndent(raw)
 
-      if (ind === b.propIndent) {
+      if (ind === b.propIndent && !trimmed.startsWith('-')) {
         flushCurObj()
         curProp = ''
         networksChildIndent = -1
@@ -1554,7 +1545,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
         continue
       }
 
-      if (ind > propBaseIndent && curProp) {
+      if ((ind > propBaseIndent || (ind === propBaseIndent && trimmed.startsWith('-'))) && curProp) {
         if (curObjItem && ind > curObjIndent && !trimmed.startsWith('-')) {
           const col = trimmed.indexOf(':')
           if (col > 0) {
@@ -1682,7 +1673,7 @@ function findServicePropRanges(
     const trimmed = lines[i].trim()
     if (!trimmed || trimmed.startsWith('#')) continue
     const ind = countIndent(lines[i])
-    if (ind === block.propIndent) {
+    if (ind === block.propIndent && !trimmed.startsWith('-')) {
       if (curKey && curStart >= 0) {
         let end = i
         while (

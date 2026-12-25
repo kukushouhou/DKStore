@@ -333,13 +333,12 @@ export default function HostsPage() {
       if (out.sshAuth !== 'key') {
         delete out.sshPassphrase
       }
-      if (!out.dsmUrl?.trim()) {
-        delete out.dsmUrl
-        delete out.dsmUser
-        delete out.dsmSecret
-        delete out.dsmOtpCode
-        delete out.deviceTokenNonce
-      }
+      // SSH 模式不提供 DSM 附带字段，无条件清理防止群晖从 DSM 切为 SSH 时残留旧 dsmUrl/dsmUser
+      delete out.dsmUrl
+      delete out.dsmUser
+      delete out.dsmSecret
+      delete out.dsmOtpCode
+      delete out.deviceTokenNonce
     }
     return out
   }
@@ -871,7 +870,7 @@ export default function HostsPage() {
                     <Form.Item name="sshAuth" label={t.hosts.authTypeLabel}>
                       <Radio.Group
                         onChange={() => {
-                          form.setFieldsValue({ sshSecret: '', sshPassphrase: '' })
+                          // NOTE: 切换认证方式仅清理校验报错，不清空用户已粘贴的密钥或密码，防手滑丢失输入。
                           form.setFields([{ name: 'sshSecret', errors: [] }])
                         }}
                       >

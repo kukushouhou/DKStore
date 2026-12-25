@@ -524,14 +524,10 @@ function HostFolderPickerBody({
           ? await api.checkAppComposeDir(appKey!, targetSubDir, '')
           : await api.checkHostComposeDir('', subName, targetSubDir, '')
       if (reqSeq !== loadSeqRef.current) return
-      if (res.existKind === 'other_running' || res.existKind === 'other_stopped') {
+      if (res.existKind === 'other_running') {
         const owner = res.owner || subName
         setCleanTarget(null)
-        setErrorNotice(
-          res.existKind === 'other_running'
-            ? t.composeSaveLocation.errInUseRunning.replace('{owner}', owner)
-            : `${t.composeSaveLocation.promptOverwriteStoppedBefore}${owner}${t.composeSaveLocation.promptOverwriteStoppedAfter}`,
-        )
+        setErrorNotice(t.composeSaveLocation.errInUseRunning.replace('{owner}', owner))
         return
       }
       const vols = res.orphanVolumes ?? []

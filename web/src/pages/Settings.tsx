@@ -433,7 +433,7 @@ export default function SettingsPage() {
   }
 
   const switchLang = async (next: Locale) => {
-    const prevLocale = locale
+    // NOTE: 前端语言切换立即生效，后端同步失败不强行打回前端语言。
     const prevSettings = settingsQuery.data
     setLocale(next)
     void qc.invalidateQueries({ queryKey: ['authStatus'] })
@@ -442,10 +442,8 @@ export default function SettingsPage() {
       qc.setQueryData(['settings'], updated)
       try {
         await api.saveSettings(updated)
-      } catch (e) {
-        setLocale(prevLocale)
-        qc.setQueryData(['settings'], prevSettings)
-        showApiError(e)
+      } catch {
+        // ignore transient backend sync failure
       }
     }
   }

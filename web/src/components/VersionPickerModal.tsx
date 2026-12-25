@@ -1184,8 +1184,19 @@ function VersionPickerModalBody({
       envText !== origEnvText ||
       envText.trim() !== '' ||
       scanComposeTemplateVars(yamlText).length > 0
-    const finalEnvPath =
-      envPath.trim() || (composeBaseDir ? `${composeBaseDir}/.env` : undefined)
+    const isRelocatingNew =
+      needYamlSaveChoice && yamlSaveMode === 'new' && Boolean(yamlPickedNewFile)
+    const origComposeDir = yamlComposePath
+      ? yamlComposePath.slice(0, Math.max(0, yamlComposePath.lastIndexOf('/')))
+      : ''
+    let finalEnvPath = envPath.trim() || (composeBaseDir ? `${composeBaseDir}/.env` : undefined)
+    if (
+      isRelocatingNew &&
+      composeBaseDir &&
+      (!finalEnvPath || (origComposeDir && finalEnvPath === `${origComposeDir}/.env`))
+    ) {
+      finalEnvPath = `${composeBaseDir}/.env`
+    }
     const res = await api.updateAppCompose({
       appKey: app.key,
       content: yamlText,
@@ -1245,9 +1256,10 @@ function VersionPickerModalBody({
       }
     }
     const removedSet = new Set(overwriteRisks.missingServices)
-    const isMultiSvcProject = !migratedToCompose && Boolean(app && app.services.length > 1)
+    const allProjServices = app?.allServices?.length ? app.allServices : (app?.services ?? [])
+    const isMultiSvcProject = !migratedToCompose && allProjServices.length > 1
     const keptServices = isMultiSvcProject
-      ? app!.services.filter((s) => !removedSet.has(s.name))
+      ? allProjServices.filter((s) => !removedSet.has(s.name))
       : [service]
     const keptStoppedSvcs = isMultiSvcProject
       ? keptServices.filter(
