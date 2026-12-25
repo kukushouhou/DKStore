@@ -145,7 +145,7 @@ func (s *Service) ListJobs(ctx context.Context, limit int, lang i18n.Lang) ([]Jo
 func (s *Service) GetJob(ctx context.Context, id string, lang i18n.Lang) (*Job, error) {
 	s.mu.Lock()
 	for _, active := range s.activeJobs {
-		if active.ID == id {
+		if active.ID != "" && active.ID == id {
 			cp := active
 			s.mu.Unlock()
 			cp.LogChunk = ""
@@ -250,6 +250,13 @@ func (s *Service) VerifyRollback(ctx context.Context, jobID string, lang i18n.La
 		warn = "Note: Rolling back restores the app version only and does not revert modified data files."
 	}
 
+	if j.Kind != "upgrade" || j.Status != "succeeded" {
+		return &RollbackVerifyResult{
+			Eligible:   false,
+			ReasonCode: "no_exact_version_tag",
+			ReasonText: i18n.FormatRollbackReason(lang, "no_exact_version_tag"),
+		}, nil
+	}
 	if !j.RollbackEligible || j.RollbackRef == "" {
 		code := j.RollbackReason
 		if code == "" {
@@ -379,7 +386,10 @@ func (s *Service) VerifyRollback(ctx context.Context, jobID string, lang i18n.La
 		if mfErr != nil {
 			code = "target_unreachable"
 		}
-		_, _ = s.st.DB.ExecContext(ctx, `UPDATE update_job SET rollback_eligible=0, rollback_reason=? WHERE id=?`, code, j.ID)
+		// 仅确定性标签被覆盖（tag_overwritten）时永久写死 rollback_eligible=0；临时网络不可达（target_unreachable）允许后续重试
+		if code == "tag_overwritten" {
+			_, _ = s.st.DB.ExecContext(ctx, `UPDATE update_job SET rollback_eligible=0, rollback_reason=? WHERE id=?`, code, j.ID)
+		}
 		return &RollbackVerifyResult{
 			Eligible:   false,
 			ReasonCode: code,
@@ -415,7 +425,11 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 	s.mu.Lock()
 	if active, ok := s.findActiveJobLocked(orig.ServiceKey, orig.AppKey); ok {
 		s.mu.Unlock()
-		return &active, nil
+		if active.ID == "" {
+			return nil, activeOpBusyErr(lang)
+		}
+		loc := active.LocalizeFor(lang)
+		return &loc, nil
 	}
 	s.activeJobs[orig.ServiceKey] = Job{HostID: orig.HostID, AppKey: orig.AppKey, ServiceKey: orig.ServiceKey, Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
@@ -476,9 +490,16 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 		cleanupPlaceholder()
 		return nil, err
 	}
+	if payloadBytes, mErr := json.Marshal(storedCreatePayload{
+		Mode:                "rollback",
+		RollbackSourceJobID: orig.ID,
+	}); mErr == nil {
+		s.saveJobPayload(ctx, rbJob.ID, string(payloadBytes))
+	}
 	s.broadcast(rbJob)
 	go s.executeJob(rbJob)
-	return &rbJob, nil
+	loc := rbJob.LocalizeFor(lang)
+	return &loc, nil
 }
 
 // RetryJob 按原失败任务的目标镜像与类型重新发起更新或回退任务。
@@ -528,6 +549,9 @@ func (s *Service) RetryJob(ctx context.Context, jobID string, lang i18n.Lang) (*
 	s.mu.Lock()
 	if active, ok := s.findActiveJobLocked(orig.ServiceKey, orig.AppKey); ok {
 		s.mu.Unlock()
+		if active.ID == "" {
+			return nil, activeOpBusyErr(lang)
+		}
 		loc := active.LocalizeFor(lang)
 		return &loc, nil
 	}

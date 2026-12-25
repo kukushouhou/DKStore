@@ -169,6 +169,17 @@ export default function HistoryPage() {
   }
 
   const onVerifyRollback = async (job: UpdateJobItem) => {
+    const sk = job.serviceKey || job.appKey
+    const ak = job.appKey || sk
+    const isWholeApp = !job.serviceKey || job.serviceKey === job.appKey
+    const hasActive =
+      Boolean(sk && activeUpdateJobs[sk]) ||
+      Boolean(ak && activeUpdateJobs[ak]) ||
+      (isWholeApp && Boolean(ak && Object.values(activeUpdateJobs).some((aj) => aj.appKey === ak)))
+    if (hasActive) {
+      message.warning(t.home.updating)
+      return
+    }
     setVerifyingId(job.id)
     try {
       const res = await api.verifyRollback(job.id)

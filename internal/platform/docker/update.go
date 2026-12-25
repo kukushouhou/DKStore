@@ -1677,7 +1677,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 
 	var removalPlan *inspectedDeletePlan
 	if len(removedSvcs) > 0 && (opts.DeleteRemovedImages || len(opts.DeleteRemovedFileIDs) > 0) {
-		removalPlan, _ = a.inspectComposeServiceRemovalPlan(ctx, appName, project, newYAML, removedSvcs)
+		removalPlan, _ = a.inspectComposeServiceRemovalPlan(ctx, appName, project, newYAML, opts.EnvPath, opts.EnvContent, removedSvcs)
 	}
 
 	// 检查实际写入目标文件在本次写入前的状态，用于冲突保护或失败回滚还原

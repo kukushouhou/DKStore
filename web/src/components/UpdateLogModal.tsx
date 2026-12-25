@@ -58,7 +58,10 @@ function UpdateLogModalBody({ jobId, onClose }: { jobId: string; onClose: () => 
   const hasRunningSameTarget = Boolean(
     job &&
       ((job.serviceKey && activeUpdateJobs[job.serviceKey]) ||
-        (job.appKey && activeUpdateJobs[job.appKey])),
+        (job.appKey && activeUpdateJobs[job.appKey]) ||
+        ((!job.serviceKey || job.serviceKey === job.appKey) &&
+          job.appKey &&
+          Object.values(activeUpdateJobs).some((aj) => aj.appKey === job.appKey))),
   )
   const canRetry =
     status === 'failed' && job?.retryable !== false && !hasRunningSameTarget

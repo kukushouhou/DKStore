@@ -1163,7 +1163,7 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 			Message: i18n.EngineDetail(i18n.MsgDockerVendorReadonly),
 		}
 	}
-	plan, err := a.inspectComposeServiceRemovalPlan(ctx, req.AppName, req.Project, req.NewYAML, req.RemovedServices)
+	plan, err := a.inspectComposeServiceRemovalPlan(ctx, req.AppName, req.Project, req.NewYAML, req.EnvPath, req.EnvContent, req.RemovedServices)
 	if err != nil {
 		return nil, err
 	}
@@ -1176,6 +1176,8 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 	appName string,
 	project *platform.ProjectInfo,
 	newYAML string,
+	envPath string,
+	envContent *string,
 	removedServices []string,
 ) (*inspectedDeletePlan, error) {
 	projName := strings.TrimSpace(appName)
@@ -1235,6 +1237,18 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 			for k, v := range parseDotEnv(b) {
 				envVars[k] = v
 			}
+		}
+	}
+	if strings.TrimSpace(envPath) != "" && envContent == nil {
+		if b, err := a.tr.ReadFile(ctx, resolvePath(cleanWorkDir, envPath)); err == nil {
+			for k, v := range parseDotEnv(b) {
+				envVars[k] = v
+			}
+		}
+	}
+	if envContent != nil {
+		for k, v := range parseDotEnv([]byte(*envContent)) {
+			envVars[k] = v
 		}
 	}
 

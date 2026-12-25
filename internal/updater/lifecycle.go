@@ -35,16 +35,22 @@ func (s *Service) ControlLifecycle(ctx context.Context, req AppLifecycleSubmitRe
 	}
 
 	s.mu.Lock()
-	for _, j := range s.activeJobs {
-		if j.AppKey == appKey && (j.Status == "running" || j.Status == "queued") {
-			s.mu.Unlock()
-			if lang == i18n.EnUS {
-				return errors.New("An update is currently running for this app; please wait until it finishes")
-			}
-			return errors.New("当前应用正在执行更新任务，请等待更新完成后再操作")
+	if _, active := s.findActiveJobLocked(appKey, appKey); active {
+		s.mu.Unlock()
+		if lang == i18n.EnUS {
+			return errors.New("An update or operation is currently running for this app; please wait until it finishes")
 		}
+		return errors.New("当前应用正在执行更新或操作任务，请等待完成后再操作")
 	}
+	s.activeJobs[appKey] = Job{HostID: hostID, AppKey: appKey, ServiceKey: appKey, Kind: "lifecycle", Status: "running", Phase: action}
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if cur, ok := s.activeJobs[appKey]; ok && cur.ID == "" && cur.Kind == "lifecycle" {
+			delete(s.activeJobs, appKey)
+		}
+		s.mu.Unlock()
+	}()
 
 	unlock := s.lockApp(appKey)
 	defer unlock()

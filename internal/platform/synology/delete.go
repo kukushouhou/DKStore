@@ -995,6 +995,23 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 	}
 	_, normWorkDir, _, _ := normalizeAndClassifyDSMPath(shares, detail.Path)
 	envMap, _, _ := a.inspectDSMProjectEnvFiles(ctx, normWorkDir)
+	if envMap == nil {
+		envMap = make(map[string]string)
+	}
+	if strings.TrimSpace(req.EnvPath) != "" && req.EnvContent == nil {
+		if spEnv, _, ok := resolveDSMSharePathWithShares(shares, strings.TrimSpace(req.EnvPath)); ok && spEnv != "" && spEnv != "/" {
+			if eb, dErr := a.dsmCli.downloadDSMFile(ctx, spEnv); dErr == nil {
+				for k, v := range docker.ParseDotEnv(eb) {
+					envMap[k] = v
+				}
+			}
+		}
+	}
+	if req.EnvContent != nil {
+		for k, v := range docker.ParseDotEnv([]byte(*req.EnvContent)) {
+			envMap[k] = v
+		}
+	}
 
 	var containers []string
 	var images []string

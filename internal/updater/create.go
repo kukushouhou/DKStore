@@ -50,11 +50,12 @@ type CreateStandaloneSubmitRequest struct {
 }
 
 type storedCreatePayload struct {
-	Mode             string                         `json:"mode"` // compose | standalone | compose_update | standalone_config
-	Compose          *CreateComposeSubmitRequest    `json:"compose,omitempty"`
-	Standalone       *CreateStandaloneSubmitRequest `json:"standalone,omitempty"`
-	ComposeUpdate    *ComposeUpdateRequest          `json:"composeUpdate,omitempty"`
-	StandaloneConfig *StandaloneConfigUpdateRequest `json:"standaloneConfig,omitempty"`
+	Mode                string                         `json:"mode"` // compose | standalone | compose_update | standalone_config | rollback
+	Compose             *CreateComposeSubmitRequest    `json:"compose,omitempty"`
+	Standalone          *CreateStandaloneSubmitRequest `json:"standalone,omitempty"`
+	ComposeUpdate       *ComposeUpdateRequest          `json:"composeUpdate,omitempty"`
+	StandaloneConfig    *StandaloneConfigUpdateRequest `json:"standaloneConfig,omitempty"`
+	RollbackSourceJobID string                         `json:"rollbackSourceJobId,omitempty"`
 }
 
 // SyncHostInventory 按需将指定设备的实时容器同步进 app / service 库存表。
@@ -96,27 +97,40 @@ func (s *Service) CheckHostPorts(ctx context.Context, hostID string, ports []pla
 	for _, n := range excludeNames {
 		addExempt(n)
 	}
-	if ak := strings.TrimSpace(excludeAppKey); ak != "" && s.st != nil && s.st.DB != nil {
-		var appName, projJSON string
-		if s.st.DB.QueryRowContext(ctx, `SELECT COALESCE(name,''), COALESCE(project_json,'') FROM app WHERE key=?`, ak).Scan(&appName, &projJSON) == nil {
-			addExempt(appName)
-			if projJSON != "" {
-				var proj platform.ProjectInfo
-				if json.Unmarshal([]byte(projJSON), &proj) == nil {
-					addExempt(proj.Name)
-					addExempt(proj.DSMProjectID)
+	if ak := strings.TrimSpace(excludeAppKey); ak != "" {
+		foundInDB := false
+		if s.st != nil && s.st.DB != nil {
+			var appName, projJSON string
+			if s.st.DB.QueryRowContext(ctx, `SELECT COALESCE(name,''), COALESCE(project_json,'') FROM app WHERE key=?`, ak).Scan(&appName, &projJSON) == nil {
+				foundInDB = true
+				addExempt(appName)
+				addExempt(docker.NormalizeComposeProjectPrefix(appName))
+				if projJSON != "" {
+					var proj platform.ProjectInfo
+					if json.Unmarshal([]byte(projJSON), &proj) == nil {
+						addExempt(proj.Name)
+						addExempt(docker.NormalizeComposeProjectPrefix(proj.Name))
+						addExempt(proj.DSMProjectID)
+					}
 				}
+			}
+			rows, rErr := s.st.DB.QueryContext(ctx, `SELECT COALESCE(name,'') FROM service WHERE app_key=? AND gone_at IS NULL`, ak)
+			if rErr == nil {
+				for rows.Next() {
+					var sn string
+					if rows.Scan(&sn) == nil {
+						addExempt(sn)
+					}
+				}
+				rows.Close()
 			}
 		}
-		rows, rErr := s.st.DB.QueryContext(ctx, `SELECT COALESCE(name,'') FROM service WHERE app_key=? AND gone_at IS NULL`, ak)
-		if rErr == nil {
-			for rows.Next() {
-				var sn string
-				if rows.Scan(&sn) == nil {
-					addExempt(sn)
-				}
+		if !foundInDB {
+			// 未入库的新容器/项目（如刚创建尚未同步库存）：从 <hostId>/<kind>/<name> 提取名称及归一化前缀豁免
+			if parts := strings.SplitN(ak, "/", 3); len(parts) == 3 && parts[2] != "" {
+				addExempt(parts[2])
+				addExempt(docker.NormalizeComposeProjectPrefix(parts[2]))
 			}
-			rows.Close()
 		}
 	}
 
@@ -364,12 +378,26 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 		targetResolved = targetVer
 	}
 
-	appKey := fmt.Sprintf("%s/compose/%s", hostID, projName)
+	keyKind := "compose"
+	sourceStr := string(platform.SourceCompose)
+	keyProjName := docker.NormalizeComposeProjectPrefix(projName)
+	if keyProjName == "" {
+		keyProjName = projName
+	}
+	if h.Kind == "synology" {
+		keyKind = "dsm_project"
+		sourceStr = string(platform.SourceDSMProject)
+		keyProjName = projName
+	}
+	appKey := fmt.Sprintf("%s/%s/%s", hostID, keyKind, keyProjName)
 	svcKey := fmt.Sprintf("%s/%s", appKey, firstSvc)
 
 	s.mu.Lock()
 	if active, ok := s.findActiveJobLocked(svcKey, appKey); ok {
 		s.mu.Unlock()
+		if active.ID == "" {
+			return nil, activeOpBusyErr(lang)
+		}
 		loc := active.LocalizeFor(lang)
 		return &loc, nil
 	}
@@ -400,7 +428,7 @@ func (s *Service) StartCreateCompose(ctx context.Context, req CreateComposeSubmi
 		AppName:            projName,
 		ServiceKey:         svcKey,
 		ServiceName:        firstSvc,
-		Source:             string(platform.SourceCompose),
+		Source:             sourceStr,
 		Status:             "running",
 		Phase:              "precheck",
 		Progress:           platform.PullProgress{Phase: "precheck", StatusText: "Preparing Compose project directory", Percent: 0},
@@ -471,6 +499,9 @@ func (s *Service) StartCreateStandalone(ctx context.Context, req CreateStandalon
 	s.mu.Lock()
 	if active, ok := s.findActiveJobLocked(svcKey, appKey); ok {
 		s.mu.Unlock()
+		if active.ID == "" {
+			return nil, activeOpBusyErr(lang)
+		}
 		loc := active.LocalizeFor(lang)
 		return &loc, nil
 	}
@@ -584,6 +615,11 @@ func (s *Service) retryCreateJob(ctx context.Context, orig Job, createPayloadJSO
 			return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
 		}
 		return s.StartStandaloneConfigUpdate(ctx, *stored.StandaloneConfig, lang)
+	case "rollback":
+		if strings.TrimSpace(stored.RollbackSourceJobID) == "" {
+			return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
+		}
+		return s.ExecuteRollback(ctx, stored.RollbackSourceJobID, lang)
 	default:
 		return nil, i18n.NewEngineError(i18n.MsgUpdateJobNotFound, orig.ID)
 	}
@@ -650,12 +686,15 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 		workDir := path.Dir(normCompose)
 		bindPaths := extractComposeBindPaths(req.Content, normCompose, req.ProjectName, envMap)
 		if len(bindPaths) > 0 {
-			if items, dErr := insAd.CheckHostDirs(ctx, bindPaths); dErr == nil {
-				for _, it := range items {
-					if !it.Exists && !(req.CleanResiduals && platform.IsSubPathOrSame(workDir, it.Path)) {
-						tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
-						return
-					}
+			items, dErr := insAd.CheckHostDirs(ctx, bindPaths)
+			if dErr != nil {
+				tracker.fail(j, "precheck_failed", i18n.DetailOf(dErr))
+				return
+			}
+			for _, it := range items {
+				if !it.Exists && !(req.CleanResiduals && platform.IsSubPathOrSame(workDir, it.Path)) {
+					tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
+					return
 				}
 			}
 		}
@@ -762,12 +801,15 @@ func (s *Service) executeCreateStandaloneJob(j Job, req CreateStandaloneSubmitRe
 			}
 		}
 		if len(bindPaths) > 0 {
-			if items, dErr := insAd.CheckHostDirs(ctx, bindPaths); dErr == nil {
-				for _, it := range items {
-					if !it.Exists {
-						tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
-						return
-					}
+			items, dErr := insAd.CheckHostDirs(ctx, bindPaths)
+			if dErr != nil {
+				tracker.fail(j, "precheck_failed", i18n.DetailOf(dErr))
+				return
+			}
+			for _, it := range items {
+				if !it.Exists {
+					tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
+					return
 				}
 			}
 		}

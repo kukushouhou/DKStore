@@ -107,13 +107,14 @@ func (j Job) LocalizeFor(lang i18n.Lang) Job {
 
 // UpdateItemRequest 是单个服务的更新请求（支持自定义目标版本标签与更新后提醒策略，附录 D.3）。
 type UpdateItemRequest struct {
-	ServiceKey     string `json:"serviceKey"`
-	TargetTag      string `json:"targetTag,omitempty"`
-	TargetImageRef string `json:"targetImageRef,omitempty"`
-	PolicyMode     string `json:"policyMode,omitempty"` // "" | "all" | "skip_latest" | "prefix" | "forever"
-	PolicyPrefix   string `json:"policyPrefix,omitempty"`
-	SkipTargetTag  string `json:"skipTargetTag,omitempty"`
-	StartAfter     *bool  `json:"startAfter,omitempty"`
+	ServiceKey        string `json:"serviceKey"`
+	TargetTag         string `json:"targetTag,omitempty"`
+	TargetImageRef    string `json:"targetImageRef,omitempty"`
+	PolicyMode        string `json:"policyMode,omitempty"` // "" | "all" | "skip_latest" | "prefix" | "forever"
+	PolicyPrefix      string `json:"policyPrefix,omitempty"`
+	SkipTargetTag     string `json:"skipTargetTag,omitempty"`
+	StartAfter        *bool  `json:"startAfter,omitempty"`
+	skipManifestCheck bool
 }
 
 // ComposeUpdateRequest 是整项目/单容器 YAML 按新版配置更新的异步任务请求（附录 E.4）。
@@ -302,7 +303,10 @@ func (s *Service) encryptCreatePayload(plain string) string {
 	}
 	nonce, sealed, err := s.box.Seal([]byte(plain))
 	if err != nil {
-		return plain
+		if s.log != nil {
+			s.log.Warn("加密任务载荷失败，已拒绝明文落库", "err", err)
+		}
+		return ""
 	}
 	return encPayloadPrefix + base64.StdEncoding.EncodeToString(nonce) + ":" + base64.StdEncoding.EncodeToString(sealed)
 }
@@ -479,13 +483,20 @@ func (s *Service) resolveMirrorAuths(ctx context.Context, mirrorPairs []platform
 			if mClean == "" {
 				continue
 			}
-			hostPart := strings.TrimPrefix(strings.TrimPrefix(mClean, "https://"), "http://")
-			hostPart, _, _ = strings.Cut(hostPart, "/")
+			hostWithPath := strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(mClean, "https://"), "http://"), "/")
+			hostPart, _, _ := strings.Cut(hostWithPath, "/")
 			hostPart = strings.ToLower(strings.TrimSpace(hostPart))
 			if hostPart == "" {
 				continue
 			}
-			if auth := s.reg.DockerAuthHeaderForImageRef(ctx, hostPart+"/probe:latest"); auth != "" {
+			auth := ""
+			if hostWithPath != "" {
+				auth = s.reg.DockerAuthHeaderForImageRef(ctx, strings.ToLower(hostWithPath)+"/probe:latest")
+			}
+			if auth == "" {
+				auth = s.reg.DockerAuthHeaderForImageRef(ctx, hostPart+"/probe:latest")
+			}
+			if auth != "" {
 				if out == nil {
 					out = make(map[string]string)
 				}
@@ -530,12 +541,22 @@ func (s *Service) lockApp(appKey string) func() {
 	return mu.Unlock
 }
 
+func activeOpBusyErr(lang i18n.Lang) error {
+	if lang == i18n.EnUS {
+		return errors.New("Another operation is currently running for this app; please wait until it finishes")
+	}
+	return errors.New("当前应用正在执行其他操作，请等待完成后重试")
+}
+
 // Subscribe 订阅实时更新任务进度事件（SSE）。
 func (s *Service) Subscribe() (<-chan Job, func()) {
 	ch := make(chan Job, 256)
 	s.mu.Lock()
 	s.subscribers[ch] = struct{}{}
 	for _, j := range s.activeJobs {
+		if j.ID == "" {
+			continue
+		}
 		snap := j
 		snap.Logs = ""
 		snap.LogChunk = ""
@@ -653,6 +674,9 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 	s.mu.Lock()
 	if active, ok := s.findActiveJobLocked(serviceKey, phAppKey); ok {
 		s.mu.Unlock()
+		if active.ID == "" {
+			return Job{}, false, "", activeOpBusyErr(lang)
+		}
 		return active, true, "", nil
 	}
 	s.activeJobs[serviceKey] = Job{HostID: phHostID, AppKey: phAppKey, ServiceKey: serviceKey, Status: "queued", Phase: "precheck"}
@@ -723,7 +747,7 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 				Repository: parsedCustom.Repository,
 				Digest:     parsedCustom.Digest,
 			}
-			if s.reg != nil {
+			if s.reg != nil && !item.skipManifestCheck {
 				mf, mfErr := s.reg.CheckManifest(ctx, parsedDigestRef, svcPlat, false)
 				if mfErr != nil {
 					cleanupPlaceholder()
@@ -775,7 +799,7 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 				cleanupPlaceholder()
 				return Job{}, false, "", err
 			}
-			if s.reg != nil {
+			if s.reg != nil && !item.skipManifestCheck {
 				mf, mfErr := s.reg.CheckManifest(ctx, parsedTargetRef, svcPlat, false)
 				if mfErr != nil {
 					cleanupPlaceholder()
@@ -790,6 +814,8 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 				} else {
 					targetDigest = ""
 				}
+			} else if item.skipManifestCheck {
+				targetDigest = oldRepoDigest
 			}
 			if hasCustomMirrorPrefix(customImgRef) {
 				targetRef = replaceRefTag(customImgRef, effectiveTag)
@@ -799,6 +825,8 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 			targetVer = effectiveTag
 			if version.ParseTag(effectiveTag).Scheme != version.SchemeUnknown {
 				targetResolvedTag = effectiveTag
+			} else if item.skipManifestCheck && strings.TrimSpace(curResolvedTag) != "" {
+				targetResolvedTag = strings.TrimSpace(curResolvedTag)
 			} else {
 				targetResolvedTag = ""
 			}
@@ -816,7 +844,7 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 			cleanupPlaceholder()
 			return Job{}, false, "", err
 		}
-		if s.reg != nil {
+		if s.reg != nil && !item.skipManifestCheck {
 			mf, mfErr := s.reg.CheckManifest(ctx, parsedTargetRef, svcPlat, false)
 			if mfErr != nil {
 				cleanupPlaceholder()
@@ -831,6 +859,8 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 			} else {
 				targetDigest = ""
 			}
+		} else if item.skipManifestCheck {
+			targetDigest = oldRepoDigest
 		}
 		if hasCustomMirrorPrefix(oldImageRef) {
 			targetRef = replaceRefTag(oldImageRef, item.TargetTag)
@@ -840,10 +870,19 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 		targetVer = item.TargetTag
 		if version.ParseTag(item.TargetTag).Scheme != version.SchemeUnknown {
 			targetResolvedTag = item.TargetTag
+		} else if item.skipManifestCheck && strings.TrimSpace(curResolvedTag) != "" {
+			targetResolvedTag = strings.TrimSpace(curResolvedTag)
 		} else {
 			targetResolvedTag = ""
 		}
 		targetMatched = []string{item.TargetTag}
+	} else if item.skipManifestCheck {
+		// 纯配置修改（未传新镜像与标签）：锁定使用当前运行镜像与摘要，严禁继承 finding 中尚未执行的待更新目标
+		targetRef = oldImageRef
+		targetDigest = oldRepoDigest
+		targetVer = curVer
+		targetResolvedTag = strings.TrimSpace(curResolvedTag)
+		targetMatched = oldMatched
 	} else {
 		if targetRef == "" {
 			targetRef = oldImageRef
@@ -876,10 +915,15 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 		}
 	}
 
-	// 直接基于结构化保存的精确旧版本标签判定可回退性（零展示字符串截取）
+	// 直接基于结构化保存的精确旧版本标签判定可回退性（纯配置修改未变更镜像时不可标为版本回退）
 	rollbackEligible, rollbackRef, rollbackReason := computeTagRollbackEligibility(
 		source, oldImageRef, oldResolvedTag, targetRef, targetResolvedTag,
 	)
+	if item.skipManifestCheck {
+		rollbackEligible = false
+		rollbackRef = ""
+		rollbackReason = "no_exact_version_tag"
+	}
 
 	if err := s.applyPostUpdatePolicy(ctx, item, prevFindingVer); err != nil {
 		cleanupPlaceholder()
@@ -1318,9 +1362,11 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 		}
 	}
 
-	// 查询代表服务元数据（若前端指定了 serviceKey 则取该服务，否则取该项目下第一个服务）
-	var svcName, oldImageRef, oldImageID, oldRepoDigest, curTagsRaw, labelsRaw, curVer, curResolvedTag, prevFindingVer string
+	isWholeApp := strings.TrimSpace(req.ServiceKey) == ""
+	// 查询代表服务元数据（若前端指定了 serviceKey 则取该服务，否则取该项目下第一个服务用于展示，但整项目任务的 ServiceKey 始终固定为 appKey）
+	var repSvcKey, svcName, oldImageRef, oldImageID, oldRepoDigest, curTagsRaw, labelsRaw, curVer, curResolvedTag, prevFindingVer string
 	if svcKey != "" {
+		repSvcKey = svcKey
 		_ = s.st.DB.QueryRowContext(ctx, `
 			SELECT s.name, COALESCE(s.image_ref,''), COALESCE(s.image_id,''), COALESCE(s.repo_digest,''),
 			       COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''),
@@ -1340,15 +1386,16 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 			LEFT JOIN finding f ON f.service_key = s.key
 			WHERE s.app_key=? AND s.gone_at IS NULL
 			ORDER BY s.name ASC LIMIT 1`, appKey).Scan(
-			&svcKey, &svcName, &oldImageRef, &oldImageID, &oldRepoDigest, &curTagsRaw, &labelsRaw, &curVer, &curResolvedTag, &prevFindingVer,
+			&repSvcKey, &svcName, &oldImageRef, &oldImageID, &oldRepoDigest, &curTagsRaw, &labelsRaw, &curVer, &curResolvedTag, &prevFindingVer,
 		)
 	}
-	if svcKey == "" {
+	if isWholeApp || svcKey == "" {
 		svcKey = appKey
 	}
 	if svcName == "" {
 		svcName = appName
 	}
+	_ = repSvcKey
 
 	var oldMatched []string
 	_ = json.Unmarshal([]byte(curTagsRaw), &oldMatched)
@@ -1370,9 +1417,12 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 	}
 
 	s.mu.Lock()
-	if active, ok := s.findActiveJobLocked(svcKey, appKey); ok {
+	if _, ok := s.findActiveJobLocked(svcKey, appKey); ok {
 		s.mu.Unlock()
-		return &active, nil
+		if lang == i18n.EnUS {
+			return nil, errors.New("An update is already running for this app; please wait until it finishes before saving configuration changes")
+		}
+		return nil, errors.New("当前应用正在执行更新任务，请等待完成后再提交配置修改")
 	}
 	s.activeJobs[svcKey] = Job{HostID: hostID, AppKey: appKey, ServiceKey: svcKey, Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
@@ -1471,7 +1521,8 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 		EnvPath:               strings.TrimSpace(req.EnvPath),
 		EnvContent:            req.EnvContent,
 	})
-	return &job, nil
+	loc := job.LocalizeFor(lang)
+	return &loc, nil
 }
 
 // GetServiceStandaloneConfig 读取无 YAML 独立容器（source == "standalone"）的当前环境变量、端口映射与挂载目录（附录 E.4）。
@@ -1546,12 +1597,12 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 	if svcKey == "" {
 		return nil, i18n.NewEngineError(i18n.MsgUpdateNoService)
 	}
-	var source string
+	var source, curImageRef string
 	err := s.st.DB.QueryRowContext(ctx, `
-		SELECT a.source
+		SELECT a.source, COALESCE(s.image_ref,'')
 		FROM service s
 		JOIN app a ON s.app_key = a.key
-		WHERE s.key=? AND s.gone_at IS NULL`, svcKey).Scan(&source)
+		WHERE s.key=? AND s.gone_at IS NULL`, svcKey).Scan(&source, &curImageRef)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, i18n.NewEngineError(i18n.MsgUpdateServiceNotFound, svcKey)
 	}
@@ -1570,31 +1621,48 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 	if customImgRef != "" {
 		targetTag = ""
 	}
+	// 判断是否仅为配置修改（未更换镜像与标签）：不强制直连上游 CheckManifest（支持本地/离线镜像）且保留已解析版本
+	imageUnchanged := false
+	if customImgRef == "" && targetTag == "" {
+		imageUnchanged = true
+	} else if customImgRef != "" && strings.EqualFold(strings.TrimSpace(curImageRef), customImgRef) {
+		imageUnchanged = true
+	} else if targetTag != "" && curImageRef != "" {
+		if _, curTag := splitRefAndTag(curImageRef); curTag != "" && curTag == targetTag {
+			imageUnchanged = true
+		}
+	}
 
 	item := UpdateItemRequest{
-		ServiceKey:     svcKey,
-		TargetTag:      targetTag,
-		TargetImageRef: customImgRef,
-		PolicyMode:     strings.TrimSpace(req.PolicyMode),
-		PolicyPrefix:   strings.TrimSpace(req.PolicyPrefix),
-		SkipTargetTag:  strings.TrimSpace(req.SkipTargetTag),
-		StartAfter:     req.StartAfter,
+		ServiceKey:        svcKey,
+		TargetTag:         targetTag,
+		TargetImageRef:    customImgRef,
+		PolicyMode:        strings.TrimSpace(req.PolicyMode),
+		PolicyPrefix:      strings.TrimSpace(req.PolicyPrefix),
+		SkipTargetTag:     strings.TrimSpace(req.SkipTargetTag),
+		StartAfter:        req.StartAfter,
+		skipManifestCheck: imageUnchanged,
 	}
 	j, alreadyRunning, _, err := s.prepareUpgradeJob(ctx, item, lang)
 	if err != nil {
 		return nil, err
 	}
-	if !alreadyRunning {
-		reqCopy := cloneStandaloneConfigReq(req)
-		payloadBytes, _ := json.Marshal(storedCreatePayload{
-			Mode:             "standalone_config",
-			StandaloneConfig: &reqCopy,
-		})
-		s.saveJobPayload(ctx, j.ID, string(payloadBytes))
-		j.redactSecrets = collectEnvVarSecrets(reqCopy.Env)
-		go s.executeStandaloneConfigJob(j, reqCopy)
+	if alreadyRunning {
+		if lang == i18n.EnUS {
+			return nil, errors.New("An update is already running for this container; please wait until it finishes before saving configuration changes")
+		}
+		return nil, errors.New("当前容器正在执行更新任务，请等待完成后再提交配置修改")
 	}
-	return &j, nil
+	reqCopy := cloneStandaloneConfigReq(req)
+	payloadBytes, _ := json.Marshal(storedCreatePayload{
+		Mode:             "standalone_config",
+		StandaloneConfig: &reqCopy,
+	})
+	s.saveJobPayload(ctx, j.ID, string(payloadBytes))
+	j.redactSecrets = collectEnvVarSecrets(reqCopy.Env)
+	go s.executeStandaloneConfigJob(j, reqCopy)
+	loc := j.LocalizeFor(lang)
+	return &loc, nil
 }
 
 // UpdateAppCompose 执行整项目按新版 Compose 配置同步更新（保留供同步调用方使用，附录 D.4）。
@@ -2870,8 +2938,8 @@ func (s *Service) backfillLegacyResolvedTags() {
 	defer cancel()
 
 	fRows, err := s.st.DB.QueryContext(ctx, `
-		SELECT f.service_key, COALESCE(s.image_ref,''), COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''),
-		       COALESCE(f.current_version,''), COALESCE(f.target_version,''), COALESCE(f.target_tags_json,'')
+		SELECT f.service_key, COALESCE(f.kind,''), COALESCE(s.image_ref,''), COALESCE(s.current_tags_json,''), COALESCE(s.labels_json,''),
+		       COALESCE(f.current_version,''), COALESCE(f.target_version,''), COALESCE(f.target_ref,''), COALESCE(f.target_tags_json,'')
 		FROM finding f
 		LEFT JOIN service s ON s.key = f.service_key
 		WHERE f.current_resolved_tag IS NULL`)
@@ -2881,8 +2949,8 @@ func (s *Service) backfillLegacyResolvedTags() {
 		}
 		var patches []fPatch
 		for fRows.Next() {
-			var svcKey, imgRef, curTagsRaw, labelsRaw, curVer, tgtVer, tgtTagsRaw string
-			if fRows.Scan(&svcKey, &imgRef, &curTagsRaw, &labelsRaw, &curVer, &tgtVer, &tgtTagsRaw) == nil {
+			var svcKey, fKind, imgRef, curTagsRaw, labelsRaw, curVer, tgtVer, tgtRef, tgtTagsRaw string
+			if fRows.Scan(&svcKey, &fKind, &imgRef, &curTagsRaw, &labelsRaw, &curVer, &tgtVer, &tgtRef, &tgtTagsRaw) == nil {
 				var curMatched, tgtMatched []string
 				_ = json.Unmarshal([]byte(curTagsRaw), &curMatched)
 				_ = json.Unmarshal([]byte(tgtTagsRaw), &tgtMatched)
@@ -2892,10 +2960,17 @@ func (s *Service) backfillLegacyResolvedTags() {
 						curTag = uw
 					}
 				}
-				tgtTag := resolveStructuredExactTag(imgRef, tgtMatched, "")
-				if tgtTag == "" {
-					if uw := version.UnwrapDisplayVersion(tgtVer); uw != "" && version.ParseTag(uw).Scheme != version.SchemeUnknown {
-						tgtTag = uw
+				tgtTag := ""
+				if fKind == "digest_update" || fKind == "version_update" {
+					refForTgt := tgtRef
+					if refForTgt == "" {
+						refForTgt = imgRef
+					}
+					tgtTag = resolveStructuredExactTag(refForTgt, tgtMatched, "")
+					if tgtTag == "" {
+						if uw := version.UnwrapDisplayVersion(tgtVer); uw != "" && version.ParseTag(uw).Scheme != version.SchemeUnknown {
+							tgtTag = uw
+						}
 					}
 				}
 				patches = append(patches, fPatch{key: svcKey, curTag: curTag, tgtTag: tgtTag})

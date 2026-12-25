@@ -2512,6 +2512,8 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 				Source:          platform.SourceDSMProject,
 				Project:         project,
 				NewYAML:         newYAML,
+				EnvPath:         opts.EnvPath,
+				EnvContent:      opts.EnvContent,
 				RemovedServices: removedSvcs,
 			})
 		}

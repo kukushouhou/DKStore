@@ -412,6 +412,8 @@ type ComposeRemovalPreviewRequest struct {
 	Source          SourceKind
 	Project         *ProjectInfo
 	NewYAML         string
+	EnvPath         string
+	EnvContent      *string
 	RemovedServices []string
 }
 

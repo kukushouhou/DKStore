@@ -24,6 +24,8 @@ type ComposeRemovalPreviewSubmitRequest struct {
 	AppKey     string   `json:"appKey"`
 	Services   []string `json:"services"`
 	NewContent string   `json:"newContent"`
+	EnvPath    string   `json:"envPath,omitempty"`
+	EnvContent *string  `json:"envContent,omitempty"`
 }
 
 func (s *Service) resolveAppTarget(
@@ -166,6 +168,8 @@ func (s *Service) PreviewComposeRemoval(
 		Source:          source,
 		Project:         proj,
 		NewYAML:         req.NewContent,
+		EnvPath:         strings.TrimSpace(req.EnvPath),
+		EnvContent:      req.EnvContent,
 		RemovedServices: req.Services,
 	})
 	if err != nil {
@@ -196,15 +200,24 @@ func (s *Service) DeleteApp(ctx context.Context, req AppDeleteSubmitRequest, lan
 		return nil, err
 	}
 
-	// 若该应用当前有正在执行的更新任务，拒绝并发删除
+	// 在锁内检查并发更新并在 activeJobs 占位，防止删除执行期间被并发更新唤醒或复活应用
 	s.mu.Lock()
-	for _, j := range s.activeJobs {
-		if j.AppKey == appKey && (j.Status == "running" || j.Status == "queued") {
-			s.mu.Unlock()
-			return nil, errors.New("当前应用正在执行更新任务，请等待更新结束后再删除 / An update is currently running for this app")
+	if _, active := s.findActiveJobLocked(appKey, appKey); active {
+		s.mu.Unlock()
+		if lang == i18n.EnUS {
+			return nil, errors.New("An update or operation is currently running for this app; please wait until it finishes")
 		}
+		return nil, errors.New("当前应用正在执行更新或操作任务，请等待结束后再删除")
 	}
+	s.activeJobs[appKey] = Job{HostID: hostID, AppKey: appKey, ServiceKey: appKey, Kind: "delete", Status: "running", Phase: "deleting"}
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if cur, ok := s.activeJobs[appKey]; ok && cur.ID == "" && cur.Kind == "delete" {
+			delete(s.activeJobs, appKey)
+		}
+		s.mu.Unlock()
+	}()
 
 	unlock := s.lockApp(appKey)
 	defer unlock()
@@ -273,6 +286,8 @@ func (s *Service) purgeDeletedAppState(ctx context.Context, hostID, appKey strin
 
 	_, _ = tx.ExecContext(cCtx, `DELETE FROM finding WHERE service_key IN (SELECT key FROM service WHERE app_key=?)`, appKey)
 	_, _ = tx.ExecContext(cCtx, `DELETE FROM ignore_rule WHERE service_key IN (SELECT key FROM service WHERE app_key=?)`, appKey)
+	prefix := appKey + "/"
+	_, _ = tx.ExecContext(cCtx, `DELETE FROM local_meta WHERE target_key=? OR substr(target_key, 1, length(?)) = ?`, appKey, prefix, prefix)
 	_, _ = tx.ExecContext(cCtx, `UPDATE service SET gone_at=? WHERE app_key=? AND gone_at IS NULL`, now, appKey)
 	_, _ = tx.ExecContext(cCtx, `UPDATE app SET gone_at=? WHERE key=? AND gone_at IS NULL`, now, appKey)
 
