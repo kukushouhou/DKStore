@@ -743,11 +743,11 @@ func sfhHash(data []byte) uint32 {
 		hash += hash >> 1
 	}
 	hash ^= hash << 3
-	hash ^= hash >> 5
+	hash += hash >> 5
 	hash ^= hash << 4
-	hash ^= hash >> 17
+	hash += hash >> 17
 	hash ^= hash << 25
-	hash ^= hash >> 6
+	hash += hash >> 6
 	return hash
 }
 

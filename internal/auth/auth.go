@@ -614,6 +614,7 @@ func (s *Service) dbSetHash(ctx context.Context, hash string, onlyIfAbsent bool)
 	return n > 0, nil
 }
 
+// NOTE: 家用内网场景已配合渐进式 PoW 防在线爆破，此处保留轻量加盐 HMAC-SHA256，不额外引入慢哈希兼容迁移复杂度。
 func hashPassword(pw string) string {
 	salt := make([]byte, 16)
 	_, _ = rand.Read(salt)

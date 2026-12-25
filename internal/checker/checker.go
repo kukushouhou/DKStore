@@ -615,9 +615,15 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 		ignoreRules = freshRules
 	}
 
+	type notifyTarget struct {
+		key       string
+		tgtDigest string
+		tgtVer    string
+	}
 	var (
 		newNotifyItems      []i18n.NotifyItem
 		notifiedServiceKeys []string
+		notifiedTargets     []notifyTarget
 		notifiedFPs         []string
 		normalCount         int
 		cautionCount        int
@@ -650,6 +656,11 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 					RoleKind:       out.RoleKind,
 				})
 				notifiedServiceKeys = append(notifiedServiceKeys, svc.Key)
+				notifiedTargets = append(notifiedTargets, notifyTarget{
+					key:       svc.Key,
+					tgtDigest: out.TargetDigest,
+					tgtVer:    out.TargetVersion,
+				})
 				notifiedFPs = append(notifiedFPs, notifyTargetFingerprint(string(out.Kind), out.TargetVersion, out.TargetDigest))
 			}
 		case classify.KindCheckFailed:
@@ -665,15 +676,22 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 		if s.st != nil && s.st.DB != nil {
 			filteredItems := make([]i18n.NotifyItem, 0, len(newNotifyItems))
 			filteredKeys := make([]string, 0, len(notifiedServiceKeys))
+			filteredTargets := make([]notifyTarget, 0, len(notifiedTargets))
 			filteredFPs := make([]string, 0, len(notifiedFPs))
 			qCtx, qCancel := context.WithTimeout(context.Background(), finalizeTimeout)
-			for idx, sk := range notifiedServiceKeys {
+			for idx, st := range notifiedTargets {
 				var pending int
-				if err := s.st.DB.QueryRowContext(qCtx, `SELECT 1 FROM finding WHERE service_key=? AND notified_at IS NULL`, sk).Scan(&pending); err == nil && pending == 1 {
+				if err := s.st.DB.QueryRowContext(qCtx, `
+					SELECT 1 FROM finding
+					WHERE service_key=? AND notified_at IS NULL
+					  AND COALESCE(target_digest,'')=? AND COALESCE(target_version,'')=?`,
+					st.key, st.tgtDigest, st.tgtVer,
+				).Scan(&pending); err == nil && pending == 1 {
 					if idx < len(newNotifyItems) {
 						filteredItems = append(filteredItems, newNotifyItems[idx])
 					}
-					filteredKeys = append(filteredKeys, sk)
+					filteredKeys = append(filteredKeys, st.key)
+					filteredTargets = append(filteredTargets, st)
 					if idx < len(notifiedFPs) {
 						filteredFPs = append(filteredFPs, notifiedFPs[idx])
 					}
@@ -682,6 +700,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 			qCancel()
 			newNotifyItems = filteredItems
 			notifiedServiceKeys = filteredKeys
+			notifiedTargets = filteredTargets
 			notifiedFPs = filteredFPs
 		}
 		if len(newNotifyItems) > 0 {
@@ -697,8 +716,13 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 				s.clearNotifyBackoffLocked(notifiedServiceKeys)
 				nowUnix := now.Unix()
 				fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
-				for _, sk := range notifiedServiceKeys {
-					_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, nowUnix, sk)
+				for _, st := range notifiedTargets {
+					_, _ = s.st.DB.ExecContext(fCtx, `
+						UPDATE finding SET notified_at=?
+						WHERE service_key=? AND notified_at IS NULL
+						  AND COALESCE(target_digest,'')=? AND COALESCE(target_version,'')=?`,
+						nowUnix, st.key, st.tgtDigest, st.tgtVer,
+					)
 				}
 				cancel()
 			}
@@ -879,6 +903,11 @@ func (s *Service) checkSingleService(ctx context.Context, svc svcRow, bypassCach
 		}
 	}
 
+	remoteVerLabel := ""
+	if mf != nil {
+		remoteVerLabel = mf.VersionLabel
+	}
+
 	out = classify.Evaluate(classify.Input{
 		Ref:                 ref,
 		ServiceName:         svc.Name,
@@ -886,7 +915,7 @@ func (s *Service) checkSingleService(ctx context.Context, svc svcRow, bypassCach
 		LocalImageID:        svc.ImageID,
 		Labels:              mergedLabels,
 		LocalVersionLabel:   localVerLabel,
-		RemoteVersionLabel:  mf.VersionLabel,
+		RemoteVersionLabel:  remoteVerLabel,
 		RemoteManifest:      mf,
 		CurrentMatchedTags:  curMatched,
 		RemoteMatchedTags:   remMatched,

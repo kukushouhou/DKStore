@@ -1111,15 +1111,27 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 				if hasStaticIP {
 					netObj := make(map[string]any, len(attachedNets))
 					for _, netName := range attachedNets {
+						svcNetKey := netName
+						if netName == defaultProjNet {
+							svcNetKey = "default"
+						}
 						if ep, ok := netIPAM[netName]; ok {
-							netObj[netName] = ep
+							netObj[svcNetKey] = ep
 						} else {
-							netObj[netName] = map[string]any{}
+							netObj[svcNetKey] = map[string]any{}
 						}
 					}
 					spec.Networks = netObj
 				} else {
-					spec.Networks = attachedNets
+					svcNets := make([]string, 0, len(attachedNets))
+					for _, netName := range attachedNets {
+						if netName == defaultProjNet {
+							svcNets = append(svcNets, "default")
+						} else {
+							svcNets = append(svcNets, netName)
+						}
+					}
+					spec.Networks = svcNets
 				}
 			}
 		}

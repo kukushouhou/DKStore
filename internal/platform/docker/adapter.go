@@ -918,7 +918,11 @@ func (a *Adapter) enrichComposeSource(ctx context.Context, app *platform.App) {
 	app.Project.SourceReadable = readable
 	for i := range app.Services {
 		svc := &app.Services[i]
-		if img, ok := declaredImages[svc.Name]; ok && img != "" && !strings.Contains(img, "$") && !strings.HasPrefix(svc.ImageRef, "sha256:") {
+		if img, ok := declaredImages[svc.Name]; ok && img != "" &&
+			!strings.Contains(img, "$") &&
+			!strings.HasSuffix(img, ":") && !strings.HasSuffix(img, "@") &&
+			!strings.HasPrefix(img, ":") && !strings.HasPrefix(img, "@") &&
+			!strings.HasPrefix(svc.ImageRef, "sha256:") {
 			svc.ImageRef = img
 		}
 	}
