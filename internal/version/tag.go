@@ -537,10 +537,13 @@ func SelectBestDisplayTag(currentTag string, matchedTags []string) string {
 			continue
 		}
 		pt := ParseTag(raw)
-		if pt.Scheme == SchemeUnknown || pt.Prerelease {
+		if pt.Scheme == SchemeUnknown || pt.Prerelease || isArchOnlyAlias(pt.Variant) {
 			continue
 		}
 		if cur.Scheme != SchemeUnknown && !MatchesPrefix(pt, cur.CoreVersion()) {
+			continue
+		}
+		if cur.Scheme != SchemeUnknown && cur.Precision <= 2 && pt.Precision <= cur.Precision {
 			continue
 		}
 		if pt.Variant != wantVariant && !(wantVariant == "" && pt.Variant == "ls") {

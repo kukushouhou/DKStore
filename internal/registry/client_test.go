@@ -747,7 +747,9 @@ func TestCheckManifestEx_GHCRUpstream404RefinedToNotFound(t *testing.T) {
 	ghcrURL = ghcrSrv.URL
 
 	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/su-kaka/gcli2api" || r.URL.Path == "/users/su-kaka/packages/container/package/gcli2api" {
+		if r.URL.Path == "/su-kaka/gcli2api" ||
+			r.URL.Path == "/users/su-kaka/packages/container/package/gcli2api" ||
+			r.URL.Path == "/orgs/su-kaka/packages/container/package/gcli2api" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}

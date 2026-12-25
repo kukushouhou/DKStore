@@ -48,12 +48,21 @@ func (c *Client) SearchPublicRepositories(ctx context.Context, rawQuery string, 
 	if q == "" || strings.ContainsAny(q, " \t\r\n") {
 		return []PublicRepoSearchItem{}
 	}
-	// 若查询带 quay.io/ 前缀则查 Quay，否则查 Docker Hub 官方搜索接口
+	// 若查询带非 Docker Hub / Quay 的第三方或私有仓库域名（如 ghcr.io/、lscr.io/、nas:5000/），直接返回空列表，不泄露给公网 Docker Hub
 	isQuay := strings.HasPrefix(strings.ToLower(q), "quay.io/")
 	if isQuay {
 		q = strings.TrimPrefix(q[len("quay.io/"):], "/")
 	} else {
-		q = strings.TrimPrefix(strings.TrimPrefix(q, "docker.io/"), "library/")
+		if slash := strings.IndexByte(q, '/'); slash > 0 {
+			first := q[:slash]
+			if strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost") {
+				if version.NormalizeRegistry(first) != "docker.io" {
+					return []PublicRepoSearchItem{}
+				}
+				q = q[slash+1:]
+			}
+		}
+		q = strings.TrimPrefix(q, "library/")
 	}
 	if idx := strings.LastIndex(q, ":"); idx > strings.LastIndex(q, "/") {
 		q = q[:idx]
@@ -199,28 +208,32 @@ func hasExplicitTagOrDigest(raw string) bool {
 	return colon > lastSlash
 }
 
-func normalizeMirrorHost(rawURL string) string {
+func normalizeMirrorEndpoint(rawURL string) (host, baseURL string) {
 	s := strings.TrimSpace(rawURL)
 	if s == "" {
-		return ""
+		return "", ""
 	}
 	if !strings.Contains(s, "://") {
 		s = "https://" + s
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
-		return ""
+		return "", ""
 	}
-	return strings.ToLower(u.Host)
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		scheme = "https"
+	}
+	h := strings.ToLower(u.Host)
+	return h, scheme + "://" + h
 }
 
 func (c *Client) probeTagViaMirrors(ctx context.Context, mirrorURLs []string, repo, tag string) (exists bool, notFound bool, reached bool) {
 	for _, mu := range mirrorURLs {
-		mh := normalizeMirrorHost(mu)
+		mh, base := normalizeMirrorEndpoint(mu)
 		if mh == "" {
 			continue
 		}
-		base := "https://" + mh
 		if c.BaseURLOverride != nil && c.BaseURLOverride[mh] != "" {
 			base = strings.TrimRight(c.BaseURLOverride[mh], "/")
 		}
@@ -247,11 +260,14 @@ func (c *Client) probeTagViaMirrors(ctx context.Context, mirrorURLs []string, re
 
 func (c *Client) listTagsViaMirrors(ctx context.Context, mirrorURLs []string, repo string) []TagDigestEntry {
 	for _, mu := range mirrorURLs {
-		mh := normalizeMirrorHost(mu)
+		mh, base := normalizeMirrorEndpoint(mu)
 		if mh == "" {
 			continue
 		}
-		entries, err := c.fetchOCITagsList(ctx, mh, repo, 3)
+		if c.BaseURLOverride != nil && c.BaseURLOverride[mh] != "" {
+			base = strings.TrimRight(c.BaseURLOverride[mh], "/")
+		}
+		entries, err := c.fetchOCITagsListWithBase(ctx, mh, base, repo, 3)
 		if err == nil && len(entries) > 0 {
 			return entries
 		}
@@ -272,12 +288,22 @@ func (c *Client) ResolveDefaultTag(ctx context.Context, rawImage, hostPlatform s
 	rCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
+	effectiveMirrors := mirrorURLs
+	if rawHost, _ := extractExplicitMirrorHostRepo(trimmed); rawHost != "" &&
+		rawHost != ref.Registry && rawHost != "index.docker.io" && rawHost != "registry-1.docker.io" {
+		effectiveMirrors = append([]string{"https://" + rawHost}, mirrorURLs...)
+	}
+
 	collectCandidateTags := func(anchorTag string) ([]string, string) {
 		probeRef := ref
 		if anchorTag != "" {
 			probeRef.Tag = anchorTag
 		}
-		if sr, sErr := c.SearchTagsEx(rCtx, probeRef, SearchOptions{Remote: true}); sErr == nil && sr != nil && len(sr.Items) > 0 {
+		// 给官方源分配短子超时，避免丢包超时耗尽 8s 共享上下文导致加速源兜底永不生效
+		directCtx, directCancel := context.WithTimeout(rCtx, 3*time.Second)
+		sr, sErr := c.SearchTagsEx(directCtx, probeRef, SearchOptions{Remote: true})
+		directCancel()
+		if sErr == nil && sr != nil && len(sr.Items) > 0 {
 			var tags []string
 			seen := make(map[string]bool)
 			for _, it := range sr.Items {
@@ -298,7 +324,7 @@ func (c *Client) ResolveDefaultTag(ctx context.Context, rawImage, hostPlatform s
 			}
 			return tags, best
 		}
-		if mirrorEntries := c.listTagsViaMirrors(rCtx, mirrorURLs, ref.Repository); len(mirrorEntries) > 0 {
+		if mirrorEntries := c.listTagsViaMirrors(rCtx, effectiveMirrors, ref.Repository); len(mirrorEntries) > 0 {
 			sr := buildFullModalSearchResult(mirrorEntries, probeRef, "", false, false, "", "")
 			var tags []string
 			for _, it := range sr.Items {
@@ -343,7 +369,7 @@ func (c *Client) ResolveDefaultTag(ctx context.Context, rawImage, hostPlatform s
 	latestExists := false
 	latestNotFound := false
 
-	pCtx, pCancel := context.WithTimeout(rCtx, 4*time.Second)
+	pCtx, pCancel := context.WithTimeout(rCtx, 3*time.Second)
 	mf, mfErr := c.CheckManifest(pCtx, latestRef, hostPlatform, false)
 	pCancel()
 	if mfErr == nil && mf != nil && mf.RepoDigest != "" {
@@ -352,8 +378,8 @@ func (c *Client) ResolveDefaultTag(ctx context.Context, rawImage, hostPlatform s
 		var re *RegistryError
 		if errors.As(mfErr, &re) && re.Kind == ErrNotFound {
 			latestNotFound = true
-		} else if len(mirrorURLs) > 0 {
-			ex, nf, reached := c.probeTagViaMirrors(rCtx, mirrorURLs, ref.Repository, "latest")
+		} else if len(effectiveMirrors) > 0 {
+			ex, nf, reached := c.probeTagViaMirrors(rCtx, effectiveMirrors, ref.Repository, "latest")
 			if reached {
 				latestExists = ex
 				latestNotFound = nf
@@ -425,16 +451,23 @@ func (c *Client) SearchRepositoryTags(ctx context.Context, rawImage, query strin
 		return nil, "", err
 	}
 	inc := includePre
-	sr, err := c.SearchTagsEx(ctx, ref, SearchOptions{
+	effectiveMirrors := mirrorURLs
+	if rawHost, _ := extractExplicitMirrorHostRepo(strings.TrimSpace(rawImage)); rawHost != "" &&
+		rawHost != ref.Registry && rawHost != "index.docker.io" && rawHost != "registry-1.docker.io" {
+		effectiveMirrors = append([]string{"https://" + rawHost}, mirrorURLs...)
+	}
+	directCtx, directCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	sr, err := c.SearchTagsEx(directCtx, ref, SearchOptions{
 		Query:             strings.TrimSpace(query),
 		Remote:            true,
 		IncludePrerelease: &inc,
 	})
+	directCancel()
 	if err == nil && sr != nil && len(sr.Items) > 0 {
 		return sr.Items, sr.HighestStableTag, nil
 	}
-	if len(mirrorURLs) > 0 {
-		if mirrorEntries := c.listTagsViaMirrors(ctx, mirrorURLs, ref.Repository); len(mirrorEntries) > 0 {
+	if len(effectiveMirrors) > 0 {
+		if mirrorEntries := c.listTagsViaMirrors(ctx, effectiveMirrors, ref.Repository); len(mirrorEntries) > 0 {
 			built := buildFullModalSearchResult(mirrorEntries, ref, "", includePre, false, "", "")
 			qLower := strings.ToLower(strings.TrimSpace(query))
 			if qLower == "" {
@@ -538,8 +571,7 @@ func (c *Client) InspectImageDefaults(ctx context.Context, rawImage, hostPlatfor
 		endpoints = append(endpoints, endpoint{reg: rawHost, base: c.registryAPIBase(rawHost), repo: rawRepo})
 	}
 	for _, mu := range mirrorURLs {
-		if mh := normalizeMirrorHost(mu); mh != "" {
-			base := "https://" + mh
+		if mh, base := normalizeMirrorEndpoint(mu); mh != "" {
 			if c.BaseURLOverride != nil && c.BaseURLOverride[mh] != "" {
 				base = strings.TrimRight(c.BaseURLOverride[mh], "/")
 			}
@@ -550,7 +582,9 @@ func (c *Client) InspectImageDefaults(ctx context.Context, rawImage, hostPlatfor
 
 	var cfgBlob []byte
 	for _, ep := range endpoints {
-		blob := c.fetchOCIImageConfigBlob(iCtx, ep.reg, ep.base, ep.repo, tag, hostPlatform)
+		epCtx, epCancel := context.WithTimeout(iCtx, 2500*time.Millisecond)
+		blob := c.fetchOCIImageConfigBlob(epCtx, ep.reg, ep.base, ep.repo, tag, hostPlatform)
+		epCancel()
 		if len(blob) > 0 {
 			cfgBlob = blob
 			break

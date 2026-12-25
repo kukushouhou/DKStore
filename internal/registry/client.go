@@ -57,6 +57,7 @@ type ManifestResult struct {
 	ConfigDigest   string            `json:"configDigest,omitempty"`   // 对应主机架构的镜像 Config Digest（可与本地 ImageInspect.Id 比对）
 	VersionLabel   string            `json:"versionLabel,omitempty"`   // OCI Manifest/Index annotations 中的版本号
 	Annotations    map[string]string `json:"annotations,omitempty"`    // OCI 链接相关注解（source/url/documentation/changelog）
+	HeadOnly       bool              `json:"headOnly,omitempty"`       // 仅由单容器 HEAD 摘要命中短路返回（不含 PlatformDigest/ConfigDigest/Annotations）
 }
 
 // ManifestCheckOptions 控制 CheckManifestEx 的按需请求行为（避免消耗不必要的拉取配额）。
@@ -309,16 +310,29 @@ func (c *Client) CheckManifestEx(ctx context.Context, ref version.ParsedRef, opt
 	cacheKey := fmt.Sprintf("manifest:%s:%s@%s", repoKey, tag, opts.HostPlatform)
 	localDig := NormalizeDigest(opts.LocalRepoDigest)
 	sessKey := fmt.Sprintf("%s:%s@%s|dig=%s|cfg=%t", repoKey, tag, opts.HostPlatform, localDig, opts.NeedConfig)
+	canReuseCached := func(res *ManifestResult) bool {
+		if res == nil || res.RepoDigest == "" {
+			return false
+		}
+		if opts.NeedConfig && res.ConfigDigest == "" {
+			return false
+		}
+		// HeadOnly 残缺结果仅允许在当前调用方本地摘要精确匹配 RepoDigest 时复用，严禁污染其他容器检查
+		if res.HeadOnly && (localDig == "" || res.RepoDigest != localDig) {
+			return false
+		}
+		return true
+	}
 	sess := getCheckSession(ctx)
 	if sess != nil {
-		if cached, ok := sess.getManifest(sessKey); ok && cached.RepoDigest != "" && (!opts.NeedConfig || cached.ConfigDigest != "") {
+		if cached, ok := sess.getManifest(sessKey); ok && canReuseCached(cached) {
 			return cached, nil
 		}
 	}
 	if !opts.BypassCache {
 		if b, ok := c.getCache(ctx, cacheKey); ok {
 			var res ManifestResult
-			if json.Unmarshal(b, &res) == nil && res.RepoDigest != "" && (!opts.NeedConfig || res.ConfigDigest != "") {
+			if json.Unmarshal(b, &res) == nil && canReuseCached(&res) {
 				if sess != nil {
 					sess.putManifest(sessKey, &res)
 				}
@@ -349,10 +363,12 @@ func (c *Client) fetchManifestRemote(
 	tag, repoKey, cacheKey, localDig string,
 	opts ManifestCheckOptions,
 ) (*ManifestResult, error) {
+	ociReg, ociRepo := c.ociEndpointForRef(ctx, ref)
 	var hubFallback *ManifestResult
 
-	// 1. Docker Hub 镜像优先走网页端 Tags 接口（0 拉取配额）
-	if ref.Registry == "docker.io" && !strings.HasPrefix(tag, "sha256:") {
+	// 1. 仅当实际请求端点仍是官方 docker.io 时走网页端 Tags 接口（0 拉取配额）；
+	// 若镜像配置了第三方加速站域名/凭证（ociReg != "docker.io"），直接走加速站 OCI v2，避免先连被阻断的 hub.docker.com 卡死。
+	if ociReg == "docker.io" && !strings.HasPrefix(tag, "sha256:") {
 		if fbRes, fbErr := c.fetchDockerHubTagManifest(ctx, ref.Repository, tag, opts.HostPlatform); fbErr == nil && fbRes.RepoDigest != "" {
 			hubFallback = fbRes
 			sameAsLocal := localDig != "" && (fbRes.RepoDigest == localDig || (fbRes.PlatformDigest != "" && fbRes.PlatformDigest == localDig))
@@ -365,7 +381,6 @@ func (c *Client) fetchManifestRemote(
 		}
 	}
 
-	ociReg, ociRepo := c.ociEndpointForRef(ctx, ref)
 	baseURL := c.registryAPIBase(ociReg)
 	manifestURL := fmt.Sprintf("%s/v2/%s/manifests/%s", baseURL, ociRepo, url.PathEscape(tag))
 
@@ -375,7 +390,7 @@ func (c *Client) fetchManifestRemote(
 		if hErr == nil {
 			headDig := NormalizeDigest(hResp.Header.Get("Docker-Content-Digest"))
 			if headDig != "" && headDig == localDig {
-				res := &ManifestResult{RepoDigest: headDig}
+				res := &ManifestResult{RepoDigest: headDig, HeadOnly: true}
 				if b, mErr := json.Marshal(res); mErr == nil {
 					c.putCache(ctx, cacheKey, b, 30*time.Minute)
 				}
@@ -401,7 +416,7 @@ func (c *Client) fetchManifestRemote(
 			}
 			return hubFallback, nil
 		}
-		if ref.Registry == "docker.io" && !strings.HasPrefix(tag, "sha256:") {
+		if ociReg == "docker.io" && !strings.HasPrefix(tag, "sha256:") {
 			if fbRes, fbErr := c.fetchDockerHubTagManifest(ctx, ref.Repository, tag, opts.HostPlatform); fbErr == nil && fbRes.RepoDigest != "" {
 				if b, mErr := json.Marshal(fbRes); mErr == nil {
 					c.putCache(ctx, cacheKey, b, 30*time.Minute)
@@ -541,7 +556,11 @@ func extractExplicitMirrorHostRepo(raw string) (host, repo string) {
 	if colon > lastSlash {
 		rest = rest[:colon]
 	}
-	if !strings.Contains(rest, "/") && strings.Contains(strings.ToLower(first), "docker") {
+	rest = strings.ToLower(strings.Trim(rest, "/"))
+	if rest == "" {
+		return "", ""
+	}
+	if !strings.Contains(rest, "/") && (version.NormalizeRegistry(first) == "docker.io" || strings.Contains(strings.ToLower(first), "docker")) {
 		rest = "library/" + rest
 	}
 	return strings.ToLower(first), rest
@@ -713,7 +732,7 @@ func (c *Client) FetchRecentTags(ctx context.Context, ref version.ParsedRef, max
 			fErr    error
 		)
 		ociReg, ociRepo := c.ociEndpointForRef(fCtx, ref)
-		if ref.Registry == "docker.io" {
+		if ociReg == "docker.io" {
 			entries, fErr = c.fetchDockerHubTags(fCtx, ref.Repository, maxPages)
 			if fErr != nil && c.CredentialForRef(fCtx, ref) != nil {
 				if ociEntries, ociErr := c.fetchOCITagsList(fCtx, ociReg, ociRepo, 5); ociErr == nil {
@@ -856,7 +875,8 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 			}
 		}
 	}
-	if err != nil && (!opts.Remote || q == "" || ref.Registry != "docker.io") {
+	ociRegSearch, _ := c.ociEndpointForRef(ctx, ref)
+	if err != nil && (!opts.Remote || q == "" || ociRegSearch != "docker.io") {
 		return nil, err
 	}
 
@@ -864,7 +884,7 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 	curTag := version.ParseTag(ref.Tag)
 	scopePrefix := computeServiceScopePrefix(ref)
 
-	if ref.Registry == "docker.io" {
+	if ociRegSearch == "docker.io" {
 		if q != "" && !opts.All {
 			hubQKey := fmt.Sprintf("hub_q:%s:%s:%d", ref.Repository, qLower, 100)
 			if opts.Remote {
@@ -1047,7 +1067,7 @@ func (c *Client) fetchFullTagsForModal(ctx context.Context, ref version.ParsedRe
 			fErr    error
 		)
 		ociReg, ociRepo := c.ociEndpointForRef(fCtx, ref)
-		if ref.Registry == "docker.io" {
+		if ociReg == "docker.io" {
 			entries, fErr = c.fetchDockerHubAllTags(fCtx, ref.Repository, maxModalHubPages)
 			if fErr != nil && c.CredentialForRef(fCtx, ref) != nil {
 				if ociEntries, ociErr := c.fetchOCITagsList(fCtx, ociReg, ociRepo, maxModalOCIPages); ociErr == nil {
@@ -1255,22 +1275,17 @@ func computeModalCandidates(
 	case pRef.Scheme != version.SchemeUnknown && pRef.Precision >= 2:
 		baseTag = ref.Tag
 	}
-	if baseTag == "" && ref.Tag != "" {
-		for _, e := range rawPool {
-			if e.Name == ref.Tag && e.RepoDigest != "" {
-				if alias := resolveAliasFromCandidates(e.Name, digestGroup[e.RepoDigest]); alias != "" {
-					if pa := version.ParseTag(alias); pa.Scheme != version.SchemeUnknown && pa.Precision >= 2 {
-						baseTag = alias
-					}
-				}
-				break
+	normLocal := NormalizeDigest(localDigest)
+	if baseTag == "" && normLocal != "" {
+		if alias := version.SelectBestDisplayTag(ref.Tag, digestGroup[normLocal]); alias != "" {
+			if pa := version.ParseTag(alias); pa.Scheme != version.SchemeUnknown && pa.Precision >= 2 {
+				baseTag = alias
 			}
 		}
 	}
 	if baseTag == "" {
 		return nil
 	}
-	normLocal := NormalizeDigest(localDigest)
 	names := make([]string, 0, len(cleanPool))
 	for _, e := range cleanPool {
 		if e.Name == "" {
@@ -1789,10 +1804,18 @@ func pickScopedHighestTag(cleaned []TagDigestEntry, raw []TagDigestEntry, ref ve
 				if cmp > 0 || (cmp == 0 && pt.Precision > best.Precision) {
 					better = true
 				} else if cmp == 0 && pt.Precision == best.Precision {
-					if pt.Variant == curParsed.Variant && best.Variant != curParsed.Variant {
-						better = true
-					} else if !version.HasFlavorVersionPin(pt.Variant) && version.HasFlavorVersionPin(best.Variant) {
-						better = true
+					ptVarMatch := pt.Variant == curParsed.Variant
+					bestVarMatch := best.Variant == curParsed.Variant
+					if ptVarMatch != bestVarMatch {
+						better = ptVarMatch
+					} else {
+						ptPinned := version.HasFlavorVersionPin(pt.Variant)
+						bestPinned := version.HasFlavorVersionPin(best.Variant)
+						if ptPinned != bestPinned {
+							better = !ptPinned
+						} else if pt.Raw > best.Raw {
+							better = true
+						}
 					}
 				}
 			}
@@ -1824,12 +1847,29 @@ func pickScopedHighestTag(cleaned []TagDigestEntry, raw []TagDigestEntry, ref ve
 			return h
 		}
 	}
-	// 非语义版本仓库（如 gcli2api:master-ecc207f）不返回按字母排第一的无关标签作为“最高版”，避免误触发跳过提醒
+	// 非语义版本仓库（如 gcli2api:master-ecc207f）不返回按字母排第一的无关标签作为“最高版”；
+	// 仅当 ref.Tag 在远端实际存在（或未获取到 raw 列表）时才回退返回 ref.Tag，避免返回已 404 的 latest。
 	if ref.Tag != "" {
-		return ref.Tag
+		if len(raw) == 0 {
+			return ref.Tag
+		}
+		for _, e := range raw {
+			if strings.EqualFold(strings.TrimSpace(e.Name), strings.TrimSpace(ref.Tag)) {
+				return e.Name
+			}
+		}
 	}
-	if len(cleaned) > 0 {
-		return cleaned[0].Name
+	if !includePrerelease {
+		for _, e := range raw {
+			n := strings.TrimSpace(e.Name)
+			if n != "" && !version.IsPrereleaseAny(n) {
+				return n
+			}
+		}
+		return ""
+	}
+	if len(raw) > 0 {
+		return strings.TrimSpace(raw[0].Name)
 	}
 	return ""
 }
@@ -2623,10 +2663,17 @@ func (c *Client) fetchCachedHubSingleTagEntry(ctx context.Context, repository, t
 }
 
 func (c *Client) fetchOCITagsList(ctx context.Context, reg, repo string, maxPages int) ([]TagDigestEntry, error) {
+	return c.fetchOCITagsListWithBase(ctx, reg, c.registryAPIBase(reg), repo, maxPages)
+}
+
+func (c *Client) fetchOCITagsListWithBase(ctx context.Context, reg, base, repo string, maxPages int) ([]TagDigestEntry, error) {
 	if maxPages <= 0 {
 		maxPages = 1
 	}
-	base := c.registryAPIBase(reg)
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base == "" {
+		base = c.registryAPIBase(reg)
+	}
 	nextURL := fmt.Sprintf("%s/v2/%s/tags/list?n=1000", base, repo)
 	var out []TagDigestEntry
 	seen := make(map[string]bool)
@@ -2988,6 +3035,7 @@ func (c *Client) isGitHubUpstreamNotFound(ctx context.Context, regLower, reposit
 	if regLower == "ghcr.io" {
 		pkgSub := strings.Join(parts[1:], "/")
 		addURL(fmt.Sprintf("%s/users/%s/packages/container/package/%s", ghBase, url.PathEscape(parts[0]), url.PathEscape(pkgSub)))
+		addURL(fmt.Sprintf("%s/orgs/%s/packages/container/package/%s", ghBase, url.PathEscape(parts[0]), url.PathEscape(pkgSub)))
 	}
 	if len(urls) == 0 {
 		return false
@@ -3002,17 +3050,23 @@ func (c *Client) isGitHubUpstreamNotFound(ctx context.Context, regLower, reposit
 
 	val, _ := c.flight.doCtx(ctx, "up404:"+cacheKey, func(fCtx context.Context) (any, error) {
 		allProbedOK := true
+		allNotFound := len(urls) > 0
 		for _, target := range urls {
 			nf, reached := c.probeURLNotFound(fCtx, target)
-			if nf {
-				c.putCache(fCtx, cacheKey, []byte("1"), 30*time.Minute)
-				return true, nil
-			}
 			if !reached {
 				allProbedOK = false
+				allNotFound = false
+				continue
+			}
+			if !nf {
+				allNotFound = false
 			}
 		}
 		if allProbedOK {
+			if allNotFound {
+				c.putCache(fCtx, cacheKey, []byte("1"), 30*time.Minute)
+				return true, nil
+			}
 			c.putCache(fCtx, cacheKey, []byte("0"), 30*time.Minute)
 		}
 		return false, nil
@@ -3264,7 +3318,8 @@ func (c *Client) lookupCachedManifestTagsByConfig(ctx context.Context, reg, repo
 		return nil
 	}
 	prefix := fmt.Sprintf("manifest:%s/%s:", reg, repo)
-	rows, err := c.st.DB.QueryContext(ctx, `SELECT k, v FROM registry_cache WHERE k LIKE ? AND expires_at > ?`, prefix+"%", time.Now().Unix())
+	escapedPrefix := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)
+	rows, err := c.st.DB.QueryContext(ctx, `SELECT k, v FROM registry_cache WHERE k LIKE ? ESCAPE '\' AND expires_at > ?`, escapedPrefix+"%", time.Now().Unix())
 	if err != nil {
 		return nil
 	}
@@ -3274,7 +3329,7 @@ func (c *Client) lookupCachedManifestTagsByConfig(ctx context.Context, reg, repo
 	for rows.Next() {
 		var k string
 		var v []byte
-		if rows.Scan(&k, &v) != nil {
+		if rows.Scan(&k, &v) != nil || !strings.HasPrefix(k, prefix) {
 			continue
 		}
 		var mr ManifestResult
@@ -3327,47 +3382,103 @@ func (c *Client) SaveCredential(ctx context.Context, in Creds) error {
 		return err
 	}
 	secID := credentialSecretID(scope)
-	if _, err := c.st.DB.ExecContext(ctx, `
+	tx, err := c.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO secret(id, nonce, cipher) VALUES (?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce, cipher=excluded.cipher`,
 		secID, nonce, sealed); err != nil {
 		return err
 	}
-	_, err = c.st.DB.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO registry_credential(registry, username, secret_ref) VALUES (?, ?, ?)
 		ON CONFLICT(registry) DO UPDATE SET username=excluded.username, secret_ref=excluded.secret_ref`,
-		scope, user, secID)
-	if err == nil {
-		if orig := NormalizeCredentialScope(in.OriginalRegistry); orig != "" && orig != scope {
-			_ = c.DeleteCredential(ctx, orig)
-		}
-		regHost, _ := SplitCredentialScope(scope)
-		c.clearCachedTokens(regHost)
-		c.clearRegistryUpstream404Cache(ctx, regHost)
+		scope, user, secID); err != nil {
+		return err
 	}
-	return err
+	origRaw := strings.ToLower(strings.TrimSpace(in.OriginalRegistry))
+	origNorm := NormalizeCredentialScope(in.OriginalRegistry)
+	for _, oldScope := range []string{origNorm, origRaw} {
+		if oldScope == "" || oldScope == scope {
+			continue
+		}
+		var oldSecRef string
+		_ = tx.QueryRowContext(ctx, `SELECT secret_ref FROM registry_credential WHERE registry=?`, oldScope).Scan(&oldSecRef)
+		if oldSecRef != "" && oldSecRef != secID {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, oldSecRef); err != nil {
+				return err
+			}
+		}
+		if oldSecID := credentialSecretID(oldScope); oldSecID != secID {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, oldSecID); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM registry_credential WHERE registry=?`, oldScope); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	regHost, _ := SplitCredentialScope(scope)
+	c.clearCachedTokens(regHost)
+	c.clearRegistryUpstream404Cache(ctx, regHost)
+	if origNorm != "" && origNorm != scope {
+		if oldHost, _ := SplitCredentialScope(origNorm); oldHost != "" && oldHost != regHost {
+			c.clearCachedTokens(oldHost)
+			c.clearRegistryUpstream404Cache(ctx, oldHost)
+		}
+	}
+	return nil
 }
 
 // DeleteCredential 删除私有仓库凭证。
 func (c *Client) DeleteCredential(ctx context.Context, reg string) error {
 	scope := NormalizeCredentialScope(reg)
 	raw := strings.ToLower(strings.TrimSpace(reg))
-	var secRef string
-	_ = c.st.DB.QueryRowContext(ctx, `SELECT secret_ref FROM registry_credential WHERE registry=?`, scope).Scan(&secRef)
-	if secRef == "" && raw != "" && raw != scope {
-		_ = c.st.DB.QueryRowContext(ctx, `SELECT secret_ref FROM registry_credential WHERE registry=?`, raw).Scan(&secRef)
+	tx, err := c.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	if secRef != "" {
-		_, _ = c.st.DB.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, secRef)
+	defer func() { _ = tx.Rollback() }()
+
+	var secRefs []string
+	for _, k := range []string{scope, raw} {
+		if k == "" {
+			continue
+		}
+		var ref string
+		if tx.QueryRowContext(ctx, `SELECT secret_ref FROM registry_credential WHERE registry=?`, k).Scan(&ref) == nil && ref != "" {
+			secRefs = append(secRefs, ref)
+		}
 	}
-	_, _ = c.st.DB.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, credentialSecretID(scope))
-	_, err := c.st.DB.ExecContext(ctx, `DELETE FROM registry_credential WHERE registry=? OR registry=?`, scope, raw)
+	for _, ref := range secRefs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, ref); err != nil {
+			return err
+		}
+	}
+	if scope != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM secret WHERE id=?`, credentialSecretID(scope)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM registry_credential WHERE registry=? OR registry=?`, scope, raw); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	regHost, _ := SplitCredentialScope(scope)
 	if regHost != "" {
 		c.clearCachedTokens(regHost)
 		c.clearRegistryUpstream404Cache(ctx, regHost)
 	}
-	return err
+	return nil
 }
 
 func (c *Client) getCredential(ctx context.Context, reg string) (*Creds, error) {

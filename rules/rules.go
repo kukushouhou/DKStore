@@ -439,40 +439,56 @@ func isInheritedBaseLabelURL(rawURL, repoLower string) bool {
 	if err != nil {
 		return false
 	}
-	hp := strings.ToLower(u.Hostname() + u.Path)
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return false
+	}
+	p := strings.ToLower(u.Path)
 
 	type baseRule struct {
-		urlSubstr string
-		ownRepos  []string
+		domain     string
+		pathPrefix string // 若非空，要求路径以此前缀开头（仅精确匹配该域名而非子域）
+		ownRepos   []string
 	}
 	rules := []baseRule{
-		{"alpinelinux.org", []string{"library/alpine", "alpine"}},
-		{"github.com/alpinelinux/", []string{"library/alpine", "alpine"}},
-		{"debian.org", []string{"library/debian", "debian"}},
-		{"github.com/debuerreotype/", []string{"library/debian", "debian"}},
-		{"ubuntu.com", []string{"library/ubuntu", "ubuntu"}},
-		{"launchpad.net/ubuntu", []string{"library/ubuntu", "ubuntu"}},
-		{"launchpad.net/cloud-images", []string{"library/ubuntu", "ubuntu"}},
-		{"centos.org", []string{"library/centos", "centos"}},
-		{"rockylinux.org", []string{"library/rockylinux", "rockylinux"}},
-		{"almalinux.org", []string{"library/almalinux", "almalinux"}},
-		{"fedoraproject.org", []string{"library/fedora", "fedora"}},
-		{"busybox.net", []string{"library/busybox", "busybox"}},
-		{"python.org", []string{"library/python", "python"}},
-		{"nodejs.org", []string{"library/node", "node"}},
-		{"github.com/nodejs/docker-node", []string{"library/node", "node"}},
-		{"golang.org", []string{"library/golang", "golang"}},
-		{"go.dev", []string{"library/golang", "golang"}},
-		{"adoptium.net", []string{"library/eclipse-temurin", "library/openjdk"}},
-		{"github.com/adoptium/", []string{"library/eclipse-temurin", "library/openjdk"}},
-		{"github.com/docker-library/", []string{"library/"}},
-		{"hub.docker.com/_/", []string{"library/"}},
-		{"buildpacks.io", []string{"buildpacks", "paketo"}},
-		{"paketo.io", []string{"paketo"}},
+		{"alpinelinux.org", "", []string{"library/alpine", "alpine"}},
+		{"github.com", "/alpinelinux/", []string{"library/alpine", "alpine"}},
+		{"debian.org", "", []string{"library/debian", "debian"}},
+		{"github.com", "/debuerreotype/", []string{"library/debian", "debian"}},
+		{"ubuntu.com", "", []string{"library/ubuntu", "ubuntu"}},
+		{"launchpad.net", "/ubuntu", []string{"library/ubuntu", "ubuntu"}},
+		{"launchpad.net", "/cloud-images", []string{"library/ubuntu", "ubuntu"}},
+		{"centos.org", "", []string{"library/centos", "centos"}},
+		{"rockylinux.org", "", []string{"library/rockylinux", "rockylinux"}},
+		{"almalinux.org", "", []string{"library/almalinux", "almalinux"}},
+		{"fedoraproject.org", "", []string{"library/fedora", "fedora"}},
+		{"busybox.net", "", []string{"library/busybox", "busybox"}},
+		{"python.org", "", []string{"library/python", "python"}},
+		{"nodejs.org", "", []string{"library/node", "node"}},
+		{"github.com", "/nodejs/docker-node", []string{"library/node", "node"}},
+		{"golang.org", "", []string{"library/golang", "golang"}},
+		{"go.dev", "", []string{"library/golang", "golang"}},
+		{"adoptium.net", "", []string{"library/eclipse-temurin", "library/openjdk"}},
+		{"github.com", "/adoptium/", []string{"library/eclipse-temurin", "library/openjdk"}},
+		{"github.com", "/docker-library/", []string{"library/"}},
+		{"hub.docker.com", "/_/", []string{"library/"}},
+		{"buildpacks.io", "", []string{"buildpacks", "paketo"}},
+		{"paketo.io", "", []string{"paketo"}},
 	}
 	for _, br := range rules {
-		if !strings.Contains(hp, br.urlSubstr) {
-			continue
+		if br.pathPrefix != "" {
+			if host != br.domain || !strings.HasPrefix(p, br.pathPrefix) {
+				continue
+			}
+		} else {
+			// 对 go.dev 精确匹配主域（www.go.dev / go.dev），避免误伤 pkg.go.dev 等 Go 生态项目文档页
+			if br.domain == "go.dev" {
+				if host != "go.dev" && host != "www.go.dev" {
+					continue
+				}
+			} else if host != br.domain && !strings.HasSuffix(host, "."+br.domain) {
+				continue
+			}
 		}
 		matchedOwn := false
 		for _, own := range br.ownRepos {

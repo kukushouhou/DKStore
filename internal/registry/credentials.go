@@ -132,7 +132,7 @@ func NormalizeCredentialScope(raw string) string {
 					break
 				}
 			}
-			isHostWithPort := (strings.Contains(hostPart, ".") || strings.EqualFold(hostPart, "localhost")) && allDigits
+			isHostWithPort := (hadHTTPPrefix || strings.Contains(hostPart, ".") || strings.EqualFold(hostPart, "localhost")) && allDigits
 			if !isHostWithPort && !strings.Contains(hostPart, ".") && !strings.EqualFold(hostPart, "localhost") && hostPart != "" {
 				return "docker.io/library/" + strings.ToLower(hostPart)
 			}
@@ -446,9 +446,11 @@ func (c *Client) TestCredential(ctx context.Context, in Creds, sampleImage strin
 		actualHost, actualRepo := SplitActualRegistryAndRepo(sampleImage)
 		if pr, err := version.ParseImageRef(sampleImage); err == nil && actualHost == regHost && actualRepo != "" {
 			probeRepo = actualRepo
-			probeRef = pr.Tag
-			if pr.Digest != "" {
-				probeRef = pr.Digest
+			if hasExplicitTagOrDigest(sampleImage) {
+				probeRef = pr.Tag
+				if pr.Digest != "" {
+					probeRef = pr.Digest
+				}
 			}
 		}
 	}
@@ -462,6 +464,18 @@ func (c *Client) TestCredential(ctx context.Context, in Creds, sampleImage strin
 		status, err := c.probeWithExplicitCred(tCtx, regHost, targetURL, http.MethodHead, manifestProbeAccept, cand, "")
 		if err != nil {
 			return err
+		}
+		if status == http.StatusNotFound {
+			// 无该具体标签时回退探测 /tags/list?n=1，避免无 :latest 的私有仓库将 404 误判为认证失败
+			tagsURL := fmt.Sprintf("%s/v2/%s/tags/list?n=1", base, probeRepo)
+			tStatus, tErr := c.probeWithExplicitCred(tCtx, regHost, tagsURL, http.MethodGet, "application/json", cand, "")
+			if tErr != nil {
+				return tErr
+			}
+			if tStatus >= 200 && tStatus < 300 {
+				return nil
+			}
+			return classifyHTTPStatus(regHost, tStatus)
 		}
 		if status < 200 || status >= 300 {
 			return classifyHTTPStatus(regHost, status)
@@ -529,10 +543,15 @@ func (c *Client) probeWithExplicitCred(
 		return 0, err
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
-		// 若匿名访问 /v2/ 直接返回 200（如部分无需登录即可读 /v2/ 的仓库），但用户正在实测账号密码，尝试看是否能通过 Basic Auth 访问 /v2/ 校验凭据
-		if resp.StatusCode == http.StatusOK && strings.HasSuffix(targetURL, "/v2/") && cred != nil && cred.Username != "" {
-			if rBasic, bErr := send("", cred); bErr == nil {
-				return rBasic.StatusCode, nil
+		// 若匿名访问公开镜像/接口直接返回 200，仍需复核 /v2/ 校验用户输入的账号密码，避免公开仓库放行错误密码
+		if resp.StatusCode == http.StatusOK && cred != nil && cred.Username != "" {
+			if strings.HasSuffix(targetURL, "/v2/") {
+				if rBasic, bErr := send("", cred); bErr == nil {
+					return rBasic.StatusCode, nil
+				}
+			} else if idx := strings.Index(targetURL, "/v2/"); idx > 0 {
+				v2URL := targetURL[:idx+4]
+				return c.probeWithExplicitCred(ctx, regHost, v2URL, http.MethodGet, "application/json", cred, fallbackBearerScope)
 			}
 		}
 		return resp.StatusCode, nil
@@ -549,8 +568,8 @@ func (c *Client) probeWithExplicitCred(
 	if !strings.HasPrefix(strings.ToLower(www), "bearer ") {
 		return resp.StatusCode, nil
 	}
-	if fallbackBearerScope != "" && !strings.Contains(strings.ToLower(www), "scope=") {
-		www = www + fmt.Sprintf(`,scope="%s"`, fallbackBearerScope)
+	if fallbackBearerScope != "" {
+		www = ensureOrReplacePlaceholderBearerScope(www, fallbackBearerScope)
 	}
 	tok, _, tokErr := c.acquireBearerTokenForTarget(ctx, targetURL, www, cred)
 	if tokErr != nil || tok == "" {
@@ -578,6 +597,50 @@ func (c *Client) probeWithExplicitCred(
 		return 0, err2
 	}
 	return resp2.StatusCode, nil
+}
+
+// ensureOrReplacePlaceholderBearerScope 在 WWW-Authenticate 缺失 scope 或仅带占位 scope（如 scope="" / scope="repository::pull" / scope="repository:user/image:pull"）时替换为目标命名空间 scope。
+func ensureOrReplacePlaceholderBearerScope(www, fallbackScope string) string {
+	if fallbackScope == "" {
+		return www
+	}
+	lower := strings.ToLower(www)
+	idx := strings.Index(lower, "scope=")
+	if idx < 0 {
+		return www + fmt.Sprintf(`,scope="%s"`, fallbackScope)
+	}
+	valStart := idx + len("scope=")
+	if valStart >= len(www) {
+		return www[:idx] + fmt.Sprintf(`scope="%s"`, fallbackScope)
+	}
+	var valEnd int
+	var curVal string
+	if www[valStart] == '"' {
+		relEnd := strings.IndexByte(www[valStart+1:], '"')
+		if relEnd < 0 {
+			return www
+		}
+		curVal = www[valStart+1 : valStart+1+relEnd]
+		valEnd = valStart + 1 + relEnd + 1
+	} else {
+		relEnd := strings.IndexByte(www[valStart:], ',')
+		if relEnd < 0 {
+			curVal = strings.TrimSpace(www[valStart:])
+			valEnd = len(www)
+		} else {
+			curVal = strings.TrimSpace(www[valStart : valStart+relEnd])
+			valEnd = valStart + relEnd
+		}
+	}
+	lowVal := strings.ToLower(strings.TrimSpace(curVal))
+	isPlaceholder := lowVal == "" ||
+		lowVal == "repository::pull" ||
+		lowVal == "repository:user/image:pull" ||
+		strings.Contains(lowVal, "repository:user/image:")
+	if !isPlaceholder {
+		return www
+	}
+	return www[:idx] + fmt.Sprintf(`scope="%s"`, fallbackScope) + www[valEnd:]
 }
 
 // CheckImagesAuth 并发探测一组即将安装/更新的镜像是否存在因未配凭证或凭证无权限导致的 401/403 拦截。
@@ -639,7 +702,10 @@ func (c *Client) CheckImagesAuth(ctx context.Context, images []string, skipIfCac
 			_, _, reqErr := c.doRegistryRequest(pCtx, actualHost, actualRepo, http.MethodHead, targetURL, manifestProbeAccept)
 			var re *RegistryError
 			if errors.As(reqErr, &re) && re.Kind == ErrAuthRequired {
-				item.AuthRequired = true
+				// Docker Hub library/* 全为公开官方镜像，匿名返回 401 属于拼写错误/镜像不存在而非需要登录凭据
+				if !(actualHost == "docker.io" && strings.HasPrefix(actualRepo, "library/") && !item.HasSavedCred) {
+					item.AuthRequired = true
+				}
 			}
 			results[idx] = item
 		}(i, img)
