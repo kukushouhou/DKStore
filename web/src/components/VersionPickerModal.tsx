@@ -283,6 +283,7 @@ export default function VersionPickerModal(props: VersionPickerModalProps) {
     activeTabState.key === bodyKey ? activeTabState.tab : defaultTab
 
   const handleClose = () => {
+    setActiveTabState({ key: '', tab: defaultTab })
     if (ignoreDirtyRef.current) {
       ignoreDirtyRef.current = false
       void qc.invalidateQueries({ queryKey: ['overview'], refetchType: 'all' })
@@ -472,6 +473,9 @@ function VersionPickerModalBody({
     | { kind: 'version' }
     | {
         kind: 'yaml'
+        title?: string
+        description?: string
+        partial?: boolean
         opts?: {
           confirmRemoveServices?: boolean
           deleteRemovedImages?: boolean
@@ -740,10 +744,13 @@ function VersionPickerModalBody({
       nextDir = `${root || '/volume1/docker'}/${entity}`
       setMigratedComposeDir(nextDir)
     }
+    const origGenYaml = buildComposeYamlFromConfig(entity, origCmdCfg ?? cmdCfg, {
+      externalVolumes: existingVolSet,
+    })
     const genYaml = buildComposeYamlFromConfig(entity, cmdCfg, {
       externalVolumes: existingVolSet,
     })
-    setOrigYaml(genYaml)
+    setOrigYaml(origGenYaml)
     setYamlText(genYaml)
     setOrigEnvText('')
     setEnvText('')
@@ -947,15 +954,42 @@ function VersionPickerModalBody({
     }
   }
 
+  const selectedTagItem = useMemo(
+    () => allTags.find((item) => item.tag === selectedTag),
+    [allTags, selectedTag],
+  )
+  const selectedDisplayVer = useMemo(() => {
+    if (!selectedTag) return t.home.newImageDetected
+    if (selectedTagItem?.aliasOf) {
+      return `${selectedTagItem.tag} (${selectedTagItem.aliasOf})`
+    }
+    if (!selectedTagItem && selectedTag === defaultTrackTag) {
+      const candidateVer = service.targetVersion || service.currentVersion || ''
+      if (candidateVer.startsWith(`${selectedTag} (`)) {
+        return candidateVer
+      }
+    }
+    return selectedTag
+  }, [
+    defaultTrackTag,
+    selectedTag,
+    selectedTagItem,
+    service.currentVersion,
+    service.targetVersion,
+    t.home.newImageDetected,
+  ])
   const isSelectedPrerelease = useMemo(
     () =>
       Boolean(
-        allTags.find((i) => i.tag === selectedTag)?.prerelease || isPrereleaseTagStr(selectedTag),
+        selectedTagItem?.prerelease || isPrereleaseTagStr(selectedTag),
       ),
-    [allTags, selectedTag],
+    [selectedTag, selectedTagItem?.prerelease],
   )
   const isLatest = checkIsAtOrAboveLatest(selectedTag, highestTag, allTags)
-  const numericSegs = useMemo(() => parseNumericSegs(selectedTag), [selectedTag])
+  const numericSegs = useMemo(
+    () => parseNumericSegs(selectedDisplayVer),
+    [selectedDisplayVer],
+  )
   const safeLockDepth = Math.min(Math.max(1, lockDepth), Math.max(1, numericSegs.length - 1))
   const lockedPrefix = numericSegs.length >= 2 ? numericSegs.slice(0, safeLockDepth).join('.') : ''
   const effectivePolicy: ReminderPolicyMode =
@@ -1145,8 +1179,6 @@ function VersionPickerModalBody({
     startAfter?: boolean
   }) => {
     if (!app) return
-    const policyPrefixVal = effectivePolicy === 'prefix' ? lockedPrefix : undefined
-    const skipTargetVal = effectiveSkipTargetTag
     const shouldSendEnv =
       migratedToCompose ||
       envText !== origEnvText ||
@@ -1162,9 +1194,6 @@ function VersionPickerModalBody({
       envPath: shouldSendEnv ? finalEnvPath : undefined,
       envContent: shouldSendEnv ? envText : undefined,
       serviceKey: service.key,
-      policyMode: effectivePolicy,
-      policyPrefix: policyPrefixVal,
-      skipTargetTag: skipTargetVal,
       confirmRemoveServices: opts?.confirmRemoveServices,
       deleteRemovedImages: opts?.deleteRemovedImages,
       deleteRemovedFileIds: opts?.deleteRemovedFileIds,
@@ -1215,9 +1244,40 @@ function VersionPickerModalBody({
         }
       }
     }
-    if (isSvcStopped) {
+    const removedSet = new Set(overwriteRisks.missingServices)
+    const isMultiSvcProject = !migratedToCompose && Boolean(app && app.services.length > 1)
+    const keptServices = isMultiSvcProject
+      ? app!.services.filter((s) => !removedSet.has(s.name))
+      : [service]
+    const keptStoppedSvcs = isMultiSvcProject
+      ? keptServices.filter(
+          (s) => Boolean(s.state) && s.state.trim().toLowerCase() !== 'running',
+        )
+      : isSvcStopped
+        ? [service]
+        : []
+    if (keptStoppedSvcs.length > 0) {
       setSubmittingConfig(false)
-      setStoppedPending({ kind: 'yaml', opts })
+      if (isMultiSvcProject) {
+        const allStopped = keptStoppedSvcs.length === keptServices.length
+        const projTitle = app?.projectName || app?.name || appName
+        const names = keptStoppedSvcs.map((s) => s.name).join(locale === 'zh-CN' ? '、' : ', ')
+        setStoppedPending({
+          kind: 'yaml',
+          opts,
+          title: allStopped
+            ? t.lifecycle.stoppedProjectAllTitle
+            : t.lifecycle.stoppedProjectPartTitle,
+          description: allStopped
+            ? t.lifecycle.stoppedProjectAllDesc.replace('{name}', projTitle)
+            : t.lifecycle.stoppedProjectPartDesc
+                .replace('{name}', projTitle)
+                .replace('{names}', names),
+          partial: !allStopped,
+        })
+      } else {
+        setStoppedPending({ kind: 'yaml', opts })
+      }
       return
     }
     try {
@@ -1348,24 +1408,17 @@ function VersionPickerModalBody({
     }
 
     const explicitCmdImg = cmdCfg.image.trim()
-    const targetImg = explicitCmdImg || origCmdCfg?.image || service.imageRef
-    const targetTagVal = explicitCmdImg
-      ? targetImg.includes('@')
-        ? ''
-        : extractTagFromRef(targetImg)
-      : targetImg.includes('@')
-        ? ''
-        : extractTagFromRef(targetImg) || selectedTag
-    const policyPrefixVal = effectivePolicy === 'prefix' ? lockedPrefix : undefined
-    const skipTargetVal = effectiveSkipTargetTag
+    if (!explicitCmdImg) {
+      message.warning(t.versionPicker.cmdImageRequired)
+      return
+    }
+    const targetImg = explicitCmdImg
+    const targetTagVal = targetImg.includes('@') ? '' : extractTagFromRef(targetImg)
 
     const basePayload: Omit<UpdateServiceConfigPayload, 'startAfter'> = {
       serviceKey: service.key,
       targetTag: targetTagVal,
       targetImageRef: targetImg,
-      policyMode: effectivePolicy,
-      policyPrefix: policyPrefixVal,
-      skipTargetTag: skipTargetVal,
       env: cleanedEnv,
       ports: cleanedPorts,
       volumes: cleanedVolumes,
@@ -1411,30 +1464,6 @@ function VersionPickerModalBody({
   const shortRepo = extractShortRepo(service.imageRef)
   const curVer = service.currentVersion || t.home.unknownCurrent
   const effectiveIconUrl = iconUrl || app?.iconUrl || service.iconUrl
-  const selectedTagItem = useMemo(
-    () => allTags.find((item) => item.tag === selectedTag),
-    [allTags, selectedTag],
-  )
-  const selectedDisplayVer = useMemo(() => {
-    if (!selectedTag) return t.home.newImageDetected
-    if (selectedTagItem?.aliasOf) {
-      return `${selectedTagItem.tag} (${selectedTagItem.aliasOf})`
-    }
-    if (!selectedTagItem && selectedTag === defaultTrackTag) {
-      const candidateVer = service.targetVersion || service.currentVersion || ''
-      if (candidateVer.startsWith(`${selectedTag} (`)) {
-        return candidateVer
-      }
-    }
-    return selectedTag
-  }, [
-    defaultTrackTag,
-    selectedTag,
-    selectedTagItem,
-    service.currentVersion,
-    service.targetVersion,
-    t.home.newImageDetected,
-  ])
   const selectedOldHash = service.currentHash || service.repoDigest
   const selectedNewHash =
     selectedTagItem?.digest ||
@@ -2324,7 +2353,7 @@ function VersionPickerModalBody({
                 onSwitchToCompose={handleSwitchStandaloneToComposeMigration}
                 excludeAppKey={app?.key}
                 defaultServiceRunning={(service.state || '').trim().toLowerCase() === 'running'}
-                defaultUploadDir={`/volume1/docker/${app?.name || appName || 'app'}`}
+                defaultUploadDir={`${(hostCreateEnvQuery.data?.suggestedDirs?.[0]?.path || '/volume1/docker').trim().replace(/\/+$/, '')}/${app?.name || appName || 'app'}`}
                 textValue={cmdText}
                 origTextValue={origCmdText}
                 origConfigs={[origCmdCfg]}
@@ -2435,11 +2464,20 @@ function VersionPickerModalBody({
 
       <StoppedUpdateModal
         open={Boolean(stoppedPending)}
-        title={t.lifecycle.stoppedSingleTitle}
-        description={t.lifecycle.stoppedSingleDesc.replace(
-          '{name}',
-          service.name && service.name !== 'main' ? service.name : appName,
-        )}
+        title={
+          stoppedPending?.kind === 'yaml' && stoppedPending.title
+            ? stoppedPending.title
+            : t.lifecycle.stoppedSingleTitle
+        }
+        description={
+          stoppedPending?.kind === 'yaml' && stoppedPending.description
+            ? stoppedPending.description
+            : t.lifecycle.stoppedSingleDesc.replace(
+                '{name}',
+                service.name && service.name !== 'main' ? service.name : appName,
+              )
+        }
+        partial={stoppedPending?.kind === 'yaml' ? stoppedPending.partial : undefined}
         loadingChoice={stoppedChoiceLoading}
         onConfirm={async (startAfter) => {
           if (!stoppedPending) return

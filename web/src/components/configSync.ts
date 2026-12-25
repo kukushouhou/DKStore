@@ -1766,6 +1766,7 @@ export function patchComposeServiceInYaml(
   yamlContent: string,
   svcName: string,
   next: EditableServiceConfig,
+  opts?: { externalVolumes?: ReadonlySet<string> },
 ): string {
   const eol = yamlContent.includes('\r\n') ? '\r\n' : '\n'
   const lines = yamlContent.split(/\r?\n/)
@@ -1970,7 +1971,7 @@ export function patchComposeServiceInYaml(
     }
   }
 
-  syncTopLevelComposeNamedVolumes(work)
+  syncTopLevelComposeNamedVolumes(work, opts?.externalVolumes)
   return work.join(eol)
 }
 

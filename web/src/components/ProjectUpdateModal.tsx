@@ -80,10 +80,15 @@ export default function ProjectUpdateModal(props: ProjectUpdateModalProps) {
   const effectiveOuterTab =
     activeTabState.key === bodyKey ? activeTabState.tab : (props.initialTab ?? 'direct')
 
+  const handleClose = () => {
+    setActiveTabState({ key: '', tab: props.initialTab ?? 'direct' })
+    props.onClose()
+  }
+
   return (
     <Modal
       open={props.open}
-      onCancel={props.onClose}
+      onCancel={handleClose}
       footer={null}
       width={
         effectiveOuterTab === 'yaml'
@@ -104,6 +109,7 @@ export default function ProjectUpdateModal(props: ProjectUpdateModalProps) {
         <ProjectUpdateModalBody
           key={bodyKey}
           {...props}
+          onClose={handleClose}
           onTabChange={(next) => setActiveTabState({ key: bodyKey, tab: next })}
         />
       )}
@@ -463,10 +469,12 @@ function ProjectUpdateModalBody({
         // ignore precheck network error
       }
     }
-    const stoppedAll = services.filter(isSvcStopped)
+    const removedSet = new Set(overwriteRisks.missingServices)
+    const keptServices = services.filter((s) => !removedSet.has(s.name))
+    const stoppedAll = keptServices.filter(isSvcStopped)
     if (stoppedAll.length > 0) {
       setSubmittingYaml(false)
-      const allStopped = stoppedAll.length === services.length
+      const allStopped = stoppedAll.length === keptServices.length
       const names = joinNames(stoppedAll)
       setStoppedModal({
         mode: 'yaml',
@@ -649,6 +657,14 @@ function ProjectUpdateModalBody({
                         <Tag color="default" variant="filled" style={{ margin: 0 }}>
                           {t.home.pausedReminderStatus}
                         </Tag>
+                      ) : svc.kind === 'check_failed' ? (
+                        <Tag color="warning" variant="filled" style={{ margin: 0 }}>
+                          {t.home.checkFailedStatus}
+                        </Tag>
+                      ) : svc.kind === 'uncomparable' ? (
+                        <Tag color="default" variant="filled" style={{ margin: 0 }}>
+                          {t.projectUpdate.uncomparable}
+                        </Tag>
                       ) : svcIgnoredCount > 0 ? (
                         <Typography.Link
                           onClick={() => setPickerSvc(svc)}
@@ -819,22 +835,29 @@ function ProjectUpdateModalBody({
                 <span />
               )}
 
-              <Space size={8}>
-                <Button onClick={onClose}>{t.projectUpdate.cancel}</Button>
-                <Button
-                  type="primary"
-                  disabled={checkedKeys.size === 0}
-                  loading={submittingDirect}
-                  onClick={handleDirectSubmit}
-                >
-                  {checkedKeys.size > 0
-                    ? t.projectUpdate.submitSelected.replace(
-                        '{count}',
-                        String(checkedKeys.size),
-                      )
-                    : t.projectUpdate.selectAtLeastOne}
-                </Button>
-              </Space>
+              {(() => {
+                const effectiveCheckedCount = updatableServices.filter((s) =>
+                  checkedKeys.has(s.key),
+                ).length
+                return (
+                  <Space size={8}>
+                    <Button onClick={onClose}>{t.projectUpdate.cancel}</Button>
+                    <Button
+                      type="primary"
+                      disabled={effectiveCheckedCount === 0}
+                      loading={submittingDirect}
+                      onClick={handleDirectSubmit}
+                    >
+                      {effectiveCheckedCount > 0
+                        ? t.projectUpdate.submitSelected.replace(
+                            '{count}',
+                            String(effectiveCheckedCount),
+                          )
+                        : t.projectUpdate.selectAtLeastOne}
+                    </Button>
+                  </Space>
+                )
+              })()}
             </Flex>
           </Flex>
         ) : (

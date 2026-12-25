@@ -32,6 +32,7 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router'
 import {
+  ApiError,
   api,
   showApiError,
   type DeleteFileItem,
@@ -88,18 +89,29 @@ function detectSourceKind(raw: string): SourceKind {
   return 'image'
 }
 
-function splitImageRepoAndTag(raw: string): { repo: string; explicitTag: string } {
-  const clean = raw.trim().split('@')[0]
-  if (!clean || /\s/.test(clean)) return { repo: '', explicitTag: '' }
+function splitImageRepoAndTag(raw: string): {
+  repo: string
+  explicitTag: string
+  explicitDigest: string
+} {
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed)) {
+    return { repo: '', explicitTag: '', explicitDigest: '' }
+  }
+  const atIdx = trimmed.indexOf('@')
+  const explicitDigest = atIdx >= 0 ? trimmed.slice(atIdx + 1).trim() : ''
+  const clean = atIdx >= 0 ? trimmed.slice(0, atIdx).trim() : trimmed
+  if (!clean) return { repo: '', explicitTag: '', explicitDigest: '' }
   const lastSlash = clean.lastIndexOf('/')
   const colonIdx = clean.indexOf(':', lastSlash + 1)
   if (colonIdx > 0) {
     return {
       repo: clean.slice(0, colonIdx).trim(),
       explicitTag: clean.slice(colonIdx + 1).trim(),
+      explicitDigest,
     }
   }
-  return { repo: clean, explicitTag: '' }
+  return { repo: clean, explicitTag: '', explicitDigest }
 }
 
 function deriveEntityNameFromImage(imageRef: string): string {
@@ -258,7 +270,10 @@ function CreateContainerModalBody({
   const [rawSource, setRawSource] = useState('')
   const sourceKind = useMemo(() => detectSourceKind(rawSource), [rawSource])
   const parsedImageInput = useMemo(
-    () => (sourceKind === 'image' ? splitImageRepoAndTag(rawSource) : { repo: '', explicitTag: '' }),
+    () =>
+      sourceKind === 'image'
+        ? splitImageRepoAndTag(rawSource)
+        : { repo: '', explicitTag: '', explicitDigest: '' },
     [rawSource, sourceKind],
   )
 
@@ -311,7 +326,18 @@ function CreateContainerModalBody({
     }
   }, [parsedImageInput.explicitTag, parsedImageInput.repo, selectedHostId, sourceKind])
 
-  // 当输入镜像名但未指定 :tag 时，自动探测 :latest 是否存在，不存在则选最新正式版（绝不提前硬编码填入 latest）
+  // 仅当镜像来源类型、仓库名或目标主机变化时重置远程标签搜索状态与候选池（编辑显式 :tag 时不打断远程搜索）
+  useEffect(() => {
+    tagSearchSeqRef.current += 1
+    if (handleTagSearch.current) {
+      clearTimeout(handleTagSearch.current)
+      handleTagSearch.current = null
+    }
+    setTagSearchLoading(false)
+    setTagPool([])
+  }, [sourceKind, parsedImageInput.repo, selectedHostId])
+
+  // 当输入镜像名但未指定 :tag / @digest 时，自动探测 :latest 是否存在，不存在则选最新正式版（绝不提前硬编码填入 latest）
   useEffect(() => {
     if (sourceKind !== 'image') {
       setResolvingTag(false)
@@ -319,7 +345,7 @@ function CreateContainerModalBody({
       lastResolvedRepoRef.current = ''
       return
     }
-    const { repo, explicitTag } = parsedImageInput
+    const { repo, explicitTag, explicitDigest } = parsedImageInput
     if (!repo) {
       setSelectedTag('')
       setResolvingTag(false)
@@ -327,7 +353,7 @@ function CreateContainerModalBody({
       lastResolvedRepoRef.current = ''
       return
     }
-    if (explicitTag) {
+    if (explicitTag || explicitDigest) {
       setSelectedTag(explicitTag)
       setResolvingTag(false)
       setResolvedHint('')
@@ -427,22 +453,43 @@ function CreateContainerModalBody({
   const [suggestedDirs, setSuggestedDirs] = useState<SuggestedComposeDir[]>([])
   const [hostVolumes, setHostVolumes] = useState<string[]>([])
   const [loadingStep4, setLoadingStep4] = useState(false)
-  const [residualCleanChoice, setResidualCleanChoice] = useState<{
+  type ResidualCleanChoiceState = {
+    hostId: string
+    projectName: string
     forDir: string
     cleanResiduals: boolean
     cleanVolumeNames: string[]
-  } | null>(null)
+  }
+  const [residualCleanChoice, setResidualCleanChoice] = useState<ResidualCleanChoiceState | null>(
+    null,
+  )
   const [step3ResidualPrompt, setStep3ResidualPrompt] = useState<{
     dir: string
     orphanVolumes: DeleteFileItem[]
     selectedVolumes: string[]
+    fromStep4?: boolean
   } | null>(null)
+  const lastCheckedComposeDirRef = useRef<string>('')
+  const isResidualChoiceValid = (
+    hostIdVal: string,
+    projName: string,
+    dir: string,
+    choice: ResidualCleanChoiceState | null = residualCleanChoice,
+  ) =>
+    Boolean(
+      choice &&
+        choice.hostId === hostIdVal &&
+        choice.projectName === projName &&
+        choice.forDir === dir,
+    )
   const listJoiner = locale === 'zh-CN' ? '、' : ', '
 
   // 预取目标机器快捷目录与已有数据卷列表供第 3/4 步使用
   useEffect(() => {
     setSuggestedDirs([])
     setHostVolumes([])
+    setResidualCleanChoice(null)
+    lastCheckedComposeDirRef.current = ''
     if (!selectedHostId) return
     let cancelled = false
     ;(async () => {
@@ -499,8 +546,11 @@ function CreateContainerModalBody({
 
   const fullImageRef = useMemo(() => {
     if (sourceKind !== 'image') return ''
-    const { repo, explicitTag } = parsedImageInput
+    const { repo, explicitTag, explicitDigest } = parsedImageInput
     if (!repo) return ''
+    if (explicitDigest) {
+      return explicitTag ? `${repo}:${explicitTag}@${explicitDigest}` : `${repo}@${explicitDigest}`
+    }
     const tg = (explicitTag || selectedTag || 'latest').trim()
     return `${repo}:${tg}`
   }, [parsedImageInput, selectedTag, sourceKind])
@@ -554,7 +604,11 @@ function CreateContainerModalBody({
     setMaxReachedStep((m) => Math.max(m, 3))
   }
 
-  const advanceFromStep3 = async (bypassResidualCheck = false) => {
+  const advanceFromStep3 = async (
+    bypassResidualCheck = false,
+    choiceOverride?: ResidualCleanChoiceState | null,
+  ) => {
+    const activeChoice = choiceOverride !== undefined ? choiceOverride : residualCleanChoice
     const cleanName = entityName.trim()
     if (!cleanName || !ENTITY_NAME_RE.test(cleanName)) {
       message.warning(t.createContainer.step3MissingNameErr)
@@ -567,11 +621,12 @@ function CreateContainerModalBody({
       return
     }
 
+    const checkSig = `${selectedHostId}|${cleanName}|${cleanDir}`
     if (
       effectiveMode === 'compose' &&
       selectedHostId &&
       !bypassResidualCheck &&
-      (!residualCleanChoice || residualCleanChoice.forDir !== cleanDir)
+      !isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice)
     ) {
       setLoadingStep4(true)
       try {
@@ -583,6 +638,12 @@ function CreateContainerModalBody({
         if (chk.existKind === 'other_running') {
           message.error(
             t.composeSaveLocation.errInUseRunning.replace('{owner}', chk.owner || ''),
+          )
+          return
+        }
+        if (chk.existKind === 'other_stopped') {
+          message.error(
+            t.composeSaveLocation.errInUseStopped.replace('{owner}', chk.owner || ''),
           )
           return
         }
@@ -599,11 +660,17 @@ function CreateContainerModalBody({
           })
           return
         }
-      } catch {
-        // 新路径尚不存在或无法预检时直接放行，由创建阶段自动建立目录
+        lastCheckedComposeDirRef.current = checkSig
+      } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'not_found')) {
+          showApiError(e)
+          return
+        }
       } finally {
         setLoadingStep4(false)
       }
+    } else if (effectiveMode === 'compose' && bypassResidualCheck) {
+      lastCheckedComposeDirRef.current = checkSig
     }
 
     const baseSig = JSON.stringify({
@@ -689,6 +756,26 @@ function CreateContainerModalBody({
         setEnvText('')
         setOrigEnvText('')
       }
+      // 保留旧数据覆盖安装时，提前读取目标目录已有 .env，避免以空串提交把线上 .env 截断为 0 字节
+      const keepExistingEnv =
+        effectiveMode === 'compose' &&
+        selectedHostId &&
+        !(
+          isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice) &&
+          activeChoice?.cleanResiduals
+        )
+      if (keepExistingEnv) {
+        try {
+          const existingEnv = await api.readHostFile(selectedHostId, `${cleanDir}/.env`)
+          if (existingEnv?.content) {
+            setEnvText(existingEnv.content)
+            setOrigEnvText(existingEnv.content)
+          }
+        } catch {
+          // 目标目录尚无 .env 时忽略
+        }
+      }
+      setSwitchedFromStandaloneStep4(false)
       if (sourceKind === 'compose') {
         const initYaml = curRaw
         setYamlText(initYaml)
@@ -787,7 +874,8 @@ function CreateContainerModalBody({
     }
   }
 
-  const handleInstallSubmit = async () => {
+  const handleInstallSubmit = async (choiceOverride?: ResidualCleanChoiceState | null) => {
+    const activeChoice = choiceOverride !== undefined ? choiceOverride : residualCleanChoice
     if (!selectedHostId || editorHasBlockers) return
     const effectiveMode: RunMode = sourceKind === 'compose' ? 'compose' : runMode
     const cleanName = entityName.trim()
@@ -820,11 +908,60 @@ function CreateContainerModalBody({
           message.warning(t.createContainer.step3MissingDirErr)
           return
         }
+        // 若在第 4 步切换为 Compose 或修改了目录且尚未预检，则提交前补做目录预检
+        const checkSig = `${selectedHostId}|${cleanName}|${cleanDir}`
+        if (
+          lastCheckedComposeDirRef.current !== checkSig &&
+          !isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice)
+        ) {
+          try {
+            const chk = await api.checkHostComposeDir(selectedHostId, cleanName, cleanDir, '')
+            if (!chk.writable) {
+              message.warning(t.composeSaveLocation.errDirNotWritable)
+              return
+            }
+            if (chk.existKind === 'other_running') {
+              message.error(
+                t.composeSaveLocation.errInUseRunning.replace('{owner}', chk.owner || ''),
+              )
+              return
+            }
+            if (chk.existKind === 'other_stopped') {
+              message.error(
+                t.composeSaveLocation.errInUseStopped.replace('{owner}', chk.owner || ''),
+              )
+              return
+            }
+            const vols = chk.orphanVolumes ?? []
+            if (
+              (chk.existKind === 'same' || chk.existKind === 'other_untracked') &&
+              (chk.hasCompose || chk.hasEnv || vols.length > 0)
+            ) {
+              const defaults = vols
+                .filter((v) => !v.protected && v.defaultSelect)
+                .map((v) => v.path)
+              setStep3ResidualPrompt({
+                dir: cleanDir,
+                orphanVolumes: vols,
+                selectedVolumes: defaults,
+                fromStep4: true,
+              })
+              return
+            }
+            lastCheckedComposeDirRef.current = checkSig
+          } catch (e) {
+            if (!(e instanceof ApiError && e.code === 'not_found')) {
+              showApiError(e)
+              return
+            }
+          }
+        }
         const shouldSendEnv =
           envText.trim() !== '' || scanComposeTemplateVars(yamlText).length > 0
         const finalEnvPath = (envPath.trim() || `${cleanDir}/.env`).trim()
         const shouldClean =
-          residualCleanChoice?.forDir === cleanDir && residualCleanChoice.cleanResiduals
+          isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice) &&
+          Boolean(activeChoice?.cleanResiduals)
         const res = await api.createAppCompose({
           hostId: selectedHostId,
           projectName: cleanName,
@@ -833,9 +970,10 @@ function CreateContainerModalBody({
           envPath: shouldSendEnv ? finalEnvPath : undefined,
           envContent: shouldSendEnv ? envText : undefined,
           cleanResiduals: shouldClean ? true : undefined,
-          cleanVolumeNames: shouldClean ? residualCleanChoice.cleanVolumeNames : undefined,
+          cleanVolumeNames: shouldClean ? activeChoice?.cleanVolumeNames : undefined,
           startAfter: startAfterCreate,
         })
+        setResidualCleanChoice(null)
         if (res.job) {
           upsertUpdateJob(res.job)
           setCreatedJobId(res.job.id)
@@ -1074,13 +1212,15 @@ function CreateContainerModalBody({
         : Math.max(0, Math.min(99, liveJob?.progress?.percent ?? 0))
 
     const step1State: 'done' | 'active' | 'error' =
-      status === 'failed' && phase === 'precheck'
-        ? 'error'
-        : phase === 'precheck' && status === 'running'
-          ? 'active'
-          : 'done'
+      status === 'queued'
+        ? 'active'
+        : status === 'failed' && phase === 'precheck'
+          ? 'error'
+          : phase === 'precheck' && status === 'running'
+            ? 'active'
+            : 'done'
     const step2State: 'wait' | 'done' | 'active' | 'error' =
-      step1State !== 'done'
+      status === 'queued' || step1State !== 'done'
         ? 'wait'
         : status === 'failed' && phase === 'pulling'
           ? 'error'
@@ -1088,7 +1228,7 @@ function CreateContainerModalBody({
             ? 'active'
             : 'done'
     const step3State: 'wait' | 'done' | 'active' | 'error' =
-      step2State !== 'done'
+      status === 'queued' || step2State !== 'done'
         ? 'wait'
         : status === 'succeeded'
           ? 'done'
@@ -1564,7 +1704,12 @@ function CreateContainerModalBody({
                     onChange={(e) => {
                       const val = e.target.value
                       if (parsedImageInput.explicitTag) {
-                        setRawSource(`${parsedImageInput.repo}:${val}`)
+                        const digestSuffix = parsedImageInput.explicitDigest
+                          ? `@${parsedImageInput.explicitDigest}`
+                          : ''
+                        setRawSource(
+                          val ? `${parsedImageInput.repo}:${val}${digestSuffix}` : `${parsedImageInput.repo}${digestSuffix}`,
+                        )
                       } else {
                         setSelectedTag(val)
                       }
@@ -1588,7 +1733,10 @@ function CreateContainerModalBody({
                             type={isPicked ? 'primary' : 'default'}
                             onClick={() => {
                               if (parsedImageInput.explicitTag) {
-                                setRawSource(`${parsedImageInput.repo}:${tg}`)
+                                const digestSuffix = parsedImageInput.explicitDigest
+                                  ? `@${parsedImageInput.explicitDigest}`
+                                  : ''
+                                setRawSource(`${parsedImageInput.repo}:${tg}${digestSuffix}`)
                               } else {
                                 setSelectedTag(tg)
                               }
@@ -1782,8 +1930,9 @@ function CreateContainerModalBody({
                     !rawSource.trim() ||
                     (sourceKind === 'image' &&
                       (!parsedImageInput.repo ||
-                        (resolvingTag && !parsedImageInput.explicitTag) ||
-                        !(parsedImageInput.explicitTag || selectedTag).trim()))
+                        (!parsedImageInput.explicitDigest &&
+                          ((resolvingTag && !parsedImageInput.explicitTag) ||
+                            !(parsedImageInput.explicitTag || selectedTag).trim()))))
                   }
                   onClick={advanceFromStep2}
                 >
@@ -1848,6 +1997,7 @@ function CreateContainerModalBody({
                         onClick={() => {
                           if (runMode !== opt.key) {
                             setRunMode(opt.key)
+                            setSwitchedFromStandaloneStep4(false)
                             setMaxReachedStep((m) => Math.min(m, 3))
                           }
                         }}
@@ -1856,6 +2006,7 @@ function CreateContainerModalBody({
                             e.preventDefault()
                             if (runMode !== opt.key) {
                               setRunMode(opt.key)
+                              setSwitchedFromStandaloneStep4(false)
                               setMaxReachedStep((m) => Math.min(m, 3))
                             }
                           }
@@ -1951,9 +2102,16 @@ function CreateContainerModalBody({
                   <Input
                     value={entityName}
                     onChange={(e) => {
-                      setEntityName(e.target.value)
+                      const nextName = e.target.value
+                      setEntityName(nextName)
                       setEntityNameDirty(true)
                       setMaxReachedStep((m) => Math.min(m, 3))
+                      if (
+                        residualCleanChoice &&
+                        residualCleanChoice.projectName !== nextName.trim()
+                      ) {
+                        setResidualCleanChoice(null)
+                      }
                     }}
                     status={
                       entityName.trim() && !ENTITY_NAME_RE.test(entityName.trim())
@@ -2020,8 +2178,8 @@ function CreateContainerModalBody({
                       )}
                     </Typography.Text>
                   )}
-                  {residualCleanChoice?.forDir === cleanComposeDir &&
-                    residualCleanChoice.cleanResiduals && (
+                  {isResidualChoiceValid(selectedHostId, entityName.trim(), cleanComposeDir) &&
+                    residualCleanChoice?.cleanResiduals && (
                       <Typography.Text
                         style={{
                           fontSize: 12,
@@ -2156,6 +2314,19 @@ function CreateContainerModalBody({
                           </Tooltip>
                         }
                       />
+                      {cmdCfg && (
+                        <Typography.Link
+                          style={{ fontSize: 12, flexShrink: 0 }}
+                          onClick={() => {
+                            setRunMode('standalone')
+                            setSwitchedFromStandaloneStep4(false)
+                            setEditorHasBlockers(false)
+                            setEditorBlockerSummary('')
+                          }}
+                        >
+                          {t.createContainer.switchBackStandaloneBtn}
+                        </Typography.Link>
+                      )}
                     </Flex>
                   </div>
                 )}
@@ -2186,12 +2357,17 @@ function CreateContainerModalBody({
                 }}
                 onChangeText={(nextText) => setYamlText(nextText)}
                 onChangeService={(svcName, nextSvc) => {
-                  setYamlText((prev) => patchComposeServiceInYaml(prev, svcName, nextSvc))
+                  const extVols = new Set(hostVolumes)
+                  setYamlText((prev) =>
+                    patchComposeServiceInYaml(prev, svcName, nextSvc, { externalVolumes: extVols }),
+                  )
                 }}
                 onRestoreAllChangedValues={(restoredServices) => {
+                  const extVols = new Set(hostVolumes)
                   setYamlText((prev) =>
                     restoredServices.reduce(
-                      (acc, s) => patchComposeServiceInYaml(acc, s.name, s),
+                      (acc, s) =>
+                        patchComposeServiceInYaml(acc, s.name, s, { externalVolumes: extVols }),
                       prev,
                     ),
                   )
@@ -2212,7 +2388,7 @@ function CreateContainerModalBody({
                   hostName={selectedHost?.name}
                   dsmStandaloneRestricted={isDsmApiHost}
                   onSwitchToCompose={handleSwitchStandaloneToCompose}
-                  defaultUploadDir={`/volume1/docker/${entityName.trim() || 'app'}`}
+                  defaultUploadDir={`${(suggestedDirs[0]?.path || '/volume1/docker').trim().replace(/\/+$/, '')}/${entityName.trim() || 'app'}`}
                   textValue={cmdText}
                   origTextValue={origCmdText}
                   origConfigs={[origCmdCfg]}
@@ -2263,7 +2439,13 @@ function CreateContainerModalBody({
                 )}
               </div>
               <Space size={8}>
-                <Button disabled={submittingInstall} onClick={() => setStep(3)}>
+                <Button
+                  disabled={submittingInstall}
+                  onClick={() => {
+                    setSwitchedFromStandaloneStep4(false)
+                    setStep(3)
+                  }}
+                >
                   {t.createContainer.prevBtn}
                 </Button>
                 <Button
@@ -2312,10 +2494,13 @@ function CreateContainerModalBody({
           }
           if (meta) {
             setResidualCleanChoice({
+              hostId: selectedHostId,
+              projectName: entityName.trim(),
               forDir: dir.replace(/\/+$/, ''),
               cleanResiduals: Boolean(meta.cleanResiduals),
               cleanVolumeNames: meta.cleanVolumeNames ?? [],
             })
+            lastCheckedComposeDirRef.current = `${selectedHostId}|${entityName.trim()}|${dir.replace(/\/+$/, '')}`
           } else {
             setResidualCleanChoice(null)
           }
@@ -2413,13 +2598,22 @@ function CreateContainerModalBody({
               <Button
                 onClick={() => {
                   const dir = step3ResidualPrompt.dir
-                  setResidualCleanChoice({
+                  const from4 = Boolean(step3ResidualPrompt.fromStep4)
+                  const nextChoice: ResidualCleanChoiceState = {
+                    hostId: selectedHostId,
+                    projectName: entityName.trim(),
                     forDir: dir,
                     cleanResiduals: false,
                     cleanVolumeNames: [],
-                  })
+                  }
+                  setResidualCleanChoice(nextChoice)
+                  lastCheckedComposeDirRef.current = `${selectedHostId}|${entityName.trim()}|${dir}`
                   setStep3ResidualPrompt(null)
-                  void advanceFromStep3(true)
+                  if (from4) {
+                    void handleInstallSubmit(nextChoice)
+                  } else {
+                    void advanceFromStep3(true, nextChoice)
+                  }
                 }}
               >
                 {t.createContainer.residualKeepOverwriteBtn}
@@ -2429,13 +2623,22 @@ function CreateContainerModalBody({
                 onClick={() => {
                   const dir = step3ResidualPrompt.dir
                   const vols = step3ResidualPrompt.selectedVolumes
-                  setResidualCleanChoice({
+                  const from4 = Boolean(step3ResidualPrompt.fromStep4)
+                  const nextChoice: ResidualCleanChoiceState = {
+                    hostId: selectedHostId,
+                    projectName: entityName.trim(),
                     forDir: dir,
                     cleanResiduals: true,
                     cleanVolumeNames: vols,
-                  })
+                  }
+                  setResidualCleanChoice(nextChoice)
+                  lastCheckedComposeDirRef.current = `${selectedHostId}|${entityName.trim()}|${dir}`
                   setStep3ResidualPrompt(null)
-                  void advanceFromStep3(true)
+                  if (from4) {
+                    void handleInstallSubmit(nextChoice)
+                  } else {
+                    void advanceFromStep3(true, nextChoice)
+                  }
                 }}
               >
                 {t.createContainer.residualCleanInstallBtn}
