@@ -110,7 +110,22 @@ export default function RegistryCredentialModal({
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null)
   const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
   const existingCredsRef = useRef(existingCreds)
+
+  const findBestMatchingCred = (imageRef: string, creds: RegistryCred[]): RegistryCred | undefined => {
+    const parsed = parseRegistryInputRef(imageRef)
+    if (!parsed.domain) return undefined
+    const fullTarget =
+      parsed.segments.length > 0 ? `${parsed.domain}/${parsed.segments.join('/')}` : parsed.domain
+    const matched = creds
+      .filter((c) => {
+        const reg = c.registry.trim().toLowerCase()
+        return Boolean(reg) && (fullTarget === reg || fullTarget.startsWith(`${reg}/`))
+      })
+      .sort((a, b) => b.registry.length - a.registry.length)
+    return matched[0]
+  }
 
   useEffect(() => {
     existingCredsRef.current = existingCreds
@@ -125,10 +140,8 @@ export default function RegistryCredentialModal({
         parsed.domain && parsed.segments.length >= 1
           ? `${parsed.domain}/${parsed.segments[0]}`
           : parsed.domain
-      setSelectedScope(defaultScope)
-      const matched = existingCredsRef.current.find(
-        (c) => c.registry === defaultScope || defaultScope.startsWith(`${c.registry}/`),
-      )
+      const matched = findBestMatchingCred(pendingImage, existingCredsRef.current)
+      setSelectedScope(matched?.registry || defaultScope)
       setUsername(
         matched?.username ||
           (parsed.domain === 'ghcr.io' && parsed.segments[0] ? parsed.segments[0] : ''),
@@ -157,14 +170,7 @@ export default function RegistryCredentialModal({
 
   useEffect(() => {
     if (!open || !pendingImage || existingCreds.length === 0) return
-    const parsed = parseRegistryInputRef(pendingImage)
-    const defaultScope =
-      parsed.domain && parsed.segments.length >= 1
-        ? `${parsed.domain}/${parsed.segments[0]}`
-        : parsed.domain
-    const matched = existingCreds.find(
-      (c) => c.registry === defaultScope || defaultScope.startsWith(`${c.registry}/`),
-    )
+    const matched = findBestMatchingCred(pendingImage, existingCreds)
     if (matched?.username) {
       setUsername((prev) => (prev ? prev : matched.username))
     }
@@ -354,6 +360,7 @@ export default function RegistryCredentialModal({
   }
 
   const handleSave = async () => {
+    if (savingRef.current) return
     const cleanScope = selectedScope.trim()
     const cleanUser = username.trim()
     const cleanSec = secret.trim()
@@ -361,6 +368,18 @@ export default function RegistryCredentialModal({
       message.warning(t.settings.credIncompleteMsg)
       return
     }
+    const reactiveMatched = pendingImage
+      ? findBestMatchingCred(pendingImage, existingCredsRef.current)
+      : undefined
+    // 被动弹窗保存更宽作用域时，若存在更窄的旧失效凭证（如单镜像级），透传 originalRegistry 替换掉旧失效条目，防止旧条目继续遮蔽新凭证陷入死循环
+    const replaceOrigReg = isEditing
+      ? editingCred?.registry
+      : reactiveMatched &&
+          reactiveMatched.registry !== cleanScope &&
+          reactiveMatched.registry.startsWith(`${cleanScope}/`)
+        ? reactiveMatched.registry
+        : undefined
+    savingRef.current = true
     setSaving(true)
     try {
       if (pendingImage) {
@@ -368,7 +387,7 @@ export default function RegistryCredentialModal({
           const normalizedSample = parseRegistryInputRef(pendingImage).sampleImage || pendingImage
           await api.testRegCred({
             registry: cleanScope,
-            originalRegistry: isEditing ? editingCred?.registry : undefined,
+            originalRegistry: replaceOrigReg,
             username: cleanUser,
             secret: cleanSec,
             sampleImage: normalizedSample,
@@ -386,7 +405,7 @@ export default function RegistryCredentialModal({
       }
       const res = await api.saveRegCred({
         registry: cleanScope,
-        originalRegistry: isEditing ? editingCred?.registry : undefined,
+        originalRegistry: replaceOrigReg,
         username: cleanUser,
         secret: cleanSec,
       })
@@ -395,6 +414,7 @@ export default function RegistryCredentialModal({
     } catch (e) {
       showApiError(e)
     } finally {
+      savingRef.current = false
       setSaving(false)
     }
   }

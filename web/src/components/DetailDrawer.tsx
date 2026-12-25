@@ -324,33 +324,70 @@ export default function DetailDrawer({
         {
           key: 'availableVer',
           label: t.detail.availableVerLabel,
-          children: hasUpdate ? (
-            <Space size={6} wrap>
-              <Tag
-                color={isCaution ? 'warning' : 'processing'}
-                style={{ margin: 0, fontFamily: token.fontFamilyCode, fontWeight: 600 }}
-              >
-                {tgtVer}
+          children: (() => {
+            if (hasUpdate) {
+              return (
+                <Space size={6} wrap>
+                  <Tag
+                    color={isCaution ? 'warning' : 'processing'}
+                    style={{ margin: 0, fontFamily: token.fontFamilyCode, fontWeight: 600 }}
+                  >
+                    {tgtVer}
+                  </Tag>
+                  <SameVersionHelpIcon
+                    currentVersion={curVer}
+                    targetVersion={tgtVer}
+                    oldHash={svc?.currentHash || svc?.repoDigest}
+                    newHash={svc?.targetHash || svc?.targetDigest}
+                  />
+                  {tgtTime && (
+                    <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
+                      ({tgtTime})
+                    </Typography.Text>
+                  )}
+                </Space>
+              )
+            }
+            if (svc.kind === 'uncomparable') {
+              return <Typography.Text type="secondary">{t.detail.uncomparable}</Typography.Text>
+            }
+            const igMode = svc.ignoreMode || app.ignoreMode
+            const pfx = svc.ignorePrefix || app.ignorePrefix || ''
+            const svcPolicyMode =
+              svc.policyMode ??
+              app.policyMode ??
+              (igMode === 'forever' ? 'forever' : pfx ? 'prefix' : 'all')
+            if (svcPolicyMode === 'forever') {
+              return (
+                <Tag color="default" variant="filled" style={{ margin: 0 }}>
+                  {t.home.pausedReminderStatus}
+                </Tag>
+              )
+            }
+            if (svc.kind === 'check_failed') {
+              return (
+                <Tag color="warning" variant="filled" style={{ margin: 0 }}>
+                  {t.home.checkFailedStatus}
+                </Tag>
+              )
+            }
+            const svcIgnoredCount =
+              svc.ignoredCount ??
+              app.ignoredCount ??
+              (igMode === 'this_version' && (svc.ignored || app.ignored) ? 1 : 0)
+            if (svc.ignored || svcIgnoredCount > 0) {
+              return (
+                <Tag color="default" variant="filled" style={{ margin: 0 }}>
+                  {t.home.ignoredCountStatus.replace('{count}', String(Math.max(1, svcIgnoredCount)))}
+                </Tag>
+              )
+            }
+            return (
+              <Tag color="success" variant="filled" style={{ margin: 0 }}>
+                {t.detail.upToDate}
               </Tag>
-              <SameVersionHelpIcon
-                currentVersion={curVer}
-                targetVersion={tgtVer}
-                oldHash={svc?.currentHash || svc?.repoDigest}
-                newHash={svc?.targetHash || svc?.targetDigest}
-              />
-              {tgtTime && (
-                <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-                  ({tgtTime})
-                </Typography.Text>
-              )}
-            </Space>
-          ) : svc.kind === 'uncomparable' ? (
-            <Typography.Text type="secondary">{t.detail.uncomparable}</Typography.Text>
-          ) : (
-            <Tag color="success" variant="filled" style={{ margin: 0 }}>
-              {t.detail.upToDate}
-            </Tag>
-          ),
+            )
+          })(),
         },
       ]
     : []
@@ -380,7 +417,10 @@ export default function DetailDrawer({
         >
           <div style={{ minWidth: 0 }}>
             <Typography.Title level={5} style={{ margin: 0 }}>
-              {t.detail.drawerTitle.replace('{name}', svc?.name || app.name)}
+              {t.detail.drawerTitle.replace(
+                '{name}',
+                totalCount > 1 ? svc?.name || app.name : app.name,
+              )}
             </Typography.Title>
             <Typography.Text
               type="secondary"

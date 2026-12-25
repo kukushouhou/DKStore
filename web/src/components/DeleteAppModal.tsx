@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   Alert,
@@ -44,13 +44,24 @@ export interface DeleteAppModalProps {
 }
 
 export default function DeleteAppModal(props: DeleteAppModalProps) {
+  const [submitting, setSubmitting] = useState(false)
+  const pendingCloseHookRef = useRef<(() => void) | null>(null)
   const modeKey = props.composeRemoval
     ? `compose::${props.composeRemoval.removedServices.join(',')}`
     : 'full'
+  const handleModalCancel = () => {
+    if (submitting) return
+    const hook = pendingCloseHookRef.current
+    pendingCloseHookRef.current = null
+    hook?.()
+    props.onClose()
+  }
   return (
     <Modal
       open={props.open}
-      onCancel={props.onClose}
+      onCancel={handleModalCancel}
+      maskClosable={!submitting}
+      keyboard={!submitting}
       footer={null}
       width={540}
       destroyOnHidden
@@ -58,7 +69,14 @@ export default function DeleteAppModal(props: DeleteAppModalProps) {
       title={null}
       styles={{ body: { paddingTop: 4 } }}
     >
-      {props.open && <DeleteAppModalBody key={`${props.appKey}::${modeKey}`} {...props} />}
+      {props.open && (
+        <DeleteAppModalBody
+          key={`${props.appKey}::${modeKey}`}
+          {...props}
+          onSubmittingChange={setSubmitting}
+          pendingCloseHookRef={pendingCloseHookRef}
+        />
+      )}
     </Modal>
   )
 }
@@ -72,7 +90,12 @@ function DeleteAppModalBody({
   composeRemoval,
   onClose,
   onDeleted,
-}: DeleteAppModalProps) {
+  onSubmittingChange,
+  pendingCloseHookRef,
+}: DeleteAppModalProps & {
+  onSubmittingChange: (submitting: boolean) => void
+  pendingCloseHookRef: React.MutableRefObject<(() => void) | null>
+}) {
   const { token } = theme.useToken()
   const { t, locale } = useI18n()
   const queryClient = useQueryClient()
@@ -91,13 +114,20 @@ function DeleteAppModalBody({
   const [submitting, setSubmitting] = useState(false)
   const [partialResult, setPartialResult] = useState<DeleteAppResult | null>(null)
 
+  const composeRemovalRef = useRef(composeRemoval)
+  composeRemovalRef.current = composeRemoval
+  const composeRemovalSig = composeRemoval
+    ? `${composeRemoval.removedServices.join(',')}\0${composeRemoval.newContent}`
+    : ''
+
   useEffect(() => {
     let cancelled = false
-    const reqPromise = composeRemoval
+    const removal = composeRemovalRef.current
+    const reqPromise = removal
       ? api.previewComposeRemoval({
           appKey,
-          services: composeRemoval.removedServices,
-          newContent: composeRemoval.newContent,
+          services: removal.removedServices,
+          newContent: removal.newContent,
         })
       : api.previewDeleteApp(appKey)
 
@@ -118,7 +148,7 @@ function DeleteAppModalBody({
     return () => {
       cancelled = true
     }
-  }, [appKey, composeRemoval])
+  }, [appKey, composeRemovalSig])
 
   const isProject = isComposeRemoval
     ? false
@@ -148,13 +178,20 @@ function DeleteAppModalBody({
   }, [cleanableFiles, deleteFiles, selectedFileIds])
 
   const handleToggleFilesMaster = (checked: boolean) => {
-    setDeleteFiles(checked)
-    if (checked && selectedFileIds.length === 0) {
-      const defaults = cleanableFiles.filter((f) => f.defaultSelect).map((f) => f.id)
-      if (defaults.length > 0) {
-        setSelectedFileIds(defaults)
-      }
+    if (!checked) {
+      setDeleteFiles(false)
+      return
     }
+    if (!deleteFiles) {
+      setDeleteFiles(true)
+      if (selectedFileIds.length === 0) {
+        const defaults = cleanableFiles.filter((f) => f.defaultSelect).map((f) => f.id)
+        setSelectedFileIds(defaults.length > 0 ? defaults : cleanableFiles.map((f) => f.id))
+      }
+      return
+    }
+    // 已展开但处于部分勾选或 0 勾选状态时，再次点击主复选框全选全部可清理项
+    setSelectedFileIds(cleanableFiles.map((f) => f.id))
   }
 
   const handleToggleSubFile = (fileId: string, checked: boolean) => {
@@ -165,21 +202,22 @@ function DeleteAppModalBody({
       }
       return
     }
-    setSelectedFileIds((prev) => {
-      const next = checked
-        ? Array.from(new Set([...prev, fileId]))
-        : prev.filter((id) => id !== fileId)
-      if (next.length === 0) {
-        setDeleteFiles(false)
-      } else {
-        setDeleteFiles(true)
-      }
-      return next
-    })
+    setSelectedFileIds((prev) =>
+      checked ? Array.from(new Set([...prev, fileId])) : prev.filter((id) => id !== fileId),
+    )
+  }
+
+  const refreshAfterDelete = () => {
+    void queryClient.invalidateQueries({ queryKey: ['overview'] })
+    void queryClient.invalidateQueries({ queryKey: ['containers'] })
+    void queryClient.invalidateQueries({ queryKey: ['containers-fast'] })
+    void queryClient.invalidateQueries({ queryKey: ['containers-cached'] })
+    onDeleted?.()
   }
 
   const executeDelete = async () => {
     setSubmitting(true)
+    onSubmittingChange(true)
     try {
       if (composeRemoval) {
         await composeRemoval.onConfirm({
@@ -197,15 +235,13 @@ function DeleteAppModalBody({
         fileIds: effectiveFileItems.map((f) => f.id),
       })
       setSecondConfirmOpen(false)
-      void queryClient.invalidateQueries({ queryKey: ['overview'] })
-      void queryClient.invalidateQueries({ queryKey: ['containers'] })
-      void queryClient.invalidateQueries({ queryKey: ['containers-fast'] })
-      void queryClient.invalidateQueries({ queryKey: ['containers-cached'] })
-      onDeleted?.()
       if ((res.result?.failedFiles?.length ?? 0) > 0) {
+        // 存在部分文件清理失败时延迟刷新缓存至关闭结果弹窗后（含点击按钮、遮罩或 ESC 关闭），防止父级卡片被卸载闪退销毁失败详情弹窗
+        pendingCloseHookRef.current = refreshAfterDelete
         setPartialResult(res.result)
         return
       }
+      refreshAfterDelete()
       message.success(
         (isProject ? t.deleteModal.deletedProjectMsg : t.deleteModal.deletedContainerMsg).replace(
           '{name}',
@@ -217,6 +253,7 @@ function DeleteAppModalBody({
       showApiError(e)
     } finally {
       setSubmitting(false)
+      onSubmittingChange(false)
     }
   }
 
@@ -500,7 +537,14 @@ function DeleteAppModalBody({
           <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
             {t.deleteModal.partialLaterCleanHint}
           </Typography.Text>
-          <Button type="primary" onClick={onClose}>
+          <Button
+            type="primary"
+            onClick={() => {
+              pendingCloseHookRef.current = null
+              refreshAfterDelete()
+              onClose()
+            }}
+          >
             {t.deleteModal.partialAckBtn}
           </Button>
         </Flex>
@@ -658,7 +702,16 @@ function DeleteAppModalBody({
             >
               <Flex align="flex-start" gap={10}>
                 <Checkbox
-                  checked={deleteFiles && cleanableFiles.length > 0}
+                  checked={
+                    deleteFiles &&
+                    cleanableFiles.length > 0 &&
+                    effectiveFileItems.length === cleanableFiles.length
+                  }
+                  indeterminate={
+                    deleteFiles &&
+                    effectiveFileItems.length > 0 &&
+                    effectiveFileItems.length < cleanableFiles.length
+                  }
                   disabled={cleanableFiles.length === 0}
                   onChange={(e) => handleToggleFilesMaster(e.target.checked)}
                   style={{ marginTop: 2 }}
@@ -670,7 +723,11 @@ function DeleteAppModalBody({
                     cursor: cleanableFiles.length > 0 ? 'pointer' : 'default',
                   }}
                   onClick={() => {
-                    if (cleanableFiles.length > 0) handleToggleFilesMaster(!deleteFiles)
+                    if (cleanableFiles.length > 0) {
+                      const allChecked =
+                        deleteFiles && effectiveFileItems.length === cleanableFiles.length
+                      handleToggleFilesMaster(!allChecked)
+                    }
                   }}
                 >
                   <Flex align="center" justify="space-between" gap={8}>

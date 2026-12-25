@@ -53,8 +53,8 @@ interface ComposeSaveLocationBarProps {
 
 function normalizePosixDirClient(raw?: string): string {
   const s = (raw || '').trim().replace(/\\/g, '/').replace(/\/+$/g, '')
-  if (!s) return '/'
-  return s.startsWith('/') ? s : `/${s}`
+  if (!s || !s.startsWith('/')) return '/'
+  return s
 }
 
 function parentPosixDir(dir: string): string {
@@ -230,6 +230,7 @@ export default function ComposeSaveLocationBar({
                   }
                 }}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
                     if (pickedNewFile) onChangeSaveMode('new')
@@ -397,11 +398,12 @@ function HostFolderPickerBody({
   }, [projectName])
 
   const startDir = useMemo(() => {
-    if (initialFile) {
-      if (pickMode === 'directory' && !/\.(ya?ml)$/i.test(initialFile.trim())) {
-        return normalizePosixDirClient(initialFile)
+    const cleanInit = (initialFile || '').trim().replace(/\\/g, '/')
+    if (cleanInit && cleanInit.startsWith('/')) {
+      if (pickMode === 'directory' && !/\.(ya?ml)$/i.test(cleanInit)) {
+        return normalizePosixDirClient(cleanInit)
       }
-      return parentPosixDir(initialFile)
+      return parentPosixDir(cleanInit)
     }
     const firstData = suggestedDirs.find((d) => d.kind === 'data_parent' && d.path)
     if (firstData) return normalizePosixDirClient(firstData.path)
@@ -488,6 +490,7 @@ function HostFolderPickerBody({
   }, [loadDir, startDir])
 
   const navigateTo = (nextPath: string) => {
+    if (checking || cleanTarget?.submitting) return
     userNavigatedRef.current = true
     const norm = normalizePosixDirClient(nextPath)
     setMkdirOpen(false)
@@ -500,6 +503,8 @@ function HostFolderPickerBody({
   }
 
   const handleOpenCleanPanel = async (subName: string) => {
+    if (checking || cleanTarget?.submitting) return
+    const reqSeq = loadSeqRef.current
     const targetSubDir = `${curDir === '/' ? '' : curDir}/${subName}`
     setErrorNotice('')
     setOverwritePrompt(null)
@@ -518,6 +523,7 @@ function HostFolderPickerBody({
         : useAppApi
           ? await api.checkAppComposeDir(appKey!, targetSubDir, '')
           : await api.checkHostComposeDir('', subName, targetSubDir, '')
+      if (reqSeq !== loadSeqRef.current) return
       if (res.existKind === 'other_running' || res.existKind === 'other_stopped') {
         const owner = res.owner || subName
         setCleanTarget(null)
@@ -541,13 +547,15 @@ function HostFolderPickerBody({
           : prev,
       )
     } catch (e) {
+      if (reqSeq !== loadSeqRef.current) return
       setCleanTarget(null)
       setErrorNotice((e as Error).message)
     }
   }
 
   const handleConfirmCleanDir = async () => {
-    if (!cleanTarget) return
+    if (!cleanTarget || cleanTarget.submitting) return
+    const reqSeq = loadSeqRef.current
     const { dirPath, selectedVolumes } = cleanTarget
     setCleanTarget((prev) => (prev ? { ...prev, submitting: true } : prev))
     setErrorNotice('')
@@ -566,9 +574,11 @@ function HostFolderPickerBody({
       } else {
         message.success(t.composeSaveLocation.cleanDirSuccessMsg.replace('{path}', dirPath))
       }
+      if (reqSeq !== loadSeqRef.current) return
       setCleanTarget(null)
       await loadDir(curDir, false)
     } catch (e) {
+      if (reqSeq !== loadSeqRef.current) return
       setErrorNotice((e as Error).message)
       setCleanTarget((prev) => (prev ? { ...prev, submitting: false } : prev))
     }
@@ -643,6 +653,7 @@ function HostFolderPickerBody({
   }
 
   const handleConfirm = async () => {
+    if (checking || cleanTarget?.submitting) return
     if (pickMode === 'directory') {
       if (curDir === '/') {
         setErrorNotice(t.composeSaveLocation.errDirNotWritable)
@@ -651,6 +662,7 @@ function HostFolderPickerBody({
       onConfirmFile(curDir)
       return
     }
+    const reqSeq = loadSeqRef.current
     setChecking(true)
     setErrorNotice('')
     setOverwritePrompt(null)
@@ -658,6 +670,7 @@ function HostFolderPickerBody({
       const res = useAppApi
         ? await api.checkAppComposeDir(appKey!, curDir, effectiveSubFolder)
         : await api.checkHostComposeDir(hostId || '', projectName || '', curDir, effectiveSubFolder)
+      if (reqSeq !== loadSeqRef.current) return
       if (!res.writable) {
         setErrorNotice(t.composeSaveLocation.errDirNotWritable)
         return
@@ -687,9 +700,12 @@ function HostFolderPickerBody({
       }
       onConfirmFile(res.targetFile)
     } catch (e) {
+      if (reqSeq !== loadSeqRef.current) return
       setErrorNotice((e as Error).message)
     } finally {
-      setChecking(false)
+      if (reqSeq === loadSeqRef.current) {
+        setChecking(false)
+      }
     }
   }
 

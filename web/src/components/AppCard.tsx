@@ -19,6 +19,7 @@ import {
 import {
   ArrowRightOutlined,
   CloseCircleFilled,
+  CloseOutlined,
   DownOutlined,
   EditOutlined,
   ExportOutlined,
@@ -326,15 +327,27 @@ export default function AppCard({
     }
   }, [isMultiContainer, primaryService])
 
+  const [dismissedFailedJobIds, setDismissedFailedJobIds] = useState<Set<string>>(() => new Set())
+  const visibleFailedJobs = useMemo(
+    () => failedJobsForApp.filter((j) => !dismissedFailedJobIds.has(j.id)),
+    [dismissedFailedJobIds, failedJobsForApp],
+  )
+
   const cardServicesPool = useMemo(
     () => (app.allServices?.length ? app.allServices : app.services),
     [app.allServices, app.services],
   )
-  const cardRunning = useMemo(() => {
+  const { hasRunningService, hasStoppedService } = useMemo(() => {
     const withState = cardServicesPool.filter((s) => Boolean(s.state && s.state.trim()))
-    if (withState.length === 0) return true
-    return withState.some((s) => s.state === 'running')
+    if (withState.length === 0) return { hasRunningService: true, hasStoppedService: false }
+    const running = withState.some((s) => s.state === 'running')
+    const stopped = withState.some((s) => s.state !== 'running')
+    return { hasRunningService: running, hasStoppedService: stopped }
   }, [cardServicesPool])
+
+  const projectDisplayTitle = isMultiContainer
+    ? app.projectName || app.appName || displayTitle
+    : displayTitle
 
   const handleConfirmLifecycle = async () => {
     if (!pendingLifecycleAction) return
@@ -356,7 +369,7 @@ export default function AppCard({
           : action === 'stop'
             ? t.lifecycle.stoppedMsg
             : t.lifecycle.restartedMsg
-      message.success(msgTpl.replace('{name}', displayTitle))
+      message.success(msgTpl.replace('{name}', projectDisplayTitle))
       setPendingLifecycleAction(null)
       void qc.invalidateQueries({ queryKey: ['containers'] })
       void qc.invalidateQueries({ queryKey: ['containers-fast'] })
@@ -382,14 +395,23 @@ export default function AppCard({
         : pendingLifecycleAction === 'stop'
           ? t.lifecycle.confirmStop
           : t.lifecycle.confirmRestart
-    return tpl.replace('{name}', displayTitle)
-  }, [displayTitle, isMultiContainer, pendingLifecycleAction, t.lifecycle])
+    return tpl.replace('{name}', projectDisplayTitle)
+  }, [isMultiContainer, pendingLifecycleAction, projectDisplayTitle, t.lifecycle])
 
   const deleteMenuLabel = isProjectApp ? t.home.deleteProjectMenu : t.home.deleteContainerMenu
   const canEditConfig = isMultiContainer || Boolean(primaryService)
   const extendedMenuItems = useMemo(
     () => [
-      ...(cardRunning
+      ...(hasStoppedService
+        ? [
+            {
+              key: 'start',
+              label: isMultiContainer ? t.lifecycle.startProject : t.lifecycle.startContainer,
+              onClick: () => setPendingLifecycleAction('start'),
+            },
+          ]
+        : []),
+      ...(hasRunningService
         ? [
             {
               key: 'restart',
@@ -402,13 +424,7 @@ export default function AppCard({
               onClick: () => setPendingLifecycleAction('stop'),
             },
           ]
-        : [
-            {
-              key: 'start',
-              label: isMultiContainer ? t.lifecycle.startProject : t.lifecycle.startContainer,
-              onClick: () => setPendingLifecycleAction('start'),
-            },
-          ]),
+        : []),
       { type: 'divider' as const },
       ...(canEditConfig
         ? [
@@ -429,9 +445,10 @@ export default function AppCard({
     ],
     [
       canEditConfig,
-      cardRunning,
       deleteMenuLabel,
       handleUpdateByConfigClick,
+      hasRunningService,
+      hasStoppedService,
       isMultiContainer,
       t.home.updateByNewConfigMenu,
       t.lifecycle.restartContainer,
@@ -1022,7 +1039,7 @@ export default function AppCard({
         )}
 
         {!updatingNow &&
-          failedJobsForApp.map((job) => {
+          visibleFailedJobs.map((job) => {
             const errInfo = extractJobStructuredError(job, t.home.updateFailed)
             const isLongErr = errInfo.detail.length > 84
             const isExpanded = Boolean(expandedErrIds[job.id])
@@ -1084,6 +1101,22 @@ export default function AppCard({
                     >
                       {t.home.errLinkLog}
                     </Typography.Link>
+                    <Button
+                      type="text"
+                      size="small"
+                      aria-label={t.detail.closeBtn}
+                      icon={<CloseOutlined style={{ fontSize: 11 }} />}
+                      onClick={() =>
+                        setDismissedFailedJobIds((prev) => new Set([...prev, job.id]))
+                      }
+                      style={{
+                        width: 20,
+                        height: 20,
+                        minWidth: 20,
+                        padding: 0,
+                        color: token.colorTextTertiary,
+                      }}
+                    />
                   </Space>
                 </Flex>
 
@@ -1242,12 +1275,12 @@ export default function AppCard({
             {/* 底栏右侧：按分组渲染操作按钮 */}
             {isNoUpdate ? (
               <Space size={8} style={{ flexShrink: 0 }}>
-                {failedJobsForApp[0] && (
+                {visibleFailedJobs[0] && (
                   <Button
                     size="small"
                     type="primary"
-                    loading={retryingJobId === failedJobsForApp[0].id}
-                    onClick={() => handleRetryFailedJob(failedJobsForApp[0].id)}
+                    loading={retryingJobId === visibleFailedJobs[0].id}
+                    onClick={() => handleRetryFailedJob(visibleFailedJobs[0].id)}
                   >
                     {t.queue.retryBtn}
                   </Button>
@@ -1366,17 +1399,17 @@ export default function AppCard({
                         <Button
                           type="primary"
                           loading={
-                            Boolean(failedJobsForApp[0]) &&
-                            retryingJobId === failedJobsForApp[0].id
+                            Boolean(visibleFailedJobs[0]) &&
+                            retryingJobId === visibleFailedJobs[0].id
                           }
                           disabled={lifecycleSubmitting}
                           onClick={
-                            failedJobsForApp[0]
-                              ? () => handleRetryFailedJob(failedJobsForApp[0].id)
+                            visibleFailedJobs[0]
+                              ? () => handleRetryFailedJob(visibleFailedJobs[0].id)
                               : handleUpdateClick
                           }
                         >
-                          {failedJobsForApp[0] ? t.queue.retryBtn : t.home.updateBtn}
+                          {visibleFailedJobs[0] ? t.queue.retryBtn : t.home.updateBtn}
                         </Button>
                         <Dropdown
                           trigger={['click']}
@@ -1484,7 +1517,7 @@ export default function AppCard({
         title={t.lifecycle.stoppedSingleTitle}
         description={t.lifecycle.stoppedSingleDesc.replace(
           '{name}',
-          stoppedUpdateSvc?.name && stoppedUpdateSvc.name !== 'main'
+          isMultiContainer && stoppedUpdateSvc?.name && stoppedUpdateSvc.name !== 'main'
             ? stoppedUpdateSvc.name
             : displayTitle,
         )}

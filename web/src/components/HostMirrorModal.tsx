@@ -75,12 +75,23 @@ function normalizeSourceDomain(raw: string): string {
 }
 
 function normalizeMirrorUrl(raw: string): string {
-  const s = raw.trim().replace(/\/+$/, '')
+  const s = raw.trim()
   if (!s) return ''
-  if (/^https?:\/\//i.test(s)) {
-    return s
+  // 拒绝非 http/https 协议（如 ftp://、ssh:// 等）
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) && !/^https?:\/\//i.test(s)) {
+    return ''
   }
-  return `https://${s}`
+  const withScheme = /^https?:\/\//i.test(s) ? s : `https://${s}`
+  try {
+    const u = new URL(withScheme)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
+      return ''
+    }
+    const cleanPath = u.pathname.replace(/\/+$/, '')
+    return `${u.protocol}//${u.host}${cleanPath}`
+  } catch {
+    return ''
+  }
 }
 
 function normalizeCustomTargetImage(raw: string): string {
@@ -106,11 +117,16 @@ export default function HostMirrorModal() {
   const hostId = useUIStore((s) => s.activeMirrorHostId)
   const setActiveMirrorHostId = useUIStore((s) => s.setActiveMirrorHostId)
   const screens = Grid.useBreakpoint()
+  const [modalSaving, setModalSaving] = useState(false)
 
   return (
     <Modal
       open={Boolean(hostId)}
-      onCancel={() => setActiveMirrorHostId(null)}
+      onCancel={() => {
+        if (!modalSaving) setActiveMirrorHostId(null)
+      }}
+      maskClosable={!modalSaving}
+      keyboard={!modalSaving}
       footer={null}
       width={screens.md ? 720 : '96vw'}
       destroyOnHidden
@@ -122,6 +138,7 @@ export default function HostMirrorModal() {
         <HostMirrorModalBody
           key={hostId}
           hostId={hostId}
+          onSavingChange={setModalSaving}
           onClose={() => setActiveMirrorHostId(null)}
         />
       )}
@@ -131,9 +148,11 @@ export default function HostMirrorModal() {
 
 function HostMirrorModalBody({
   hostId,
+  onSavingChange,
   onClose,
 }: {
   hostId: string
+  onSavingChange: (saving: boolean) => void
   onClose: () => void
 }) {
   const { locale, t } = useI18n()
@@ -174,6 +193,7 @@ function HostMirrorModalBody({
   const [searchingRemote, setSearchingRemote] = useState(false)
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const searchSeqRef = useRef(0)
+  const testSeqRef = useRef<Record<string, number>>({})
 
   useEffect(() => {
     return () => {
@@ -315,7 +335,11 @@ function HostMirrorModalBody({
   const handleTestPair = async (pairIdx: number, overrideTarget?: string) => {
     const pair = rows[pairIdx]
     if (!pair) return
-    const normSrc = normalizeSourceDomain(pair.source) || 'docker.io'
+    const normSrc = normalizeSourceDomain(pair.source)
+    if (!normSrc) {
+      message.warning(t.hosts.mirrorSourcePlaceholder)
+      return
+    }
     const pairUrls: string[] = []
     for (const u of pair.urls) {
       const cleaned = normalizeMirrorUrl(u.url)
@@ -331,6 +355,8 @@ function HostMirrorModalBody({
     const effectiveTarget =
       overrideTarget !== undefined ? overrideTarget : pair.selectedTarget
     const targetKey = pair.key
+    const seq = (testSeqRef.current[targetKey] ?? 0) + 1
+    testSeqRef.current[targetKey] = seq
 
     setRows((prev) =>
       prev.map((item) =>
@@ -342,7 +368,7 @@ function HostMirrorModalBody({
               testing: true,
               urls: item.urls.map((u) => ({
                 ...u,
-                url: u.url.trim() ? normalizeMirrorUrl(u.url) : '',
+                url: u.url.trim() ? normalizeMirrorUrl(u.url) || u.url.trim() : '',
               })),
             }
           : item,
@@ -351,9 +377,11 @@ function HostMirrorModalBody({
 
     try {
       const res = await api.testHostMirrors(hostId, normSrc, pairUrls, effectiveTarget)
+      if (testSeqRef.current[targetKey] !== seq) return
       const nextMap: Record<string, MirrorTestItem> = {}
       for (const it of res.items ?? []) {
-        nextMap[normalizeMirrorUrl(it.url)] = it
+        const k = normalizeMirrorUrl(it.url)
+        if (k) nextMap[k] = it
       }
       setRows((prev) =>
         prev.map((item) =>
@@ -364,6 +392,7 @@ function HostMirrorModalBody({
       )
       message.success(t.hosts.mirrorTestDoneMsg)
     } catch (e) {
+      if (testSeqRef.current[targetKey] !== seq) return
       setRows((prev) =>
         prev.map((item) =>
           item.key === targetKey ? { ...item, testing: false } : item,
@@ -428,6 +457,7 @@ function HostMirrorModalBody({
 
   const executeSave = async (pairs: MirrorPair[], applyPeerIds: string[]) => {
     setSaving(true)
+    onSavingChange(true)
     try {
       await api.saveHostMirrors(hostId, pairs, applyPeerIds)
       await qc.invalidateQueries({ queryKey: ['hosts'] })
@@ -441,11 +471,28 @@ function HostMirrorModalBody({
       showApiError(e)
     } finally {
       setSaving(false)
+      onSavingChange(false)
     }
   }
 
   const handleSaveClick = () => {
-    if (loading || loadError) return
+    if (loading || loadError || saving) return
+    const missingSourceRow = rows.find(
+      (r) =>
+        !normalizeSourceDomain(r.source) &&
+        r.urls.some((u) => Boolean(u.url.trim())),
+    )
+    if (missingSourceRow) {
+      message.warning(t.hosts.mirrorSourcePlaceholder)
+      return
+    }
+    const invalidUrlRow = rows.find((r) =>
+      r.urls.some((u) => Boolean(u.url.trim()) && !normalizeMirrorUrl(u.url)),
+    )
+    if (invalidUrlRow) {
+      message.warning(t.hosts.mirrorUrlPlaceholder)
+      return
+    }
     const pairs = buildCleanedPairs()
     const applyPeerIds = alsoApply ? selectedPeerIds : []
     const nextDockerHubUrls =
@@ -482,10 +529,14 @@ function HostMirrorModalBody({
   }
 
   const updateRowSource = (pairIdx: number, val: string) => {
+    const targetKey = rows[pairIdx]?.key
+    if (targetKey) {
+      testSeqRef.current[targetKey] = (testSeqRef.current[targetKey] ?? 0) + 1
+    }
     setRows((prev) =>
       prev.map((item, idx) =>
         idx === pairIdx
-          ? { ...item, source: val, selectedTarget: '', testMap: {} }
+          ? { ...item, source: val, selectedTarget: '', testing: false, testMap: {} }
           : item,
       ),
     )
@@ -519,7 +570,7 @@ function HostMirrorModalBody({
         if (idx !== pairIdx) return item
         const nextUrls = item.urls.map((u, uIdx) =>
           uIdx === urlIdx
-            ? { ...u, url: u.url.trim() ? normalizeMirrorUrl(u.url) : '' }
+            ? { ...u, url: u.url.trim() ? normalizeMirrorUrl(u.url) || u.url.trim() : '' }
             : u,
         )
         return { ...item, urls: nextUrls }
