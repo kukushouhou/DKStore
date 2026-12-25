@@ -50,10 +50,7 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 	}
 	execTr, ok := a.tr.(transport.ExecutableTransport)
 	if !ok {
-		return nil, &platform.UpdateError{
-			Code:    "capability_unsupported",
-			Message: i18n.EngineDetail(i18n.MsgDeleteUnsupported),
-		}
+		return nil, i18n.NewEngineError(i18n.MsgDeleteUnsupported)
 	}
 
 	plan, err := a.inspectDeletePlan(ctx, req.AppName, req.Source, req.Project)
@@ -174,7 +171,7 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 					addPendingPath(item.ID, platform.DeleteFileProjectDir, item.Path)
 					continue
 				}
-				// 若用户勾选了项目目录，但特意取消了项目目录内某个子挂载目录，则仅删除编排配置文件以保护未勾选的子目录数据
+				// 若用户勾选了项目目录，但特意取消了项目目录内某个子挂载目录，则仅删除位于项目目录内且未受保护/未被未勾选子目录覆盖的编排配置文件
 				hasUncheckedChild := false
 				for _, other := range plan.preview.Files {
 					if other.Kind == platform.DeleteFileBindMount && !other.Protected &&
@@ -185,7 +182,25 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 				}
 				if hasUncheckedChild {
 					for _, cf := range plan.resolvedCfgPaths {
-						addPendingPath("project_file:"+cf, platform.DeleteFileProjectDir, cf)
+						if !platform.IsSubPathOrSame(item.Path, cf) {
+							continue
+						}
+						skipCfg := false
+						for _, other := range plan.preview.Files {
+							if other.Protected && (other.Kind == platform.DeleteFileBindMount || other.Kind == platform.DeleteFileProjectDir) &&
+								platform.PathsOverlap(cf, other.Path) {
+								skipCfg = true
+								break
+							}
+							if other.Kind == platform.DeleteFileBindMount && !selectedSet[other.ID] &&
+								platform.IsSubPathOrSame(other.Path, cf) {
+								skipCfg = true
+								break
+							}
+						}
+						if !skipCfg {
+							addPendingPath("project_file:"+cf, platform.DeleteFileProjectDir, cf)
+						}
 					}
 				} else {
 					addPendingPath(item.ID, platform.DeleteFileProjectDir, item.Path)
@@ -217,7 +232,7 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 						Reason: reason,
 					})
 				}
-				res.Warnings = append(res.Warnings, i18n.EngineMessage(i18n.ZhCN, i18n.MsgDeleteUnsupported))
+				res.Warnings = append(res.Warnings, i18n.EngineDetail(i18n.MsgDeleteUnsupported))
 			} else if err := cleanTr.RemoveHostPaths(ctx, dedupPaths); err == nil {
 				res.RemovedFiles += len(dedupPaths)
 			} else {
@@ -282,10 +297,11 @@ func (a *Adapter) removeComposeContainersAndNetworks(
 		}
 	}
 	hasSelf := preserveProjectNetworks
+	normProj := NormalizeComposeProjectPrefix(projectName)
 	var list []containerSummary
 	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err == nil {
 		for _, cs := range list {
-			if projectName != "" && cs.Labels["com.docker.compose.project"] == projectName {
+			if matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projectName, normProj) {
 				if cs.Labels["dkstore.self"] == "true" {
 					hasSelf = true
 					delete(targetIDs, cs.ID)
@@ -319,7 +335,7 @@ func (a *Adapter) removeComposeContainersAndNetworks(
 		}
 		if a.getJSON(ctx, "/networks", &nets) == nil {
 			for _, n := range nets {
-				if n.Labels["com.docker.compose.project"] == projectName && n.ID != "" {
+				if matchesComposeProjectName(n.Labels["com.docker.compose.project"], projectName, normProj) && n.ID != "" {
 					if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/networks/"+url.PathEscape(n.ID), nil, nil); err == nil {
 						_ = resp.Body.Close()
 					}
@@ -328,6 +344,54 @@ func (a *Adapter) removeComposeContainersAndNetworks(
 		}
 	}
 	return removed, nil
+}
+
+func matchesComposeProjectName(labelProj, targetProj, targetNorm string) bool {
+	lp := strings.TrimSpace(labelProj)
+	if lp == "" {
+		return false
+	}
+	if targetProj != "" && lp == targetProj {
+		return true
+	}
+	if targetNorm != "" && NormalizeComposeProjectPrefix(lp) == targetNorm {
+		return true
+	}
+	return false
+}
+
+func matchesStandaloneDeleteContainerName(names []string, appName string) bool {
+	target := strings.TrimSpace(appName)
+	if target == "" {
+		return false
+	}
+	targetStripped := stripComposeRebuildHexPrefix(target)
+	for _, raw := range names {
+		clean := strings.TrimPrefix(strings.TrimSpace(raw), "/")
+		if clean == "" {
+			continue
+		}
+		if clean == target || stripComposeRebuildHexPrefix(clean) == targetStripped {
+			return true
+		}
+		if orig, _, ok := parseDKStoreBackupContainerName(clean); ok {
+			if orig == target || stripComposeRebuildHexPrefix(orig) == targetStripped {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isValidDeleteImageRef(ref string) bool {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.Contains(ref, "$") {
+		return false
+	}
+	if strings.HasSuffix(ref, ":") || strings.HasSuffix(ref, "@") {
+		return false
+	}
+	return true
 }
 
 func (a *Adapter) inspectDeletePlan(
@@ -363,9 +427,10 @@ func (a *Adapter) inspectDeletePlan(
 
 	var matchedSummaries []containerSummary
 	hasSelfContainer := false
+	normProj := NormalizeComposeProjectPrefix(projName)
 	for _, cs := range list {
 		if isProject {
-			if cs.Labels["com.docker.compose.project"] == projName {
+			if matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projName, normProj) {
 				if cs.Labels["dkstore.self"] == "true" {
 					hasSelfContainer = true
 					continue
@@ -374,17 +439,17 @@ func (a *Adapter) inspectDeletePlan(
 			}
 			continue
 		}
-		for _, n := range cs.Names {
-			if strings.TrimPrefix(n, "/") == appName {
-				if cs.Labels["dkstore.self"] == "true" {
-					return nil, &platform.UpdateError{
-						Code:    "vendor_managed_readonly",
-						Message: i18n.EngineDetail(i18n.MsgDockerVendorReadonly),
-					}
+		if strings.TrimSpace(cs.Labels["com.docker.compose.project"]) != "" {
+			continue
+		}
+		if matchesStandaloneDeleteContainerName(cs.Names, appName) {
+			if cs.Labels["dkstore.self"] == "true" {
+				return nil, &platform.UpdateError{
+					Code:    "vendor_managed_readonly",
+					Message: i18n.EngineDetail(i18n.MsgDockerVendorReadonly),
 				}
-				matchedSummaries = append(matchedSummaries, cs)
-				break
 			}
+			matchedSummaries = append(matchedSummaries, cs)
 		}
 	}
 	if hasSelfContainer && len(matchedSummaries) == 0 {
@@ -404,7 +469,7 @@ func (a *Adapter) inspectDeletePlan(
 	)
 	addImage := func(ref string) {
 		ref = strings.TrimSpace(ref)
-		if ref != "" && !seenImages[ref] {
+		if isValidDeleteImageRef(ref) && !seenImages[ref] {
 			seenImages[ref] = true
 			imageRefs = append(imageRefs, ref)
 		}
@@ -536,13 +601,18 @@ func (a *Adapter) inspectDeletePlan(
 		if !mountsParsed {
 			if hostCfg, ok := raw["HostConfig"].(map[string]any); ok && hostCfg != nil {
 				for _, b := range toStringSlice(hostCfg["Binds"]) {
-					parts := strings.Split(b, ":")
+					parts := SplitComposeColonFields(b)
 					if len(parts) < 2 {
 						continue
 					}
 					rw := true
-					if len(parts) >= 3 && strings.Contains(parts[2], "ro") {
-						rw = false
+					if len(parts) >= 3 {
+						for _, opt := range strings.Split(parts[2], ",") {
+							if strings.EqualFold(strings.TrimSpace(opt), "ro") {
+								rw = false
+								break
+							}
+						}
 					}
 					src := strings.TrimSpace(parts[0])
 					dst := strings.TrimSpace(parts[1])
@@ -735,7 +805,7 @@ func (a *Adapter) inspectDeletePlan(
 				continue
 			}
 			normSrc := platform.NormalizeHostPath(m.src)
-			if normSrc == "" {
+			if normSrc == "" || normSrc == "/etc/localtime" || normSrc == "/etc/timezone" {
 				continue
 			}
 			if platform.IsProtectedHostPath(normSrc) {
@@ -878,7 +948,7 @@ func extractMountsFromRawInspect(raw map[string]any) (hostPaths []string, volume
 	if !mountsParsed {
 		if hostCfg, ok := raw["HostConfig"].(map[string]any); ok && hostCfg != nil {
 			for _, b := range toStringSlice(hostCfg["Binds"]) {
-				parts := strings.Split(b, ":")
+				parts := SplitComposeColonFields(b)
 				if len(parts) < 2 {
 					continue
 				}
@@ -920,7 +990,7 @@ func (a *Adapter) collectOtherContainerMountRefsStrict(
 		}
 	}
 	for _, cs := range list {
-		if isDKStoreBackupContainer(cs.Names, "") || (skip != nil && skip(cs)) {
+		if skip != nil && skip(cs) {
 			continue
 		}
 		var paths, vols []string
@@ -1135,11 +1205,12 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 	}
 
 	var matchedSummaries []containerSummary
+	normProj := NormalizeComposeProjectPrefix(projName)
 	for _, cs := range list {
 		if cs.Labels["dkstore.self"] == "true" {
 			continue
 		}
-		if cs.Labels["com.docker.compose.project"] == projName && removedSet[strings.TrimSpace(cs.Labels["com.docker.compose.service"])] {
+		if matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projName, normProj) && removedSet[strings.TrimSpace(cs.Labels["com.docker.compose.service"])] {
 			matchedSummaries = append(matchedSummaries, cs)
 			if workDir == "" {
 				workDir = strings.TrimSpace(cs.Labels["com.docker.compose.project.working_dir"])
@@ -1177,7 +1248,7 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 	)
 	addImage := func(ref string) {
 		ref = strings.TrimSpace(ref)
-		if ref != "" && !seenImages[ref] {
+		if isValidDeleteImageRef(ref) && !seenImages[ref] {
 			seenImages[ref] = true
 			imageRefs = append(imageRefs, ref)
 		}
@@ -1309,53 +1380,102 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 		}
 	}
 
-	// 若某个被移除服务当前尚无运行/停止容器，从原配置文件补充其声明的镜像与挂载目录
+	// 若某个被移除服务当前尚无运行/停止容器，从原主配置文件及附加覆盖文件补充其声明的镜像、命名卷与挂载目录
 	if project != nil {
-		if _, origBytes, err := a.readPrimaryComposeBytes(ctx, project); err == nil {
+		var origBlobs [][]byte
+		seenOrigPaths := make(map[string]bool)
+		if primaryPath, origBytes, err := a.readPrimaryComposeBytes(ctx, project); err == nil {
+			origBlobs = append(origBlobs, origBytes)
+			if np := platform.NormalizeHostPath(primaryPath); np != "" {
+				seenOrigPaths[np] = true
+			}
+		}
+		for _, cf := range cfgFiles {
+			full := resolvePath(cleanWorkDir, cf)
+			np := platform.NormalizeHostPath(full)
+			if np == "" || seenOrigPaths[np] {
+				continue
+			}
+			if b, err := a.tr.ReadFile(ctx, full); err == nil {
+				seenOrigPaths[np] = true
+				origBlobs = append(origBlobs, b)
+			}
+		}
+		for _, origBytes := range origBlobs {
 			for svc, img := range parseComposeImages(origBytes, envVars) {
 				if removedSet[svc] {
 					addImage(img)
 				}
 			}
-			origMounts := ParseComposeServiceMounts(origBytes, cleanWorkDir, projName, envVars)
-			for _, svc := range removedServices {
-				ms, ok := origMounts[svc]
-				if !ok {
+			declVols, declBinds, _ := ParseComposeDeclaredResources(origBytes, cleanWorkDir, projName, envVars)
+			for _, dv := range declVols {
+				inRemoved := false
+				for _, svc := range dv.Services {
+					if removedSet[svc] {
+						inRemoved = true
+						break
+					}
+				}
+				if !inRemoved {
 					continue
 				}
-				for _, v := range ms.Volumes {
-					// 优先保留简洁卷名或项目前缀卷名，避免在无容器时同时塞入两条同义卷记录
-					if projName != "" && !strings.HasPrefix(v, projName+"_") {
-						continue
-					}
-					putFile(platform.DeleteFileItem{
-						ID:            "volume:" + v,
-						Kind:          platform.DeleteFileVolume,
-						Path:          v,
-						DefaultSelect: true,
-						Protected:     false,
-					})
+				defaultSel := !dv.External
+				reason := ""
+				if dv.External {
+					reason = "external_bind"
 				}
-				for _, p := range ms.HostPaths {
-					if platform.IsProtectedHostPath(p) || (cleanWorkDir != "" && platform.IsSubPathOrSame(p, cleanWorkDir)) {
-						putFile(platform.DeleteFileItem{
-							ID:            "bind:" + p,
-							Kind:          platform.DeleteFileBindMount,
-							Path:          p,
-							DefaultSelect: false,
-							Protected:     true,
-							Reason:        "system_protected",
-						})
-						continue
+				putFile(platform.DeleteFileItem{
+					ID:            "volume:" + dv.VolumeName,
+					Kind:          platform.DeleteFileVolume,
+					Path:          dv.VolumeName,
+					Target:        dv.Target,
+					DefaultSelect: defaultSel,
+					Protected:     false,
+					Reason:        reason,
+				})
+			}
+			for _, db := range declBinds {
+				inRemoved := false
+				for _, svc := range db.Services {
+					if removedSet[svc] {
+						inRemoved = true
+						break
 					}
+				}
+				if !inRemoved {
+					continue
+				}
+				p := db.HostPath
+				if platform.IsProtectedHostPath(p) || (cleanWorkDir != "" && platform.IsSubPathOrSame(p, cleanWorkDir)) {
 					putFile(platform.DeleteFileItem{
 						ID:            "bind:" + p,
 						Kind:          platform.DeleteFileBindMount,
 						Path:          p,
-						DefaultSelect: cleanWorkDir == "" || platform.IsSubPathOrSame(cleanWorkDir, p),
-						Protected:     false,
+						Target:        db.Target,
+						DefaultSelect: false,
+						Protected:     true,
+						Reason:        "system_protected",
 					})
+					continue
 				}
+				defaultSel := true
+				reason := ""
+				if db.ReadOnly {
+					defaultSel = false
+					reason = "readonly_bind"
+				} else if cleanWorkDir != "" && !platform.IsSubPathOrSame(cleanWorkDir, p) {
+					defaultSel = false
+					reason = "external_bind"
+				}
+				putFile(platform.DeleteFileItem{
+					ID:            "bind:" + p,
+					Kind:          platform.DeleteFileBindMount,
+					Path:          p,
+					Target:        db.Target,
+					DefaultSelect: defaultSel,
+					Protected:     false,
+					Reason:        reason,
+				})
 			}
 		}
 	}
@@ -1421,7 +1541,7 @@ func (a *Adapter) inspectComposeServiceRemovalPlan(
 		if removedIDSet[cs.ID] {
 			return true
 		}
-		if cs.Labels["com.docker.compose.project"] == projName && removedSet[strings.TrimSpace(cs.Labels["com.docker.compose.service"])] {
+		if matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projName, normProj) && removedSet[strings.TrimSpace(cs.Labels["com.docker.compose.service"])] {
 			return true
 		}
 		return false
@@ -1473,11 +1593,12 @@ func (a *Adapter) ensureRemovedComposeServicesDeleted(
 	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
 		return
 	}
+	normProj := NormalizeComposeProjectPrefix(projectName)
 	for _, cs := range list {
 		if cs.Labels["dkstore.self"] == "true" {
 			continue
 		}
-		if cs.Labels["com.docker.compose.project"] == projectName &&
+		if matchesComposeProjectName(cs.Labels["com.docker.compose.project"], projectName, normProj) &&
 			removedSet[strings.TrimSpace(cs.Labels["com.docker.compose.service"])] {
 			if resp, err := execTr.RequestDocker(ctx, http.MethodDelete, "/containers/"+url.PathEscape(cs.ID)+"?force=1&v=0", nil, nil); err == nil {
 				_ = resp.Body.Close()

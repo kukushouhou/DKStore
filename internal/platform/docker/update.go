@@ -1252,10 +1252,10 @@ type ComposeServiceMountSet struct {
 }
 
 func isHostMountSourceSyntax(src string) bool {
-	if src == "." || src == ".." {
+	if src == "." || src == ".." || src == "~" {
 		return true
 	}
-	if strings.HasPrefix(src, "/") || strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../") || strings.HasPrefix(src, "~/") {
+	if strings.HasPrefix(src, "/") || strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../") || strings.HasPrefix(src, "~/") || strings.HasPrefix(src, "~\\") {
 		return true
 	}
 	return len(src) >= 2 && src[1] == ':'
@@ -1263,7 +1263,7 @@ func isHostMountSourceSyntax(src string) bool {
 
 func resolveComposeMountHostPath(workDir, src string) string {
 	s := strings.TrimSpace(src)
-	if s == "" {
+	if s == "" || s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, "~\\") {
 		return ""
 	}
 	if !strings.HasPrefix(s, "/") && !(len(s) >= 2 && s[1] == ':') {

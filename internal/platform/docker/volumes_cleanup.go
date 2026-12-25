@@ -122,6 +122,9 @@ func ParseComposeDeclaredResources(
 	if effProj == "" {
 		effProj = declName
 	}
+	if effProj == "" && env != nil {
+		effProj = strings.TrimSpace(env["COMPOSE_PROJECT_NAME"])
+	}
 	if effProj == "" && strings.TrimSpace(workDir) != "" {
 		cleanWD := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(workDir), "\\", "/"), "/")
 		if base := path.Base(cleanWD); base != "" && base != "." && base != "/" {
@@ -334,7 +337,13 @@ func BuildVolumeCleanYAML(image string, withNoopContainerOpts bool, specs []Volu
 		seenVol[vn] = true
 		key := strings.TrimSpace(raw.Key)
 		if key == "" || seenKey[key] || strings.ContainsAny(key, ":/\\\x00\r\n ") {
-			key = fmt.Sprintf("v%d", i)
+			for n := i; ; n++ {
+				cand := fmt.Sprintf("v%d", n)
+				if !seenKey[cand] {
+					key = cand
+					break
+				}
+			}
 		}
 		seenKey[key] = true
 		cleanSpecs = append(cleanSpecs, VolumeCleanSpec{Key: key, VolumeName: vn})
@@ -510,24 +519,27 @@ func BuildSelectiveProjectCleanYAML(
 		volsNode.Content = nil
 	}
 
-	// 记录哪些已勾选卷已在原 services 中被挂载
-	mountedSelected := make(map[string]bool)
+	// 记录哪些顶层卷键已在原 services 中被挂载，以及已有的顶层卷键集合
+	mountedByKey := make(map[string]bool)
 	for _, v := range vols {
-		if selectedSet[v.VolumeName] && len(v.Services) > 0 {
-			mountedSelected[v.VolumeName] = true
+		if v.Key != "" && len(v.Services) > 0 {
+			mountedByKey[v.Key] = true
 		}
 	}
 
+	topDeclaredKeys := make(map[string]bool)
+	selectedTopKeyByVolName := make(map[string]string)
 	handledSelected := make(map[string]bool)
 	for i := 0; i+1 < len(volsNode.Content); i += 2 {
 		volKey := strings.TrimSpace(volsNode.Content[i].Value)
 		if volKey == "" {
 			continue
 		}
+		topDeclaredKeys[volKey] = true
 		meta := parseComposeTopVolMeta(rawDoc.Volumes[volKey], env)
 		actualName := resolveComposeVolumeName(volKey, meta, projPrefix)
-		// 兼容项目名大小写未折合的容器卷名
-		if !selectedSet[actualName] && strings.TrimSpace(projectName) != "" {
+		// 兼容项目名大小写未折合的容器卷名（仅对默认前缀命名且非外部卷生效）
+		if !selectedSet[actualName] && meta.customName == "" && !meta.external && strings.TrimSpace(projectName) != "" {
 			alt := strings.TrimSpace(projectName) + "_" + volKey
 			if selectedSet[alt] {
 				actualName = alt
@@ -542,7 +554,8 @@ func BuildSelectiveProjectCleanYAML(
 					{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: actualName},
 				},
 			}
-			if mountedSelected[actualName] {
+			selectedTopKeyByVolName[actualName] = volKey
+			if mountedByKey[volKey] {
 				handledSelected[actualName] = true
 			}
 		} else {
@@ -558,6 +571,51 @@ func BuildSelectiveProjectCleanYAML(
 		}
 	}
 
+	// 补全仅在 services 中隐式引用、未在顶层 volumes: 声明的命名卷：
+	// 未勾选的显式标为 external: true 防止 down --volumes 误删或报错，已勾选的补全非 external 声明。
+	for _, v := range vols {
+		if v.Key == "" || topDeclaredKeys[v.Key] {
+			continue
+		}
+		topDeclaredKeys[v.Key] = true
+		actualName := v.VolumeName
+		if !selectedSet[actualName] && strings.TrimSpace(projectName) != "" {
+			alt := strings.TrimSpace(projectName) + "_" + v.Key
+			if selectedSet[alt] {
+				actualName = alt
+			}
+		}
+		if selectedSet[actualName] {
+			volsNode.Content = append(volsNode.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: v.Key},
+				&yaml.Node{
+					Kind: yaml.MappingNode,
+					Content: []*yaml.Node{
+						{Kind: yaml.ScalarNode, Value: "name"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: actualName},
+					},
+				},
+			)
+			selectedTopKeyByVolName[actualName] = v.Key
+			if mountedByKey[v.Key] {
+				handledSelected[actualName] = true
+			}
+		} else {
+			volsNode.Content = append(volsNode.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: v.Key},
+				&yaml.Node{
+					Kind: yaml.MappingNode,
+					Content: []*yaml.Node{
+						{Kind: yaml.ScalarNode, Value: "external"},
+						{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"},
+						{Kind: yaml.ScalarNode, Value: "name"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: actualName},
+					},
+				},
+			)
+		}
+	}
+
 	// 对尚未被现有服务挂载的已勾选卷，追加一个仅用于 down --volumes 识别的占位服务引用
 	var extraSeq []*yaml.Node
 	extraIdx := 0
@@ -565,8 +623,21 @@ func BuildSelectiveProjectCleanYAML(
 		if handledSelected[vn] {
 			continue
 		}
+		if existingKey, ok := selectedTopKeyByVolName[vn]; ok {
+			extraSeq = append(extraSeq, &yaml.Node{
+				Kind:  yaml.ScalarNode,
+				Value: fmt.Sprintf("%s:/dkstore_vc_%d", existingKey, extraIdx),
+			})
+			extraIdx++
+			continue
+		}
 		key := fmt.Sprintf("dkstore_vc_%d", extraIdx)
+		for topDeclaredKeys[key] {
+			extraIdx++
+			key = fmt.Sprintf("dkstore_vc_%d", extraIdx)
+		}
 		extraIdx++
+		topDeclaredKeys[key] = true
 		extraSeq = append(extraSeq, &yaml.Node{
 			Kind:  yaml.ScalarNode,
 			Value: fmt.Sprintf("%s:/%s", key, key),
