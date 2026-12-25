@@ -1389,12 +1389,15 @@ func (s *Service) StartComposeUpdate(ctx context.Context, req ComposeUpdateReque
 			&repSvcKey, &svcName, &oldImageRef, &oldImageID, &oldRepoDigest, &curTagsRaw, &labelsRaw, &curVer, &curResolvedTag, &prevFindingVer,
 		)
 	}
+	// NOTE: 刻意不在此处为带 serviceKey 的整项目 Compose 更新引入额外的跨服务全应用互斥锁，
+	// 避免并发锁范围扩大引发死锁或误拦正常操作；同应用写操作底层已有串行保护。
 	if isWholeApp || svcKey == "" {
 		svcKey = appKey
 	}
 	if svcName == "" {
 		svcName = appName
 	}
+	// NOTE: 前端所有独立容器迁移入口均显式传入 serviceKey，不针对手调原始 API 缺参场景额外补查 service 表。
 	_ = repSvcKey
 
 	var oldMatched []string

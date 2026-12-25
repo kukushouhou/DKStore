@@ -1110,6 +1110,8 @@ func (a *Adapter) recreateStandalone(
 		}
 	}
 	if err := a.dsmCli.DeleteContainer(ctx, cName); err != nil {
+		// NOTE: 本机 DSM 在 StopContainer 成功紧接着 DeleteContainer 瞬态失败属极端罕见场景，
+		// 刻意不在此处自动回拉重启，避免与用户主动取消动作冲突。
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
 	}
 

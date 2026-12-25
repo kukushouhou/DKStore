@@ -1144,6 +1144,7 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 			s.notifyMu.Unlock()
 		}
 
+		// NOTE: 本地重算策略时不跨缓存强合并旧 links_json，避免缓存陈旧留下脏链接；下次正常检查会自动补齐远端 Annotations 链接。
 		_, _ = s.st.DB.ExecContext(ctx, `
 			UPDATE finding SET
 				kind=?,

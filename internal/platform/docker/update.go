@@ -1745,6 +1745,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		}
 	}
 	rollbackEnv := func(rctx context.Context) {
+		// NOTE: .env 回滚属尽力而为清理，不对“更新失败且磁盘二次写回再失败”的双重故障叠加额外报错分支。
 		if !wroteEnvFile {
 			return
 		}

@@ -1323,6 +1323,7 @@ export default function AppCard({
                       if (!lifecycleSubmitting) setPendingLifecycleAction(null)
                     }}
                   >
+                    {/* NOTE: 卡片底部重试入口以可见失败任务为准，后端重试接口已自带 retryable/vendor_managed 校验，前端不重复叠加复杂条件。 */}
                     {primaryService && primaryService.kind !== 'uncomparable' ? (
                       <Space.Compact size="small">
                         <Button

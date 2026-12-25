@@ -259,6 +259,7 @@ export default function SettingsPage() {
       )
     }
 
+    // NOTE: 重启轮询保持简洁判断，不为“进度>=85%恰好断网且后台同时失败”的双重巧合叠加复杂状态机（刷新页面即可同步真实状态）。
     const pollRunning = async () => {
       try {
         const st = await api.selfUpdateStatus(false)

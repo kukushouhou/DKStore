@@ -483,6 +483,7 @@ export const useUIStore = create<UIState>((set, get) => ({
       nextQueue[job.id] = job
 
       if (job.status === 'succeeded' || job.status === 'failed') {
+        // NOTE: 不为毫秒级“重试瞬间恰好并发回流旧终态”叠加额外时间戳状态机，避免前端任务队列卡死。
         const nextActive = { ...s.activeUpdateJobs }
         delete nextActive[job.serviceKey]
         return {

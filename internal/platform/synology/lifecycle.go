@@ -90,6 +90,7 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	// 整项目操作
 	if req.Project != nil && strings.TrimSpace(req.Project.DSMProjectID) != "" {
 		pid := strings.TrimSpace(req.Project.DSMProjectID)
+		// NOTE: 前端仅透传合法启停动作且 GetProject 失败不阻断整项目操作，避免单次瞬时查询失败卡死启停。
 		if detail, dErr := a.dsmCli.GetProject(ctx, pid); dErr == nil && detail != nil {
 			if detail.IsPackage || strings.HasPrefix(strings.TrimSpace(detail.Path), "/var/packages/") {
 				return &platform.UpdateError{

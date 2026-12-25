@@ -124,7 +124,8 @@ function DeleteAppModalBody({
     let cancelled = false
     const removal = composeRemovalRef.current
     const reqPromise = removal
-      ? api.previewComposeRemoval({
+      ? // NOTE: 服务移除预览直接基于宿主机已落盘的 .env 评估挂载引用，不额外向预览接口透传未保存草稿 envContent。
+        api.previewComposeRemoval({
           appKey,
           services: removal.removedServices,
           newContent: removal.newContent,

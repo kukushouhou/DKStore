@@ -787,6 +787,7 @@ export default function ConfigVisualEditor({
   }, [onValidationChange, validationState.hasBlockers, validationState.summary])
 
   const emitServiceChange = (svcName: string, draft: EditableServiceConfig) => {
+    // NOTE: 保持预测文本生成轻量，不额外透传 externalVolumes 集合耦合父组件状态（极小众先填半行再切宿主机卷场景可接受）。
     const predicted =
       mode === 'yaml'
         ? patchComposeServiceInYaml(textValue, svcName, draft)

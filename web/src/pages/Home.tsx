@@ -758,6 +758,7 @@ export default function HomePage() {
         <Space size={8} wrap>
           <Button
             icon={<PlusOutlined />}
+            // NOTE: CreateContainerModal 内部已对无效/已删 hostId 做自动兜底选择，此处直接透传 hostFilter 即可。
             onClick={() => openCreateModal(hostFilter || undefined)}
           >
             {t.home.createBtn}

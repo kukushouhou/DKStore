@@ -2140,6 +2140,7 @@ export default function ContainersPage() {
         hostName={deletingApp?.hostName ?? ''}
         source={deletingApp?.source ?? 'standalone'}
         isProjectHint={
+          // NOTE: Compose/群晖项目已由 source 准确判定；不额外穿透裁剪前的 origApp，极罕见“非项目多容器筛选剩 1 个”不影响删除安全。
           Boolean(deletingApp) &&
           (deletingApp!.source === 'compose' ||
             deletingApp!.source === 'dsm_project' ||

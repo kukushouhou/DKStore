@@ -105,6 +105,7 @@ function isStatefulOrBackgroundItem(item: CustomUrlInheritCandidate): boolean {
   }
   const svc = (item.service || item.name || '').trim()
   if (STATEFUL_OR_BG_NAME_RE.test(svc)) return true
+  // NOTE: 首页服务已由 isStateful/isDatabase/roleKind 及服务名规则覆盖，不额外扩张 imageRef 推断逻辑。
   const imgRepo = ((item.image || '').split('@')[0].split(':')[0].split('/').pop() || '').trim()
   if (STATEFUL_OR_BG_NAME_RE.test(imgRepo)) return true
   return false

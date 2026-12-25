@@ -94,6 +94,7 @@ export default function HistoryPage() {
   const extractTextColor = getExtractTextColor(token.colorBgContainer)
 
   // 同一项目/容器仅在其“最新一条记录仍是失败”且当前未在执行更新时才展示「重试」按钮
+  // NOTE: 直接基于 4 秒轮询的持久化列表计算可重试集合，不与 SSE 瞬态队列强耦合，避免引入额外前端状态竞争。
   const retryableJobIds = useMemo(() => {
     const items = updatesQuery.data?.items ?? []
     const seenSvc = new Set<string>()
