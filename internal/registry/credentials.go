@@ -551,8 +551,10 @@ func (c *Client) probeWithExplicitCred(
 				}
 			} else if idx := strings.Index(targetURL, "/v2/"); idx > 0 {
 				v2URL := targetURL[:idx+4]
-				if v2Code, v2Err := c.probeWithExplicitCred(ctx, regHost, v2URL, http.MethodGet, "application/json", cred, fallbackBearerScope); v2Err == nil && (v2Code == http.StatusUnauthorized || v2Code == http.StatusForbidden) {
-					return v2Code, nil
+				v2Code, v2Err := c.probeWithExplicitCred(ctx, regHost, v2URL, http.MethodGet, "application/json", cred, fallbackBearerScope)
+				var re *RegistryError
+				if v2Code == http.StatusUnauthorized || v2Code == http.StatusForbidden || (errors.As(v2Err, &re) && re.Kind == ErrAuthRequired) {
+					return v2Code, v2Err
 				}
 			}
 		}

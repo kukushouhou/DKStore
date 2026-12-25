@@ -687,7 +687,7 @@ function tokenizeShell(raw: string): string[] {
       continue
     }
     if (quote === '"') {
-      if (ch === '\\' && i + 1 < joined.length) {
+      if (ch === '\\' && i + 1 < joined.length && /["\\$`]/.test(joined[i + 1])) {
         cur += joined[++i]
       } else if (ch === '"') {
         quote = null
@@ -1090,7 +1090,12 @@ export function parseDockerRunCommand(
         out.extraFlags.push(`${t} ${shellQuote(toks[i + 1])}`)
         i += 2
       } else {
-        out.extraFlags.push(t)
+        const eqIdx = t.indexOf('=')
+        if (eqIdx > 0) {
+          out.extraFlags.push(`${t.slice(0, eqIdx)}=${shellQuote(t.slice(eqIdx + 1))}`)
+        } else {
+          out.extraFlags.push(shellQuote(t))
+        }
         i++
       }
       continue
@@ -1250,8 +1255,9 @@ function escapeYamlDoubleQuoted(val: string): string {
 function formatYamlScalar(val: string): string {
   if (val === '') return '""'
   if (
-    /[:#{}[\],&*?|<>=!%@`\\\r\n\t]|^\s|\s$/.test(val) ||
-    /^(true|false|null|yes|no|on|off|\d+(\.\d+)?)$/i.test(val)
+    /[:#{}[\],&*?|<>=!%@`"'\\\r\n\t]|^\s|\s$/.test(val) ||
+    /^(true|false|null|~|yes|no|on|off|\d+(\.\d+)?)$/i.test(val) ||
+    /^[-?](?:\s|$)|^(?:---|\.\.\.)$/.test(val)
   ) {
     return `"${escapeYamlDoubleQuoted(val)}"`
   }

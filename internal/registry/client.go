@@ -867,9 +867,9 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 		recent, err = c.fetchFullTagsForModal(ctx, ref, opts.Remote)
 	} else {
 		recent, err = c.FetchRecentTags(ctx, ref, 5, opts.Remote)
-		if err != nil && opts.Remote {
+		if err != nil && opts.Remote && q == "" {
 			// 若远端刷新偶发网络波动但本地尚有缓存且非强制搜词，尝试降级读取缓存；搜词场景在 Docker Hub 下继续走按名检索
-			if fallback, fbErr := c.FetchRecentTags(ctx, ref, 5, false); fbErr == nil && len(fallback) > 0 && q == "" {
+			if fallback, fbErr := c.FetchRecentTags(ctx, ref, 5, false); fbErr == nil && len(fallback) > 0 {
 				recent = fallback
 				err = nil
 			}
@@ -973,8 +973,12 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 	if effectiveSort == "time" {
 		cleanedDefault = buildCleanDefaultTags(combined, ref, scopePrefix, includePre, effectiveSort)
 	}
+	cleanPre := cleanedFull
+	if !includePre {
+		cleanPre = buildCleanDefaultTags(combined, ref, scopePrefix, true, "version")
+	}
 	highestStable := pickScopedHighestTag(cleanedDefault, combined, ref, scopePrefix, false)
-	highestPre := pickScopedHighestTag(cleanedDefault, combined, ref, scopePrefix, true)
+	highestPre := pickScopedHighestTag(cleanPre, combined, ref, scopePrefix, true)
 	highest := highestStable
 	if includePre || curPrerelease {
 		if highestPre != "" {
