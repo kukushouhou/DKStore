@@ -534,7 +534,11 @@ function CreateContainerModalBody({
   const [submittingInstall, setSubmittingInstall] = useState(false)
   const preparedSignatureRef = useRef<string>('')
   const preparedBaseSigRef = useRef<string>('')
-  const preparedNameDirRef = useRef<{ name: string; dir: string }>({ name: '', dir: '' })
+  const preparedNameDirRef = useRef<{ name: string; dir: string; cleanResiduals: boolean }>({
+    name: '',
+    dir: '',
+    cleanResiduals: false,
+  })
 
   // Step 5: 实时安装进度状态
   const [createdJobId, setCreatedJobId] = useState<string>('')
@@ -671,6 +675,11 @@ function CreateContainerModalBody({
       lastCheckedComposeDirRef.current = checkSig
     }
 
+    const cleanResiduals =
+      effectiveMode === 'compose' &&
+      isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice) &&
+      Boolean(activeChoice?.cleanResiduals)
+
     const baseSig = JSON.stringify({
       hostId: selectedHostId,
       sourceKind,
@@ -682,6 +691,7 @@ function CreateContainerModalBody({
       baseSig,
       name: cleanName,
       dir: cleanDir,
+      cleanResiduals,
     })
 
     if (preparedSignatureRef.current === sig) {
@@ -690,10 +700,11 @@ function CreateContainerModalBody({
       return
     }
 
-    // 若仅在第 3 步修改了项目名/容器名或存放目录（镜像、来源与运行方式未变），保留第 4 步已填写的参数而不重头覆盖
+    // 若仅在第 3 步修改了项目名/容器名、存放目录或残留清理选项（镜像、来源与运行方式未变），保留第 4 步已填写的参数而不重头覆盖
     if (preparedBaseSigRef.current === baseSig) {
       const prevName = preparedNameDirRef.current.name
       const prevDir = preparedNameDirRef.current.dir
+      const prevCleanResiduals = preparedNameDirRef.current.cleanResiduals
       if (effectiveMode === 'compose') {
         if (!envPathDirty || !envPath.trim() || (prevDir && envPath.trim() === `${prevDir}/.env`)) {
           setEnvPath(`${cleanDir}/.env`)
@@ -720,6 +731,25 @@ function CreateContainerModalBody({
           setYamlText((cur) => renameYaml(cur))
           setOrigYamlText((cur) => renameYaml(cur))
         }
+        if (envText === origEnvText) {
+          if (cleanResiduals) {
+            setEnvText('')
+            setOrigEnvText('')
+          } else if ((dirChanged || prevCleanResiduals) && selectedHostId && cleanDir) {
+            setLoadingStep4(true)
+            try {
+              const existingEnv = await api.readHostFile(selectedHostId, `${cleanDir}/.env`)
+              const content = existingEnv?.content || ''
+              setEnvText(content)
+              setOrigEnvText(content)
+            } catch {
+              setEnvText('')
+              setOrigEnvText('')
+            } finally {
+              setLoadingStep4(false)
+            }
+          }
+        }
       } else if (cmdCfg) {
         const nextCmd = cloneEditableConfig(cmdCfg)
         if (!nextCmd.name.trim() || nextCmd.name.trim() === prevName) {
@@ -737,7 +767,7 @@ function CreateContainerModalBody({
         }
       }
       preparedSignatureRef.current = sig
-      preparedNameDirRef.current = { name: cleanName, dir: cleanDir }
+      preparedNameDirRef.current = { name: cleanName, dir: cleanDir, cleanResiduals }
       setStep(4)
       setMaxReachedStep((m) => Math.max(m, 4))
       return
@@ -755,23 +785,26 @@ function CreateContainerModalBody({
         setOrigEnvText('')
       }
       // 保留旧数据覆盖安装时，提前读取目标目录已有 .env，避免以空串提交把线上 .env 截断为 0 字节
-      const keepExistingEnv =
-        effectiveMode === 'compose' &&
-        selectedHostId &&
-        !(
-          isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice) &&
-          activeChoice?.cleanResiduals
-        )
+      const keepExistingEnv = effectiveMode === 'compose' && selectedHostId && !cleanResiduals
       if (keepExistingEnv) {
         try {
           const existingEnv = await api.readHostFile(selectedHostId, `${cleanDir}/.env`)
           if (existingEnv?.content) {
             setEnvText(existingEnv.content)
             setOrigEnvText(existingEnv.content)
+          } else if (envText === origEnvText) {
+            setEnvText('')
+            setOrigEnvText('')
           }
         } catch {
-          // 目标目录尚无 .env 时忽略
+          if (envText === origEnvText) {
+            setEnvText('')
+            setOrigEnvText('')
+          }
         }
+      } else if (cleanResiduals && envText === origEnvText) {
+        setEnvText('')
+        setOrigEnvText('')
       }
       setSwitchedFromStandaloneStep4(false)
       if (sourceKind === 'compose') {
@@ -863,7 +896,7 @@ function CreateContainerModalBody({
       }
 
       preparedBaseSigRef.current = baseSig
-      preparedNameDirRef.current = { name: cleanName, dir: cleanDir }
+      preparedNameDirRef.current = { name: cleanName, dir: cleanDir, cleanResiduals }
       preparedSignatureRef.current = sig
       setStep(4)
       setMaxReachedStep((m) => Math.max(m, 4))
@@ -1460,11 +1493,12 @@ function CreateContainerModalBody({
       mode: 'compose',
     })
     preparedBaseSigRef.current = nextBaseSig
-    preparedNameDirRef.current = { name: cleanName, dir: targetDir }
+    preparedNameDirRef.current = { name: cleanName, dir: targetDir, cleanResiduals: false }
     preparedSignatureRef.current = JSON.stringify({
       baseSig: nextBaseSig,
       name: cleanName,
       dir: targetDir,
+      cleanResiduals: false,
     })
     message.success(t.createContainer.switchedToComposeToast)
   }

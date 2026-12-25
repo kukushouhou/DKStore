@@ -336,6 +336,32 @@ export interface DeviceRowValidation {
   isInvalidContainerPath: boolean
 }
 
+export function isCdiDeviceSpec(raw: string): boolean {
+  const s = raw.trim()
+  return Boolean(s) && !s.startsWith('/') && s.includes('=')
+}
+
+function formatPortHostIpPrefix(hostIp?: string): string {
+  const ip = (hostIp ?? '').trim()
+  if (!ip) return ''
+  if (ip.includes(':') && !ip.startsWith('[') && !ip.includes('$')) {
+    return `[${ip}]:`
+  }
+  return `${ip}:`
+}
+
+function formatDeviceSpec(d: ServiceDeviceItem): string {
+  const hp = d.hostPath.trim()
+  const rawCp = d.containerPath.trim()
+  const perm = d.permissions?.trim()
+  const permPart = perm && perm !== 'rwm' ? `:${perm}` : ''
+  if (isCdiDeviceSpec(hp) && (!rawCp || rawCp === hp) && !permPart) {
+    return hp
+  }
+  const cp = rawCp || hp
+  return `${hp || cp}:${cp || hp}${permPart}`
+}
+
 export function validateDeviceRow(
   d: ServiceDeviceItem,
   _opts: {
@@ -610,10 +636,10 @@ export function buildDockerRunCommand(cfg: EditableServiceConfig): string {
       const hp = p.hostPort.trim()
       const cp = p.containerPort.trim()
       if (!hp && !cp) continue
-      const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
+      const ipPart = formatPortHostIpPrefix(p.hostIp)
       const proto = (p.protocol || 'tcp').toLowerCase()
       const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-      const portSpec = hp ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
+      const portSpec = hp || ipPart ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
       parts.push(`-p ${shellQuote(portSpec)}`)
     }
   }
@@ -633,11 +659,9 @@ export function buildDockerRunCommand(cfg: EditableServiceConfig): string {
   }
   for (const d of cfg.devices) {
     const hp = d.hostPath.trim()
-    const cp = (d.containerPath || d.hostPath).trim()
+    const cp = d.containerPath.trim()
     if (!hp && !cp) continue
-    const permPart =
-      d.permissions && d.permissions !== 'rwm' ? `:${d.permissions.trim()}` : ''
-    parts.push(`--device ${shellQuote(`${hp || cp}:${cp || hp}${permPart}`)}`)
+    parts.push(`--device ${shellQuote(formatDeviceSpec(d))}`)
   }
   if (cfg.image.trim()) {
     parts.push(shellQuote(cfg.image.trim()))
@@ -855,6 +879,9 @@ export function parseDeviceSpec(raw: string): ServiceDeviceItem {
   }
   if (parts.length === 2) {
     return { hostPath: parts[0].trim(), containerPath: parts[1].trim() }
+  }
+  if (isCdiDeviceSpec(s)) {
+    return { hostPath: s, containerPath: '' }
   }
   return { hostPath: s, containerPath: s }
 }
@@ -1866,10 +1893,10 @@ export function patchComposeServiceInYaml(
       for (const p of validPorts) {
         const hp = p.hostPort.trim()
         const cp = p.containerPort.trim()
-        const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
+        const ipPart = formatPortHostIpPrefix(p.hostIp)
         const proto = (p.protocol || 'tcp').toLowerCase()
         const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-        const spec = hp ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
+        const spec = hp || ipPart ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
         pLines.push(`${itemPad}- "${escapeYamlDoubleQuoted(spec)}"`)
       }
       applyKeyPatch(work, 'ports', pLines)
@@ -1956,11 +1983,7 @@ export function patchComposeServiceInYaml(
     } else {
       const dLines = [`${pad}devices:`]
       for (const d of validDevs) {
-        const hp = d.hostPath.trim()
-        const cp = (d.containerPath || d.hostPath).trim()
-        const permPart =
-          d.permissions && d.permissions !== 'rwm' ? `:${d.permissions.trim()}` : ''
-        dLines.push(`${itemPad}- "${escapeYamlDoubleQuoted(`${hp || cp}:${cp || hp}${permPart}`)}"`)
+        dLines.push(`${itemPad}- "${escapeYamlDoubleQuoted(formatDeviceSpec(d))}"`)
       }
       applyKeyPatch(work, 'devices', dLines)
     }
@@ -2165,10 +2188,10 @@ export function buildComposeYamlFromConfig(
     for (const p of validPorts) {
       const hp = p.hostPort.trim()
       const cp = p.containerPort.trim()
-      const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
+      const ipPart = formatPortHostIpPrefix(p.hostIp)
       const proto = (p.protocol || 'tcp').toLowerCase()
       const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-      const spec = hp ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
+      const spec = hp || ipPart ? `${ipPart}${hp}:${cp}${protoPart}` : `${cp}${protoPart}`
       lines.push(`      - "${escapeYamlDoubleQuoted(spec)}"`)
     }
   }
@@ -2215,11 +2238,7 @@ export function buildComposeYamlFromConfig(
   if (validDevs.length > 0) {
     lines.push('    devices:')
     for (const d of validDevs) {
-      const hp = d.hostPath.trim()
-      const cp = (d.containerPath || d.hostPath).trim()
-      const permPart =
-        d.permissions && d.permissions !== 'rwm' ? `:${d.permissions.trim()}` : ''
-      lines.push(`      - "${escapeYamlDoubleQuoted(`${hp || cp}:${cp || hp}${permPart}`)}"`)
+      lines.push(`      - "${escapeYamlDoubleQuoted(formatDeviceSpec(d))}"`)
     }
   }
 

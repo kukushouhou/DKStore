@@ -218,18 +218,35 @@ export default function RegistryCredentialModal({
     t.settings.credScopeSingleImage,
   ])
 
-  // 当用户输入镜像地址变化时，若当前选中项不在候选列表中，自动默认选中命名空间级（或首个有效项）
-  useEffect(() => {
-    if (scopeOptions.length === 0) {
+  const handleRawAddressChange = (nextRaw: string) => {
+    setRawAddress(nextRaw)
+    setTestResult(null)
+    const nextParsed = parseRegistryInputRef(nextRaw)
+    const { domain, segments } = nextParsed
+    if (!domain) {
       setSelectedScope('')
       return
     }
-    if (scopeOptions.some((o) => o.value === selectedScope)) {
+    const multiTenant = isMultiTenantPublicDomain(domain)
+    const candidateValues: string[] = []
+    if (!multiTenant && (domain.includes('.') || domain.includes(':') || domain === 'localhost')) {
+      candidateValues.push(domain)
+    }
+    const nsVal = segments.length >= 1 ? `${domain}/${segments[0]}` : ''
+    if (nsVal) {
+      candidateValues.push(nsVal)
+    }
+    if (segments.length >= 2) {
+      candidateValues.push(`${domain}/${segments.join('/')}`)
+    }
+    if (candidateValues.length === 0) {
+      setSelectedScope('')
       return
     }
-    const nsOpt = scopeOptions.find((o) => o.desc === t.settings.credScopeNamespace)
-    setSelectedScope((nsOpt ?? scopeOptions[0]).value)
-  }, [scopeOptions, selectedScope, t.settings.credScopeNamespace])
+    if (!candidateValues.includes(selectedScope)) {
+      setSelectedScope(nsVal || candidateValues[0])
+    }
+  }
 
   const detectedKind: 'github' | 'docker' | 'aliyun' | 'tencent' | 'generic' = useMemo(() => {
     const d = parsedRef.domain
@@ -519,10 +536,7 @@ export default function RegistryCredentialModal({
                 </label>
                 <Input
                   value={rawAddress}
-                  onChange={(e) => {
-                    setRawAddress(e.target.value)
-                    setTestResult(null)
-                  }}
+                  onChange={(e) => handleRawAddressChange(e.target.value)}
                   placeholder={t.settings.credImageInputPh}
                   style={{ fontFamily: token.fontFamilyCode, fontSize: 12.5 }}
                   autoFocus={!isEditing}

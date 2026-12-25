@@ -44,6 +44,7 @@ import {
   generateRandomHexSecret,
   getVolumeAccessMode,
   isBindMountPath,
+  isCdiDeviceSpec,
   isDsmStandaloneUnsupportedBindPath,
   isSensitiveVarName,
   isValidResolvedPortSpec,
@@ -3887,10 +3888,17 @@ export default function ConfigVisualEditor({
                                   const prevHost = d.devices[idx].hostPath
                                   if (
                                     !isUpdateScene &&
+                                    !isCdiDeviceSpec(nextHost) &&
                                     (!d.devices[idx].containerPath ||
                                       d.devices[idx].containerPath === prevHost)
                                   ) {
                                     d.devices[idx].containerPath = nextHost
+                                  } else if (
+                                    !isUpdateScene &&
+                                    isCdiDeviceSpec(nextHost) &&
+                                    d.devices[idx].containerPath === prevHost
+                                  ) {
+                                    d.devices[idx].containerPath = ''
                                   }
                                   d.devices[idx].hostPath = nextHost
                                 })
