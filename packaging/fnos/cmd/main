@@ -70,12 +70,28 @@ start_app() {
     local pid="$!"
     printf "%s" "${pid}" > "${PID_FILE}"
     local wait_ms=0
-    while [ ! -S "${SOCKET_PATH}" ] && is_dkstore_pid "${pid}" && [ "${wait_ms}" -lt 80 ]; do
+    while [ ! -S "${SOCKET_PATH}" ] && is_dkstore_pid "${pid}" && [ "${wait_ms}" -lt 150 ]; do
         sleep 0.1
         wait_ms=$((wait_ms + 1))
     done
     if ! is_dkstore_pid "${pid}" || [ ! -S "${SOCKET_PATH}" ]; then
         log_msg "DKStore failed to start or crashed before socket ready (pid=${pid})"
+        if is_dkstore_pid "${pid}"; then
+            kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1 || true
+            local w=0
+            while is_dkstore_pid "${pid}" && [ "${w}" -lt 50 ]; do
+                sleep 0.1
+                w=$((w + 1))
+            done
+            if is_dkstore_pid "${pid}"; then
+                kill -KILL "${pid}" >> "${LOG_FILE}" 2>&1 || true
+                w=0
+                while is_dkstore_pid "${pid}" && [ "${w}" -lt 20 ]; do
+                    sleep 0.1
+                    w=$((w + 1))
+                done
+            fi
+        fi
         rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
         return 1
     fi

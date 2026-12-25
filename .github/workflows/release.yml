@@ -23,6 +23,7 @@ jobs:
       is_prerelease: ${{ steps.check.outputs.is_prerelease }}
       pre_channel: ${{ steps.check.outputs.pre_channel }}
       need_tag: ${{ steps.check.outputs.need_tag }}
+      target_sha: ${{ steps.check.outputs.target_sha }}
       repo_lower: ${{ steps.check.outputs.repo_lower }}
     steps:
       - uses: actions/checkout@v4
@@ -36,6 +37,7 @@ jobs:
         run: |
           VERSION=""
           NEED_TAG="false"
+          TARGET_SHA="${GITHUB_SHA}"
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/}"
@@ -71,7 +73,9 @@ jobs:
                 exit 0
               fi
             else
+              echo "Tag ${VERSION} already exists at ${TAG_SHA}; workflow_dispatch will check out and build ${TAG_SHA}."
               NEED_TAG="false"
+              TARGET_SHA="${TAG_SHA}"
             fi
           fi
 
@@ -95,6 +99,7 @@ jobs:
           echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
           echo "pre_channel=${PRE_CHAN}" >> "$GITHUB_OUTPUT"
           echo "need_tag=${NEED_TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
           echo "repo_lower=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
   release:
@@ -107,6 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.detect.outputs.target_sha }}
           fetch-depth: 0
 
       - uses: actions/setup-node@v4
@@ -144,19 +150,20 @@ jobs:
         if: needs.detect.outputs.need_tag == 'true'
         env:
           TAG_NAME: ${{ needs.detect.outputs.version }}
+          TARGET_SHA: ${{ needs.detect.outputs.target_sha }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null; then
             TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG_NAME}")"
-            if [[ "${TAG_SHA}" == "${GITHUB_SHA}" ]]; then
-              echo "Tag ${TAG_NAME} already points to ${GITHUB_SHA}; skipping tag creation."
+            if [[ "${TAG_SHA}" == "${TARGET_SHA}" ]]; then
+              echo "Tag ${TAG_NAME} already points to ${TARGET_SHA}; skipping tag creation."
               exit 0
             fi
-            echo "Tag ${TAG_NAME} already exists and points to ${TAG_SHA} (expected ${GITHUB_SHA})." >&2
+            echo "Tag ${TAG_NAME} already exists and points to ${TAG_SHA} (expected ${TARGET_SHA})." >&2
             exit 1
           fi
-          git tag -a "${TAG_NAME}" "${GITHUB_SHA}" -m "Release ${TAG_NAME}"
+          git tag -a "${TAG_NAME}" "${TARGET_SHA}" -m "Release ${TAG_NAME}"
           git push origin "${TAG_NAME}"
 
       - name: Create GitHub Release
@@ -191,10 +198,12 @@ jobs:
 
       - name: Update rolling prerelease manifest pointer for beta self-updates
         if: needs.detect.outputs.is_prerelease == 'true'
+        env:
+          TARGET_SHA: ${{ needs.detect.outputs.target_sha }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f prerelease "${GITHUB_SHA}"
+          git tag -f prerelease "${TARGET_SHA}"
           git push -f origin prerelease
 
       - name: Publish rolling prerelease manifest asset
@@ -217,21 +226,38 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLEAN_VER: ${{ needs.detect.outputs.clean_version }}
         run: |
-          GRADUATE="true"
+          GRADUATE="false"
           EXTRA_CHAN=""
-          if gh release download prerelease -p latest.json -O /tmp/active_pre.json 2>/dev/null; then
-            read -r GRADUATE EXTRA_CHAN < <(python3 -c '
+          VIEW_ERR=""
+          if ! VIEW_ERR="$(gh release view prerelease --repo "${{ github.repository }}" --json tagName 2>&1)"; then
+            if printf '%s' "${VIEW_ERR}" | grep -qi "release not found"; then
+              echo "No active prerelease channel found; nothing to graduate."
+            else
+              echo "Warning: failed to query prerelease channel (${VIEW_ERR}); keeping prerelease untouched." >&2
+            fi
+          else
+            if gh release download prerelease --repo "${{ github.repository }}" -p latest.json -O /tmp/active_pre.json --clobber; then
+              if ! read -r GRADUATE EXTRA_CHAN < <(python3 -c '
           import json, re, sys
-          cur = tuple(int(x) for x in sys.argv[1].split("-")[0].split(".")[:3])
-          pre_raw = json.load(open("/tmp/active_pre.json")).get("version", "").lstrip("vV").strip()
-          m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(rc|beta|alpha))?", pre_raw, re.I)
-          if not m:
-              print("true ")
-          else:
-              pre_base = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-              chan = (m.group(4) or "").lower()
-              print(("true" if cur >= pre_base else "false") + " " + chan)
-          ' "${CLEAN_VER}")
+          try:
+              cur = tuple(int(x) for x in sys.argv[1].split("-")[0].split(".")[:3])
+              pre_raw = str(json.load(open("/tmp/active_pre.json")).get("version", "")).lstrip("vV").strip()
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(rc|beta|alpha))?", pre_raw, re.I)
+              if not m:
+                  print("false ")
+              else:
+                  pre_base = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                  chan = (m.group(4) or "").lower()
+                  print(("true" if cur >= pre_base else "false") + " " + chan)
+          except Exception:
+              print("false ")
+          ' "${CLEAN_VER}"); then
+                GRADUATE="false"
+                EXTRA_CHAN=""
+              fi
+            else
+              echo "Warning: failed to download prerelease latest.json; keeping prerelease untouched." >&2
+            fi
           fi
           echo "graduate=${GRADUATE}" >> "$GITHUB_OUTPUT"
           echo "graduated_chan=${EXTRA_CHAN}" >> "$GITHUB_OUTPUT"
@@ -241,7 +267,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete prerelease --cleanup-tag -y || true
+          gh release delete prerelease --repo "${{ github.repository }}" --cleanup-tag -y || true
 
       - name: Prepare GHCR Docker tags (protect :latest on pre-releases)
         id: docker_tags
@@ -253,8 +279,9 @@ jobs:
           PRE_CHAN: ${{ needs.detect.outputs.pre_channel }}
           GRADUATE_PRE: ${{ steps.pre_check.outputs.graduate }}
           GRAD_CHAN: ${{ steps.pre_check.outputs.graduated_chan }}
+          TARGET_SHA: ${{ needs.detect.outputs.target_sha }}
         run: |
-          echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${TARGET_SHA::7}" >> "$GITHUB_OUTPUT"
           {
             echo "tags<<EOF"
             echo "ghcr.io/${REPO_LOWER}:${VER_TAG}"
@@ -266,8 +293,10 @@ jobs:
             else
               echo "ghcr.io/${REPO_LOWER}:latest"
               if [[ "${GRADUATE_PRE}" == "true" ]]; then
+                echo "ghcr.io/${REPO_LOWER}:alpha"
                 echo "ghcr.io/${REPO_LOWER}:beta"
-                if [[ -n "${GRAD_CHAN}" && "${GRAD_CHAN}" != "beta" ]]; then
+                echo "ghcr.io/${REPO_LOWER}:rc"
+                if [[ -n "${GRAD_CHAN}" && "${GRAD_CHAN}" != "alpha" && "${GRAD_CHAN}" != "beta" && "${GRAD_CHAN}" != "rc" ]]; then
                   echo "ghcr.io/${REPO_LOWER}:${GRAD_CHAN}"
                 fi
               fi

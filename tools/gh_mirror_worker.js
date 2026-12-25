@@ -56,9 +56,15 @@ export default {
       });
     }
 
+    const normalizeLeadingHttps = (p) =>
+      p.replace(/^\/https:\/(?!\/)/i, '/https://');
+
+    const normalizedPath = normalizeLeadingHttps(url.pathname);
+    const normalizedDecodedPath = normalizeLeadingHttps(decodedPath);
+
     if (
-      !url.pathname.toLowerCase().startsWith(ALLOWED_PREFIX) ||
-      !decodedPath.toLowerCase().startsWith(ALLOWED_PREFIX)
+      !normalizedPath.toLowerCase().startsWith(ALLOWED_PREFIX) ||
+      !normalizedDecodedPath.toLowerCase().startsWith(ALLOWED_PREFIX)
     ) {
       return new Response('Forbidden: Only kukushouhou/DKStore releases are allowed.', {
         status: 403,
@@ -66,7 +72,31 @@ export default {
       });
     }
 
-    const targetUrl = url.pathname.slice(1) + url.search;
+    let parsedTarget;
+    try {
+      parsedTarget = new URL(normalizedPath.slice(1) + url.search);
+    } catch {
+      return new Response('Bad Request: Invalid target URL.', {
+        status: 400,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+
+    if (
+      parsedTarget.protocol !== 'https:' ||
+      parsedTarget.hostname.toLowerCase() !== 'github.com' ||
+      parsedTarget.port !== '' ||
+      parsedTarget.username !== '' ||
+      parsedTarget.password !== '' ||
+      !parsedTarget.pathname.toLowerCase().startsWith('/kukushouhou/dkstore/releases/')
+    ) {
+      return new Response('Forbidden: Only kukushouhou/DKStore releases are allowed.', {
+        status: 403,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+
+    const targetUrl = parsedTarget.toString();
     const reqHeaders = new Headers();
     const range = request.headers.get('Range');
     if (range) reqHeaders.set('Range', range);

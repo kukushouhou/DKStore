@@ -27,7 +27,22 @@ define Package/luci-app-dkstore/conffiles
 endef
 
 define Build/Compile
-	true
+	@if [ ! -x "$(PKG_BUILD_DIR)/dkstore" ]; then \
+		if [ -f "$(CURDIR)/../../go.mod" ]; then \
+			GOARCH_VAL="amd64"; GOARM_VAL=""; \
+			case "$(ARCH)" in \
+				aarch64) GOARCH_VAL="arm64" ;; \
+				x86_64) GOARCH_VAL="amd64" ;; \
+				arm*) GOARCH_VAL="arm"; GOARM_VAL="7" ;; \
+			esac; \
+			cd "$(CURDIR)/../.." && CGO_ENABLED=0 GOOS=linux GOARCH="$$GOARCH_VAL" GOARM="$$GOARM_VAL" \
+				go build -trimpath -ldflags="-s -w -X github.com/kukushouhou/DKStore/internal/version.Version=v$(PKG_VERSION)" \
+				-o "$(PKG_BUILD_DIR)/dkstore" ./cmd/dkstore; \
+		else \
+			echo "Error: $(PKG_BUILD_DIR)/dkstore not found and repository go.mod unavailable." >&2; \
+			exit 1; \
+		fi; \
+	fi
 endef
 
 define Package/luci-app-dkstore/install

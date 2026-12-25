@@ -13,10 +13,33 @@ start_service() {
 	config_get port 'main' 'port' '8090'
 	config_get data_dir 'main' 'data_dir' '/etc/dkstore'
 
-	mkdir -p "$data_dir"
-	chmod 700 "$data_dir"
-	mkdir -p /var/run/dkstore
-	chmod 700 /var/run/dkstore
+	# 校验 data_dir 必须为非根绝对路径且不含 .. 路径段，非法时回退默认目录
+	case "$data_dir" in
+		/*)
+			case "$data_dir" in
+				'/'|'/.'|'/..'|*/..|*/../*)
+					data_dir='/etc/dkstore'
+					;;
+				*[!/.]*)
+					;;
+				*)
+					data_dir='/etc/dkstore'
+					;;
+			esac
+			;;
+		*)
+			data_dir='/etc/dkstore'
+			;;
+	esac
+
+	if [ ! -d "$data_dir" ]; then
+		mkdir -p "$data_dir"
+		chmod 700 "$data_dir"
+	fi
+	if [ ! -d /var/run/dkstore ]; then
+		mkdir -p /var/run/dkstore
+		chmod 700 /var/run/dkstore
+	fi
 
 	procd_open_instance
 	procd_set_param command /usr/bin/dkstore --listen ":${port}" --unix-socket /var/run/dkstore/app.sock --data "$data_dir"

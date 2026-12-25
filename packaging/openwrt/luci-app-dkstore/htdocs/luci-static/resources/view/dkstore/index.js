@@ -8,6 +8,12 @@ var callLaunch = rpc.declare({
 	expect: { '': {} }
 });
 
+var callStatus = rpc.declare({
+	object: 'luci.dkstore',
+	method: 'status',
+	expect: { '': {} }
+});
+
 function isZh() {
 	var lang = (document.documentElement.getAttribute('lang') || navigator.language || '').toLowerCase();
 	return lang.indexOf('zh') === 0;
@@ -32,7 +38,11 @@ return view.extend({
 
 	load: function() {
 		return callLaunch().catch(function() {
-			return { running: false, enabled: false, port: 8090, ticket: '' };
+			return callStatus().then(function(st) {
+				return Object.assign({ running: false, enabled: false, port: 8090, ticket: '' }, st || {});
+			}).catch(function() {
+				return { running: false, enabled: false, port: 8090, ticket: '' };
+			});
 		});
 	},
 

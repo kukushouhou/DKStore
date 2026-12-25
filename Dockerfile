@@ -24,7 +24,7 @@ RUN GOARM=${TARGETVARIANT#v} CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 
 # ---- 运行镜像 ----
 FROM alpine:3.22
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata docker-cli docker-cli-compose
 COPY --from=build /out/dkstore /usr/local/bin/dkstore
 ENV DKSTORE_DATA_DIR=/data DKSTORE_LISTEN=:8780
 VOLUME ["/data"]

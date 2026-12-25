@@ -109,7 +109,10 @@ func main() {
 	// 3. 生成通用独立二进制归档包（Linux systemd .tar.gz + Windows .zip）
 	readmeEN, _ := os.ReadFile(filepath.Join(rootDir, "README.md"))
 	readmeZH, _ := os.ReadFile(filepath.Join(rootDir, "README_zh-CN.md"))
-	systemdUnit, _ := os.ReadFile(filepath.Join(rootDir, "packaging", "linux", "dkstore.service"))
+	systemdUnit, err := os.ReadFile(filepath.Join(rootDir, "packaging", "linux", "dkstore.service"))
+	if err != nil {
+		panic(fmt.Sprintf("read packaging/linux/dkstore.service failed: %v", err))
+	}
 
 	for _, archKey := range []string{"amd64", "arm64", "armv7"} {
 		binBytes, err := os.ReadFile(filepath.Join(binCacheDir, "dkstore-linux-"+archKey))
@@ -151,23 +154,36 @@ func writeLinuxTarGz(outPath string, binBytes, serviceBytes, readmeEN, readmeZH 
 	gw := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gw)
 
-	writeFile := func(name string, data []byte, mode int64) {
+	writeFile := func(name string, data []byte, mode int64) error {
 		if len(data) == 0 {
-			return
+			return nil
 		}
-		_ = tw.WriteHeader(&tar.Header{
+		if err := tw.WriteHeader(&tar.Header{
 			Name:     name,
 			Mode:     mode,
 			Size:     int64(len(data)),
 			Typeflag: tar.TypeReg,
 			ModTime:  time.Unix(1700000000, 0),
-		})
-		_, _ = tw.Write(data)
+		}); err != nil {
+			return fmt.Errorf("write tar header %s: %w", name, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			return fmt.Errorf("write tar body %s: %w", name, err)
+		}
+		return nil
 	}
-	writeFile("dkstore", binBytes, 0o755)
-	writeFile("dkstore.service", bytes.ReplaceAll(serviceBytes, []byte("\r\n"), []byte("\n")), 0o644)
-	writeFile("README.md", readmeEN, 0o644)
-	writeFile("README_zh-CN.md", readmeZH, 0o644)
+	if err := writeFile("dkstore", binBytes, 0o755); err != nil {
+		return err
+	}
+	if err := writeFile("dkstore.service", bytes.ReplaceAll(serviceBytes, []byte("\r\n"), []byte("\n")), 0o644); err != nil {
+		return err
+	}
+	if err := writeFile("README.md", readmeEN, 0o644); err != nil {
+		return err
+	}
+	if err := writeFile("README_zh-CN.md", readmeZH, 0o644); err != nil {
+		return err
+	}
 
 	if err := tw.Close(); err != nil {
 		return err
