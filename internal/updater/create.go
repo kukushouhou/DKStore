@@ -686,15 +686,13 @@ func (s *Service) executeCreateComposeJob(j Job, req CreateComposeSubmitRequest)
 		workDir := path.Dir(normCompose)
 		bindPaths := extractComposeBindPaths(req.Content, normCompose, req.ProjectName, envMap)
 		if len(bindPaths) > 0 {
-			items, dErr := insAd.CheckHostDirs(ctx, bindPaths)
-			if dErr != nil {
-				tracker.fail(j, "precheck_failed", i18n.DetailOf(dErr))
-				return
-			}
-			for _, it := range items {
-				if !it.Exists && !(req.CleanResiduals && platform.IsSubPathOrSame(workDir, it.Path)) {
-					tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
-					return
+			// NOTE: 目录辅助预检接口本身失败时降级放行给后续 Docker/Compose 真实创建流程，仅在明确返回 Exists==false 时拦截。
+			if items, dErr := insAd.CheckHostDirs(ctx, bindPaths); dErr == nil {
+				for _, it := range items {
+					if !it.Exists && !(req.CleanResiduals && platform.IsSubPathOrSame(workDir, it.Path)) {
+						tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
+						return
+					}
 				}
 			}
 		}
@@ -801,15 +799,13 @@ func (s *Service) executeCreateStandaloneJob(j Job, req CreateStandaloneSubmitRe
 			}
 		}
 		if len(bindPaths) > 0 {
-			items, dErr := insAd.CheckHostDirs(ctx, bindPaths)
-			if dErr != nil {
-				tracker.fail(j, "precheck_failed", i18n.DetailOf(dErr))
-				return
-			}
-			for _, it := range items {
-				if !it.Exists {
-					tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
-					return
+			// NOTE: 目录辅助预检接口本身失败时降级放行给后续 Docker 真实创建流程，仅在明确返回 Exists==false 时拦截。
+			if items, dErr := insAd.CheckHostDirs(ctx, bindPaths); dErr == nil {
+				for _, it := range items {
+					if !it.Exists {
+						tracker.fail(j, "precheck_failed", i18n.EngineDetail(i18n.MsgCreateMissingBindDir, it.Path))
+						return
+					}
 				}
 			}
 		}

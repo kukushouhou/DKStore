@@ -429,6 +429,12 @@ func (l *LocalTransport) ExecComposeProjectWithOptions(ctx context.Context, work
 
 func (l *LocalTransport) ExecComposeDown(ctx context.Context, workDir string, configFiles, envFiles []string, projectName string, removeVolumes bool) (string, error) {
 	baseFlags := buildComposeBaseFlags(workDir, configFiles, envFiles, projectName)
+	if workDir != "" && projectName != "" {
+		if st, err := os.Stat(workDir); err != nil || !st.IsDir() {
+			// 与 SSHTransport.ExecComposeDown 对称：宿主机项目目录已被删除时回退仅传 -p，避免 -f/--env-file 指向不存在路径导致卸载失败
+			baseFlags = []string{"-p", projectName}
+		}
+	}
 	downArgs := []string{"down", "--remove-orphans"}
 	if removeVolumes {
 		downArgs = append(downArgs, "-v")

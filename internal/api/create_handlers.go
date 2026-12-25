@@ -379,6 +379,9 @@ func (s *Server) handleUploadHostFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
 	f, hdr, err := r.FormFile("file")
 	if err != nil {
 		writeError(w, lang, http.StatusBadRequest, "bad_request", "missing file")

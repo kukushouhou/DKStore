@@ -1072,7 +1072,11 @@ func (s *Service) sendProviderMessage(
 							hdrMap["Content-Type"] = "text/plain; charset=utf-8"
 						}
 					}
-					reqBody = strings.NewReader(renderTemplateVars(bodyTpl, vars))
+					if bodyType == "form" {
+						reqBody = strings.NewReader(renderTemplateVarsWith(bodyTpl, vars, url.QueryEscape))
+					} else {
+						reqBody = strings.NewReader(renderTemplateVars(bodyTpl, vars))
+					}
 				}
 			} else {
 				switch bodyType {

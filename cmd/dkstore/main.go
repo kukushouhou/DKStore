@@ -156,8 +156,9 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("监听 Unix Socket (%s) 失败: %w", cfg.UnixSocket, err)
 		}
+		installMode := hostauth.DetectInstallMode(hostauth.OSFS())
 		sockPerm := os.FileMode(0o666)
-		if hostauth.DetectInstallMode(hostauth.OSFS()) == hostauth.ModeOpenWrt {
+		if installMode == hostauth.ModeOpenWrt {
 			sockPerm = 0o600
 		}
 		_ = os.Chmod(cfg.UnixSocket, sockPerm)
@@ -167,7 +168,8 @@ func run() error {
 			BaseContext:       func(_ net.Listener) context.Context { return ctx },
 			ConnContext: func(c context.Context, conn net.Conn) context.Context {
 				if trusted, isRoot := hostauth.VerifyUnixGatewayPeer(conn); trusted {
-					return hostauth.WithTrustedGatewayPeer(c, isRoot)
+					// 仅 OpenWrt 本机 rpcd 通道授予 root 网关票据签发身份，避免 fnOS 桌面网关以 UID 0 转发浏览器流量时绕过 X-Trim-Isadmin
+					return hostauth.WithTrustedGatewayPeer(c, isRoot && installMode == hostauth.ModeOpenWrt)
 				}
 				return c
 			},

@@ -83,7 +83,7 @@ func main() {
 			binKey:    "armv7",
 			label:     "arm",
 			apkArch:   "noarch",
-			unameGlob: "armv7*",
+			unameGlob: "armv7*|armv8l",
 			buildRun:  false,
 			buildAPK:  false,
 		},

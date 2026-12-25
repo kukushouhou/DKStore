@@ -524,6 +524,7 @@ func (l *LocalTransport) runContainerHostScript(ctx context.Context, script stri
 			"PidMode":     "host",
 			"NetworkMode": "none",
 			"Binds":       []string{"/:/host_root"},
+			"LogConfig":   map[string]any{"Type": "json-file"},
 		},
 	}
 	bodyBytes, err := json.Marshal(createSpec)
@@ -584,16 +585,10 @@ func (l *LocalTransport) runContainerHostScript(ctx context.Context, script stri
 
 	var stdout, stderr []byte
 	lResp, lErr := l.RequestDocker(ctx, http.MethodGet, "/containers/"+url.PathEscape(cid)+"/logs?stdout=1&stderr=1", nil, nil)
-	if lErr != nil {
-		return nil, fmt.Errorf("read host config helper logs failed: %w", lErr)
-	}
-	if lResp != nil {
-		if lResp.StatusCode < 200 || lResp.StatusCode >= 300 {
-			errBody, _ := io.ReadAll(io.LimitReader(lResp.Body, 16<<10))
-			_ = lResp.Body.Close()
-			return nil, fmt.Errorf("read host config helper logs failed (HTTP %d): %s", lResp.StatusCode, strings.TrimSpace(string(errBody)))
+	if lErr == nil && lResp != nil {
+		if lResp.StatusCode >= 200 && lResp.StatusCode < 300 {
+			stdout, stderr = demuxDockerLogs(lResp.Body)
 		}
-		stdout, stderr = demuxDockerLogs(lResp.Body)
 		_ = lResp.Body.Close()
 	}
 	if waitRes.StatusCode != 0 {
@@ -929,11 +924,18 @@ func (t *SSHTransport) NewHostHTTPClient(ctx context.Context) (*http.Client, fun
 		httpProxy, httpsProxy, noProxy = parseDockerSystemdProxyEnv(string(out))
 	}
 
+	localDialer := &net.Dialer{Timeout: 6 * time.Second}
+	hasRemoteProxy := strings.TrimSpace(httpProxy) != "" || strings.TrimSpace(httpsProxy) != ""
 	tr := &http.Transport{
 		Proxy:           buildCustomProxyFunc(httpProxy, httpsProxy, noProxy),
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			return cli.DialContext(dctx, network, addr)
+			conn, dErr := cli.DialContext(dctx, network, addr)
+			if dErr != nil && !hasRemoteProxy && strings.Contains(strings.ToLower(dErr.Error()), "prohibited") {
+				// NOTE: 群晖默认 sshd_config 等常配置 AllowTcpForwarding no；未配置远端代理时安全回退本机直连，避免镜像测速与搜索全挂。
+				return localDialer.DialContext(dctx, network, addr)
+			}
+			return conn, dErr
 		},
 	}
 	hc := &http.Client{

@@ -2295,9 +2295,13 @@ func (r *Registry) OpenAdapter(ctx context.Context, hostID string) (platform.Ada
 	if refs.dsm != "" {
 		sec, secErr := r.loadSecret(ctx, r.st.DB, refs.dsm)
 		if secErr != nil {
-			return nil, h, i18n.NewHostError("host.secret_load", secErr)
+			// NOTE: 仅 dsm_api 主通道下 DSM 凭据读取失败为致命错误；SSH/本机主机的可选 DSM 凭据读取失败降级忽略，不瘫痪主通道。
+			if h.Transport == "dsm_api" {
+				return nil, h, i18n.NewHostError("host.secret_load", secErr)
+			}
+		} else {
+			dsmSecret = sec
 		}
-		dsmSecret = sec
 	}
 	if refs.did != "" {
 		dsmDeviceToken, _ = r.loadSecret(ctx, r.st.DB, refs.did)

@@ -543,15 +543,17 @@ func (c *Client) probeWithExplicitCred(
 		return 0, err
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
-		// 若匿名访问公开镜像/接口直接返回 200，仍需复核 /v2/ 校验用户输入的账号密码，避免公开仓库放行错误密码
+		// 若匿名访问公开镜像/接口直接返回 200，复核 /v2/ 校验密码；仅明确返回 401/403 时判失败，避免非标准代理 /v2/ 返回 404 误拦。
 		if resp.StatusCode == http.StatusOK && cred != nil && cred.Username != "" {
 			if strings.HasSuffix(targetURL, "/v2/") {
-				if rBasic, bErr := send("", cred); bErr == nil {
+				if rBasic, bErr := send("", cred); bErr == nil && (rBasic.StatusCode == http.StatusUnauthorized || rBasic.StatusCode == http.StatusForbidden) {
 					return rBasic.StatusCode, nil
 				}
 			} else if idx := strings.Index(targetURL, "/v2/"); idx > 0 {
 				v2URL := targetURL[:idx+4]
-				return c.probeWithExplicitCred(ctx, regHost, v2URL, http.MethodGet, "application/json", cred, fallbackBearerScope)
+				if v2Code, v2Err := c.probeWithExplicitCred(ctx, regHost, v2URL, http.MethodGet, "application/json", cred, fallbackBearerScope); v2Err == nil && (v2Code == http.StatusUnauthorized || v2Code == http.StatusForbidden) {
+					return v2Code, nil
+				}
 			}
 		}
 		return resp.StatusCode, nil
