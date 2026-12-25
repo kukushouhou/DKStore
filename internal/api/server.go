@@ -2,12 +2,14 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -209,6 +211,14 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) langOf(r *http.Request) i18n.Lang {
+	if r != nil {
+		if q := strings.TrimSpace(r.URL.Query().Get("lang")); q != "" {
+			return i18n.Normalize(q)
+		}
+		if h := strings.TrimSpace(r.Header.Get("X-DKStore-Lang")); h != "" {
+			return i18n.Normalize(h)
+		}
+	}
 	var saved string
 	if s.d.Notify != nil {
 		saved = s.d.Notify.LoadConfig(r.Context()).Locale
@@ -632,7 +642,7 @@ func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
 	if card == nil && s.d.Hosts != nil && s.d.Updater != nil {
 		if hosts, hErr := s.d.Hosts.List(r.Context()); hErr == nil {
 			for _, h := range hosts {
-				if h.ID != "" && strings.HasPrefix(key, h.ID) {
+				if h.ID != "" && strings.HasPrefix(key, h.ID+"/") {
 					s.d.Updater.SyncHostInventory(r.Context(), h.ID)
 					card, _ = s.d.Checker.GetApp(r.Context(), key, s.langOf(r))
 					break
@@ -709,6 +719,14 @@ func (s *Server) handleSaveMeta(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.langOf(r), http.StatusBadRequest, "bad_request", meta.ErrInvalidTarget.Error())
 		return
 	}
+	// 先校验全部策略参数（与 SetPoliciesBatch 口径完全一致），避免元数据已落库但策略校验失败导致部分写入
+	if len(body.Policies) > 0 {
+		if err := ignore.ValidatePoliciesBatch(body.Policies); err != nil {
+			lang := s.langOf(r)
+			writeError(w, lang, http.StatusBadRequest, "bad_request", i18n.LocalizeError(lang, err))
+			return
+		}
+	}
 	if len(items) > 0 {
 		if err := meta.SaveBatch(r.Context(), s.d.Store, items); err != nil {
 			if errors.Is(err, meta.ErrInvalidTarget) {
@@ -773,6 +791,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		defer unsubUp()
 	}
 
+	reqLang := s.langOf(r)
 	keepAlive := time.NewTicker(20 * time.Second)
 	defer keepAlive.Stop()
 
@@ -792,7 +811,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				upCh = nil
 				continue
 			}
-			b, _ := json.Marshal(j.LocalizeFor(s.langOf(r)))
+			b, _ := json.Marshal(j.LocalizeFor(reqLang))
 			_, _ = fmt.Fprintf(w, "event: update_job\ndata: %s\n\n", string(b))
 			flusher.Flush()
 		case <-keepAlive.C:
@@ -2003,21 +2022,41 @@ func (s *Server) handleApplySelfUpdate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUploadSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	lang := s.langOf(r)
 	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
-	r.Body = http.MaxBytesReader(w, r.Body, 160<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, 165<<20)
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(32 << 20); err != nil {
+		mr, err := r.MultipartReader()
+		if err != nil {
 			writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 			return
 		}
-		f, hdr, err := r.FormFile("file")
-		if err != nil {
+		var (
+			filePart io.ReadCloser
+			fileName string
+		)
+		for {
+			part, pErr := mr.NextPart()
+			if errors.Is(pErr, io.EOF) {
+				break
+			}
+			if pErr != nil {
+				writeError(w, lang, http.StatusBadRequest, "bad_request", pErr.Error())
+				return
+			}
+			if part.FormName() == "file" {
+				filePart = part
+				fileName = part.FileName()
+				break
+			}
+			_ = part.Close()
+		}
+		if filePart == nil {
 			writeError(w, lang, http.StatusBadRequest, "bad_request", "missing file")
 			return
 		}
-		defer f.Close()
-		job, err := s.d.SelfUpdate.ApplyUploadWithContext(r.Context(), f, hdr.Filename, lang, force)
+		defer filePart.Close()
+		job, err := s.d.SelfUpdate.ApplyUploadWithContext(r.Context(), filePart, fileName, lang, force)
 		if err != nil {
 			if errors.Is(err, selfupdate.ErrTasksBusy) {
 				writeError(w, lang, http.StatusConflict, "busy_tasks", strings.TrimPrefix(err.Error(), selfupdate.ErrTasksBusy.Error()+": "))
@@ -2080,10 +2119,41 @@ func (s *Server) staticHandler() http.Handler {
 				fileServer.ServeHTTP(w, r)
 				return
 			}
+			// 静态资源后缀缺失时直接返回 404，避免回退 index.html 触发 ES Module MIME 报错
+			if isStaticAssetPath(p) {
+				http.NotFound(w, r)
+				return
+			}
+			// 非根 SPA 子路径带尾斜杠时重定向去掉尾斜杠（保留网关挂载前缀），防止 ./assets/ 相对路径错位白屏
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/") {
+				mountPrefix, _ := r.Context().Value(mountPrefixCtxKey{}).(string)
+				target := mountPrefix + strings.TrimRight(r.URL.Path, "/")
+				if target == "" {
+					target = "/"
+				}
+				if r.URL.RawQuery != "" {
+					target += "?" + r.URL.RawQuery
+				}
+				http.Redirect(w, r, target, http.StatusFound)
+				return
+			}
 		}
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFileFS(w, r, s.d.Assets, "index.html")
 	})
+}
+
+func isStaticAssetPath(p string) bool {
+	if strings.HasPrefix(p, "assets/") {
+		return true
+	}
+	low := strings.ToLower(p)
+	for _, ext := range []string{".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".json"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 type statusRecorder struct {
@@ -2206,6 +2276,8 @@ func isSameOriginMutation(r *http.Request) bool {
 	return false
 }
 
+type mountPrefixCtxKey struct{}
+
 func (s *Server) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && (r.URL.Path == "/app/dkstore" || r.URL.Path == "/dkstore") {
@@ -2216,14 +2288,25 @@ func (s *Server) logMiddleware(next http.Handler) http.Handler {
 			http.Redirect(w, r, target, http.StatusFound)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/app/dkstore/") {
-			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/app/dkstore")
-		} else if r.URL.Path == "/app/dkstore" {
-			r.URL.Path = "/"
-		} else if strings.HasPrefix(r.URL.Path, "/dkstore/") {
-			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/dkstore")
-		} else if r.URL.Path == "/dkstore" {
-			r.URL.Path = "/"
+		stripPrefix := func(prefix string) {
+			if r.URL.Path == prefix {
+				r.URL.Path = "/"
+				if r.URL.RawPath != "" {
+					r.URL.RawPath = "/"
+				}
+				r = r.WithContext(context.WithValue(r.Context(), mountPrefixCtxKey{}, prefix))
+			} else if strings.HasPrefix(r.URL.Path, prefix+"/") {
+				r.URL.Path = strings.TrimPrefix(r.URL.Path, prefix)
+				if r.URL.RawPath != "" {
+					r.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, prefix)
+				}
+				r = r.WithContext(context.WithValue(r.Context(), mountPrefixCtxKey{}, prefix))
+			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/app/dkstore") {
+			stripPrefix("/app/dkstore")
+		} else if strings.HasPrefix(r.URL.Path, "/dkstore") {
+			stripPrefix("/dkstore")
 		}
 		if !isSameOriginMutation(r) {
 			writeError(w, s.langOf(r), http.StatusForbidden, "forbidden", "cross-origin mutating request rejected")

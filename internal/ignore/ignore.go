@@ -214,17 +214,14 @@ func saveOrDeleteRuleTx(ctx context.Context, tx *sql.Tx, sk, mode, prefix, targe
 	return err
 }
 
-// SetPoliciesBatch 在单事务内批量更新多个服务的长期提醒策略（all | prefix | forever），保留各服务已忽略的特定版本集合。
-func (s *Service) SetPoliciesBatch(ctx context.Context, entries []PolicyEntry) error {
-	if len(entries) == 0 {
-		return nil
-	}
-	type normEntry struct {
-		sk     string
-		mode   string
-		prefix string
-	}
-	cleaned := make([]normEntry, 0, len(entries))
+type normPolicyEntry struct {
+	sk     string
+	mode   string
+	prefix string
+}
+
+func validateAndNormalizePolicies(entries []PolicyEntry) ([]normPolicyEntry, error) {
+	cleaned := make([]normPolicyEntry, 0, len(entries))
 	for _, e := range entries {
 		sk := strings.TrimSpace(e.ServiceKey)
 		if sk == "" {
@@ -235,17 +232,35 @@ func (s *Service) SetPoliciesBatch(ctx context.Context, entries []PolicyEntry) e
 			m = ModeAll
 		}
 		if m != ModeAll && m != ModePrefix && m != ModeForever {
-			return i18n.NewEngineError(i18n.MsgIgnoreInvalidMode)
+			return nil, i18n.NewEngineError(i18n.MsgIgnoreInvalidMode)
 		}
 		normPref := ""
 		if m == ModePrefix {
 			var ok bool
 			normPref, ok = normalizeNumericPrefix(e.Prefix)
 			if !ok {
-				return i18n.NewEngineError(i18n.MsgIgnoreInvalidMode)
+				return nil, i18n.NewEngineError(i18n.MsgIgnoreInvalidMode)
 			}
 		}
-		cleaned = append(cleaned, normEntry{sk: sk, mode: m, prefix: normPref})
+		cleaned = append(cleaned, normPolicyEntry{sk: sk, mode: m, prefix: normPref})
+	}
+	return cleaned, nil
+}
+
+// ValidatePoliciesBatch 校验一组长期提醒策略参数是否合法（与 SetPoliciesBatch 口径完全一致）。
+func ValidatePoliciesBatch(entries []PolicyEntry) error {
+	_, err := validateAndNormalizePolicies(entries)
+	return err
+}
+
+// SetPoliciesBatch 在单事务内批量更新多个服务的长期提醒策略（all | prefix | forever），保留各服务已忽略的特定版本集合。
+func (s *Service) SetPoliciesBatch(ctx context.Context, entries []PolicyEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	cleaned, err := validateAndNormalizePolicies(entries)
+	if err != nil {
+		return err
 	}
 	if len(cleaned) == 0 {
 		return nil

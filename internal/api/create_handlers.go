@@ -3,10 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -39,8 +37,8 @@ func (s *Server) resolveHostPlatformAndMirrors(ctx context.Context, hostID, rawI
 			}
 		}
 	}
-	pairs := s.d.Hosts.LoadCachedHostMirrors(ctx, hostID)
-	if len(pairs) == 0 {
+	pairs, hasCached := s.d.Hosts.LoadCachedHostMirrorsState(ctx, hostID)
+	if !hasCached {
 		pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		if livePairs, mErr := s.d.Hosts.GetHostMirrors(pCtx, hostID); mErr == nil {
 			pairs = livePairs
@@ -405,7 +403,12 @@ func (s *Server) handleUploadHostFile(w http.ResponseWriter, r *http.Request) {
 		if fileName == "" && hdr != nil {
 			fileName = path.Base(strings.ReplaceAll(strings.TrimSpace(hdr.Filename), "\\", "/"))
 		}
-		if targetDir != "" && fileName != "" {
+		// 禁止 fileName 包含路径分隔符或 ..，防止 targetDir 模式下路径穿越
+		if fileName == "" || fileName == "." || fileName == ".." || strings.ContainsAny(fileName, "/\\") {
+			writeError(w, lang, http.StatusBadRequest, "bad_request", "invalid fileName")
+			return
+		}
+		if targetDir != "" {
 			targetPath = path.Join(targetDir, fileName)
 		}
 	}
@@ -442,7 +445,7 @@ func (s *Server) handleReadHostFile(w http.ResponseWriter, r *http.Request) {
 	}
 	content, err := s.d.Updater.ReadHostFile(r.Context(), hostID, filePath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || strings.Contains(strings.ToLower(err.Error()), "no such file or directory") {
+		if transport.IsNotExistError(err) {
 			writeJSON(w, http.StatusOK, map[string]any{"path": filePath, "content": "", "exists": false})
 			return
 		}

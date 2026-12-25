@@ -46,16 +46,22 @@ func (s *Server) handleGetIcon(w http.ResponseWriter, r *http.Request) {
 	if s.d.Store != nil && svcKey != "" {
 		_ = s.d.Store.DB.QueryRowContext(r.Context(), `
 			SELECT COALESCE(image_ref,''), COALESCE(labels_json,'')
-			FROM service WHERE key=?`, svcKey).Scan(&imageRef, &labelsJSON)
+			FROM service WHERE key=? AND gone_at IS NULL`, svcKey).Scan(&imageRef, &labelsJSON)
 	}
-	if strings.TrimSpace(imageRef) == "" && imgParam != "" {
-		if s.d.Store != nil {
-			_ = s.d.Store.DB.QueryRowContext(r.Context(), `
-				SELECT COALESCE(image_ref,''), COALESCE(labels_json,'')
-				FROM service WHERE image_ref=? AND gone_at IS NULL LIMIT 1`, imgParam).Scan(&imageRef, &labelsJSON)
-		}
+	if imgParam != "" {
 		if strings.TrimSpace(imageRef) == "" {
+			if s.d.Store != nil {
+				_ = s.d.Store.DB.QueryRowContext(r.Context(), `
+					SELECT COALESCE(image_ref,''), COALESCE(labels_json,'')
+					FROM service WHERE image_ref=? AND gone_at IS NULL LIMIT 1`, imgParam).Scan(&imageRef, &labelsJSON)
+			}
+			if strings.TrimSpace(imageRef) == "" {
+				imageRef = imgParam
+			}
+		} else if !strings.EqualFold(strings.TrimSpace(imageRef), imgParam) {
+			// 调用方显式传入了实时新镜像（例如新建或编辑预览），优先按实时镜像解析图标
 			imageRef = imgParam
+			labelsJSON = ""
 		}
 	}
 	if strings.TrimSpace(imageRef) == "" {
@@ -93,8 +99,13 @@ func (s *Server) handleGetIcon(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ct, imgBytes := s.resolveServiceIcon(r.Context(), ref, refErr == nil, customURL, labels)
+	ct, imgBytes, transientErr := s.resolveServiceIcon(r.Context(), ref, refErr == nil, customURL, labels)
 	if len(imgBytes) == 0 {
+		if transientErr {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		s.d.Reg.PutCache(r.Context(), cacheKey, []byte("none"), iconMissTTL)
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.WriteHeader(http.StatusNoContent)
@@ -111,33 +122,42 @@ func (s *Server) resolveServiceIcon(
 	hasRef bool,
 	customURL string,
 	labels map[string]string,
-) (string, []byte) {
+) (string, []byte, bool) {
 	cli := &http.Client{Timeout: iconFetchTimeout}
+	transient := false
 
 	// 1. 容器 / 镜像自定义图标 Label
 	if customURL != "" {
-		if ct, data := fetchImageURL(ctx, cli, customURL); len(data) > 0 {
-			return ct, data
+		ct, data, trErr := fetchImageURL(ctx, cli, customURL)
+		if len(data) > 0 {
+			return ct, data, false
 		}
+		transient = transient || trErr
 	}
 
 	if !hasRef {
-		return "", nil
+		return "", nil, transient
 	}
 
 	// 2. Docker Hub 官方 repos_logo 与命名空间头像
 	if ref.Registry == "docker.io" {
 		hubBase := strings.TrimRight(s.d.Reg.HubAPIBase(), "/")
 		logoURL := hubBase + "/api/media/repos_logo/v1/" + url.PathEscape(ref.Repository)
-		if ct, data := fetchImageURL(ctx, cli, logoURL); len(data) > 0 {
-			return ct, data
+		ct, data, trErr := fetchImageURL(ctx, cli, logoURL)
+		if len(data) > 0 {
+			return ct, data, false
 		}
+		transient = transient || trErr
 		ns, _, _ := strings.Cut(ref.Repository, "/")
 		if ns != "" && ns != "library" {
-			if gravURL := fetchHubNamespaceAvatarURL(ctx, cli, hubBase, ns); gravURL != "" {
-				if ct, data := fetchImageURL(ctx, cli, gravURL); len(data) > 0 {
-					return ct, data
+			gravURL, gTrErr := fetchHubNamespaceAvatarURL(ctx, cli, hubBase, ns)
+			transient = transient || gTrErr
+			if gravURL != "" {
+				ct, data, trErr := fetchImageURL(ctx, cli, gravURL)
+				if len(data) > 0 {
+					return ct, data, false
 				}
+				transient = transient || trErr
 			}
 		}
 	}
@@ -146,12 +166,14 @@ func (s *Server) resolveServiceIcon(
 	if owner := resolveGitHubOwner(ref, labels); owner != "" {
 		ghBase := strings.TrimRight(s.d.Reg.GitHubBase(), "/")
 		avatarURL := ghBase + "/" + url.PathEscape(owner) + ".png?size=128"
-		if ct, data := fetchImageURL(ctx, cli, avatarURL); len(data) > 0 {
-			return ct, data
+		ct, data, trErr := fetchImageURL(ctx, cli, avatarURL)
+		if len(data) > 0 {
+			return ct, data, false
 		}
+		transient = transient || trErr
 	}
 
-	return "", nil
+	return "", nil, transient
 }
 
 func pickCustomIconURL(labels map[string]string) string {
@@ -198,30 +220,33 @@ func extractGitHubOwnerFromURL(raw string) string {
 	return owner
 }
 
-func fetchHubNamespaceAvatarURL(ctx context.Context, cli *http.Client, hubBase, ns string) string {
+func fetchHubNamespaceAvatarURL(ctx context.Context, cli *http.Client, hubBase, ns string) (string, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, iconFetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, hubBase+"/v2/users/"+url.PathEscape(ns)+"/", nil)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return ""
+		return "", true
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return "", true
+	}
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return "", false
 	}
 	var payload struct {
 		GravatarURL string `json:"gravatar_url"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload) != nil {
-		return ""
+		return "", false
 	}
 	u := strings.TrimSpace(payload.GravatarURL)
 	if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) {
-		return ""
+		return "", false
 	}
 	if strings.Contains(strings.ToLower(u), "gravatar.com") && !strings.Contains(u, "d=") {
 		if strings.Contains(u, "?") {
@@ -230,28 +255,35 @@ func fetchHubNamespaceAvatarURL(ctx context.Context, cli *http.Client, hubBase, 
 			u += "?d=404"
 		}
 	}
-	return u
+	return u, false
 }
 
-func fetchImageURL(ctx context.Context, cli *http.Client, rawURL string) (string, []byte) {
+func fetchImageURL(ctx context.Context, cli *http.Client, rawURL string) (string, []byte, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, iconFetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
 	resp, err := cli.Do(req)
 	if err != nil {
-		return "", nil
+		return "", nil, true
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", nil
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return "", nil, true
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxIconBytes))
-	if err != nil || len(data) == 0 {
-		return "", nil
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxIconBytes+1))
+	if err != nil {
+		return "", nil, true
+	}
+	// 超过 512 KiB 直接丢弃并回退下一源，避免截断缓存损坏残图
+	if len(data) == 0 || int64(len(data)) > maxIconBytes {
+		return "", nil, false
 	}
 	ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if semi := strings.Index(ct, ";"); semi >= 0 {
@@ -264,10 +296,10 @@ func fetchImageURL(ctx context.Context, cli *http.Client, rawURL string) (string
 		} else if bytes.Contains(data[:min(len(data), 256)], []byte("<svg")) {
 			ct = "image/svg+xml"
 		} else {
-			return "", nil
+			return "", nil, false
 		}
 	}
-	return ct, data
+	return ct, data, false
 }
 
 func packCachedIcon(ct string, data []byte) []byte {

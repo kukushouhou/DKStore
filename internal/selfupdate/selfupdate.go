@@ -404,6 +404,9 @@ func (s *Service) runScheduledPolicyCheck(ctx context.Context) time.Duration {
 		return interval
 
 	case PolicyAuto:
+		if strings.TrimSpace(st.AssetName) == "" {
+			return interval
+		}
 		if rbVer := RolledBackVersion(s.dataDir); isVersionSkippedByRollback(st.LatestVersion, rbVer) {
 			if s.log != nil {
 				s.log.Info("跳过上次熔断回退版本的自动更新，等待更高版本", "latest", st.LatestVersion, "rolledBack", rbVer)
@@ -1100,7 +1103,11 @@ func (s *Service) applyOnlineInternal(ctx context.Context, lang i18n.Lang, isAut
 		}
 		if err := s.verifyAndInstallBinary(bgCtx, binBytes, rel.TagName, lang, isAuto, force); err != nil {
 			markAutoFail(rel.TagName)
-			s.failJob(err.Error())
+			if errors.Is(err, ErrTasksBusy) {
+				s.failJob(localizedTasksBusyMsg(lang))
+			} else {
+				s.failJob(err.Error())
+			}
 			return
 		}
 	}()
@@ -1276,11 +1283,23 @@ func (s *Service) downloadWithResume(ctx context.Context, url, destPath, expecte
 			return err
 		}
 
+		if total > maxExtractedBinaryBytes {
+			resp.Body.Close()
+			_ = out.Close()
+			return fmt.Errorf("download exceeds maximum allowed size (%d MiB)", maxExtractedBinaryBytes>>20)
+		}
+
 		buf := make([]byte, 32*1024)
 		var copyErr error
+		var tooLarge bool
 		for {
 			n, rErr := resp.Body.Read(buf)
 			if n > 0 {
+				if offset+int64(n) > maxExtractedBinaryBytes {
+					copyErr = fmt.Errorf("download exceeds maximum allowed size (%d MiB)", maxExtractedBinaryBytes>>20)
+					tooLarge = true
+					break
+				}
 				if _, wErr := out.Write(buf[:n]); wErr != nil {
 					copyErr = wErr
 					break
@@ -1313,7 +1332,7 @@ func (s *Service) downloadWithResume(ctx context.Context, url, destPath, expecte
 			completed = true
 			break
 		}
-		if attempt == 3 {
+		if tooLarge || attempt == 3 {
 			return copyErr
 		}
 	}
@@ -1391,6 +1410,9 @@ func (s *Service) verifyAndInstallBinary(ctx context.Context, binBytes []byte, k
 	// 下载与校验期间若新起了容器更新/检查任务，且非用户显式强制更新，则短暂等待空闲后再落盘切换，避免强杀进行中的任务
 	if !force && s.isBusy != nil && s.isBusy() {
 		if !s.waitUntilIdle(ctx) {
+			if ctx.Err() != nil {
+				return errors.New(localizeApplyError(lang, ctx.Err()))
+			}
 			return fmt.Errorf("%w: %s", ErrTasksBusy, localizedTasksBusyMsg(lang))
 		}
 	}
@@ -1478,14 +1500,19 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 	}
 
 	// 飞牛 / OpenWrt / Linux 独立服务：优先原地原子替换主程序（节省小闪存空间）；若无写权限则自动回落至 <DataDir>/bin
+	// 注意：noexec 环境下当前进程可能跑在 /dev/shm/.dkstore-override，必须优先取 DKSTORE_BASE_EXE 且绝不原地覆盖 .dkstore-override。
 	if mode != hostauth.ModeDocker && mode != hostauth.ModeSynology && exePath != "" {
-		realExe := exePath
-		if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
+		baseExe := strings.TrimSpace(os.Getenv(envBaseExecutable))
+		if baseExe == "" {
+			baseExe = exePath
+		}
+		realExe := baseExe
+		if resolved, err := filepath.EvalSymlinks(baseExe); err == nil && resolved != "" {
 			realExe = resolved
 		}
-		// 若当前本身跑在 <DataDir>/bin/dkstore，则继续更新 <DataDir>/bin/dkstore
 		overrideBin := OverrideBinaryPath(s.stagingBaseDir())
-		if !sameFilePath(realExe, overrideBin) {
+		isFallbackCopy := strings.HasSuffix(filepath.Base(realExe), ".dkstore-override")
+		if !isFallbackCopy && !sameFilePath(realExe, overrideBin) {
 			tmpInPlace := filepath.Join(filepath.Dir(realExe), fmt.Sprintf(".dkstore-new-%d", os.Getpid()))
 			if err := os.WriteFile(tmpInPlace, binBytes, 0o755); err == nil {
 				if err := os.Rename(tmpInPlace, realExe); err == nil {
@@ -1507,18 +1534,18 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 
 	prevSt, prevErr := readOverrideState(baseDir)
 	var savedPrevVer, savedPrevHash string
-	if prevErr == nil && prevSt.Healthy && strings.TrimSpace(prevSt.SHA256) != "" {
-		if curBytes, rErr := os.ReadFile(overrideBin); rErr == nil && len(curBytes) > 0 {
+	var origOverrideBytes []byte
+	var stagedPrevTmp string
+	if curBytes, rErr := os.ReadFile(overrideBin); rErr == nil && len(curBytes) > 0 {
+		origOverrideBytes = curBytes
+		if prevErr == nil && prevSt.Healthy && strings.TrimSpace(prevSt.SHA256) != "" {
 			curSum := sha256.Sum256(curBytes)
 			if strings.EqualFold(hex.EncodeToString(curSum[:]), strings.TrimSpace(prevSt.SHA256)) {
 				tmpPrev := overrideBin + ".prev.tmp"
 				if os.WriteFile(tmpPrev, curBytes, 0o755) == nil {
-					if os.Rename(tmpPrev, overrideBin+".prev") == nil {
-						savedPrevVer = strings.TrimSpace(prevSt.Version)
-						savedPrevHash = strings.TrimSpace(prevSt.SHA256)
-					} else {
-						_ = os.Remove(tmpPrev)
-					}
+					stagedPrevTmp = tmpPrev
+					savedPrevVer = strings.TrimSpace(prevSt.Version)
+					savedPrevHash = strings.TrimSpace(prevSt.SHA256)
 				} else {
 					_ = os.Remove(tmpPrev)
 				}
@@ -1529,19 +1556,25 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 	tmpOverride := overrideBin + ".new"
 	if err := os.WriteFile(tmpOverride, binBytes, 0o755); err != nil {
 		_ = os.Remove(tmpOverride)
+		if stagedPrevTmp != "" {
+			_ = os.Remove(stagedPrevTmp)
+		}
 		return "", err
 	}
 	if err := os.Rename(tmpOverride, overrideBin); err != nil {
 		_ = os.Remove(tmpOverride)
+		if stagedPrevTmp != "" {
+			_ = os.Remove(stagedPrevTmp)
+		}
 		return "", err
 	}
 
-	outerExe := os.Getenv(envBaseExecutable)
+	outerExe := strings.TrimSpace(os.Getenv(envBaseExecutable))
 	if outerExe == "" {
 		outerExe = exePath
 	}
 	var baseHash string
-	if outerExe != "" && !sameFilePath(outerExe, overrideBin) {
+	if outerExe != "" && !sameFilePath(outerExe, overrideBin) && !strings.HasSuffix(filepath.Base(outerExe), ".dkstore-override") {
 		baseHash, _ = fileSHA256(outerExe)
 	} else if prevErr == nil {
 		baseHash = prevSt.BaseExeSHA256
@@ -1553,11 +1586,40 @@ func (s *Service) commitBinaryToDisk(binBytes []byte, binHash, targetVersion, no
 		PrevVersion:   savedPrevVer,
 		PrevSHA256:    savedPrevHash,
 		BaseExeSHA256: baseHash,
+		FallbackPath:  noexecFallbackPath,
 		BootAttempts:  0,
 		Healthy:       false,
 		UpdatedAt:     time.Now().Unix(),
 	}); err != nil {
+		// state.json 落盘失败时优先用零空间占用的 rename 还原原二进制，不破坏原有 .prev
+		restored := false
+		if stagedPrevTmp != "" {
+			if os.Rename(stagedPrevTmp, overrideBin) == nil {
+				restored = true
+			} else {
+				_ = os.Remove(stagedPrevTmp)
+			}
+		}
+		if !restored {
+			if len(origOverrideBytes) > 0 {
+				rbTmp := overrideBin + ".rb"
+				if os.WriteFile(rbTmp, origOverrideBytes, 0o755) == nil {
+					if os.Rename(rbTmp, overrideBin) != nil {
+						_ = os.Remove(rbTmp)
+					}
+				} else {
+					_ = os.Remove(rbTmp)
+				}
+			} else {
+				_ = os.Remove(overrideBin)
+			}
+		}
 		return "", err
+	}
+	if stagedPrevTmp != "" {
+		if os.Rename(stagedPrevTmp, overrideBin+".prev") != nil {
+			_ = os.Remove(stagedPrevTmp)
+		}
 	}
 	if noexecFallbackPath != "" {
 		return noexecFallbackPath, nil

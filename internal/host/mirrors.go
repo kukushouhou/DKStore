@@ -137,18 +137,24 @@ func (r *Registry) syncMissingHostMirrorsAsync(hostIDs []string) {
 
 // LoadCachedHostMirrors 从本地 SQLite 快照读取指定设备已记录的镜像源配对（零网络阻塞，供更新任务执行与错误归因使用）。
 func (r *Registry) LoadCachedHostMirrors(ctx context.Context, hostID string) []platform.MirrorPair {
+	pairs, _ := r.LoadCachedHostMirrorsState(ctx, hostID)
+	return pairs
+}
+
+// LoadCachedHostMirrorsState 读取本地缓存镜像源配对并明确区分“已缓存空列表 []”与“未命中缓存”。
+func (r *Registry) LoadCachedHostMirrorsState(ctx context.Context, hostID string) ([]platform.MirrorPair, bool) {
 	if r == nil || r.st == nil || r.st.DB == nil || strings.TrimSpace(hostID) == "" {
-		return nil
+		return nil, false
 	}
 	var raw string
 	if err := r.st.DB.QueryRowContext(ctx, `SELECT pairs_json FROM host_mirror WHERE host_id=?`, hostID).Scan(&raw); err != nil {
-		return nil
+		return nil, false
 	}
 	var pairs []platform.MirrorPair
 	if json.Unmarshal([]byte(raw), &pairs) != nil {
-		return nil
+		return nil, false
 	}
-	return docker.NormalizeMirrorPairs(pairs)
+	return docker.NormalizeMirrorPairs(pairs), true
 }
 
 func (r *Registry) saveCachedHostMirrors(ctx context.Context, hostID string, pairs []platform.MirrorPair) error {

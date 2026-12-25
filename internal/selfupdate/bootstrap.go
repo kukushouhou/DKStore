@@ -30,6 +30,7 @@ type OverrideState struct {
 	PrevVersion       string `json:"prevVersion,omitempty"`
 	PrevSHA256        string `json:"prevSha256,omitempty"`
 	BaseExeSHA256     string `json:"baseExeSha256,omitempty"`
+	FallbackPath      string `json:"fallbackPath,omitempty"`
 	BootAttempts      int    `json:"bootAttempts"`
 	Healthy           bool   `json:"healthy"`
 	RolledBackNote    string `json:"rolledBackNote,omitempty"`
@@ -133,14 +134,15 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	}
 	curBaseHash, _ := fileSHA256(exePath)
 
-	// 若外层镜像或系统套件本身已被用户更新（外层版本 > 热更版本，或同版本/非语义化版本下外层主程序哈希发生变化），自动归位并清理旧热更文件
+	// 若外层镜像或系统套件本身已被用户更新（外层哈希发生变化且版本 >= 热更版本，或非语义化热更包下外层已更新），自动归位并清理旧热更文件。
+	// 外层未变更时保留用户离线上传的降级包；外层追平时若存在更高故障版本的熔断记录则保留熔断版本防止自动更新重踩。
 	pOuter := version.ParseTag(version.Version)
 	pOver := version.ParseTag(st.Version)
 	outerChanged := st.BaseExeSHA256 != "" && curBaseHash != "" && curBaseHash != st.BaseExeSHA256
 	retireOverride := false
 	if pOuter.Scheme != version.SchemeUnknown && pOver.Scheme != version.SchemeUnknown {
 		cmp := version.Compare(pOuter, pOver)
-		if cmp > 0 || (cmp == 0 && outerChanged) {
+		if (outerChanged && cmp >= 0) || (st.BaseExeSHA256 == "" && cmp > 0) {
 			retireOverride = true
 		}
 	} else if pOuter.Scheme != version.SchemeUnknown && pOver.Scheme == version.SchemeUnknown && outerChanged {
@@ -149,9 +151,27 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	if retireOverride {
 		_ = os.Remove(overrideBin)
 		_ = os.Remove(overrideBin + ".prev")
-		_ = os.Remove(overrideStatePath(dataDir))
+		if st.FallbackPath != "" {
+			_ = os.Remove(st.FallbackPath)
+		}
 		if exePath != "" {
 			_ = os.Remove(filepath.Join(filepath.Dir(exePath), ".dkstore-override"))
+		}
+		keepRollback := false
+		if rbVer := strings.TrimSpace(st.RolledBackVersion); rbVer != "" {
+			pRB := version.ParseTag(rbVer)
+			if pOuter.Scheme != version.SchemeUnknown && pRB.Scheme != version.SchemeUnknown && version.Compare(pRB, pOuter) > 0 {
+				keepRollback = true
+			}
+		}
+		if keepRollback {
+			_ = writeOverrideState(dataDir, OverrideState{
+				RolledBackVersion: st.RolledBackVersion,
+				RolledBackNote:    st.RolledBackNote,
+				UpdatedAt:         time.Now().Unix(),
+			})
+		} else {
+			_ = os.Remove(overrideStatePath(dataDir))
 		}
 		if log != nil {
 			log.Info("检测到外层程序版本已追平或超越热更包，自动切回主程序", "outer", version.Version, "override", st.Version)
@@ -195,23 +215,31 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 	_ = os.Chmod(overrideBin, 0o755)
 	st.BootAttempts++
 	st.Healthy = false
-	_ = writeOverrideState(dataDir, st)
+	if wErr := writeOverrideState(dataDir, st); wErr != nil {
+		if log != nil {
+			log.Warn("写入热更启动计数失败，放弃切换以避免无限重启", "err", wErr)
+		}
+		return
+	}
 
 	env := withEnv(os.Environ(), envBootstrapped, "1")
 	if exePath != "" {
 		env = withEnv(env, envBaseExecutable, exePath)
 	}
-	if err := execReplaceProcess(overrideBin, os.Args, env); err != nil {
-		// 如遇数据卷挂载为 noexec（如部分 OMV/Linux 数据盘或 /tmp），自动拷入可执行运行路径后再启动
-		if errors.Is(err, os.ErrPermission) {
-			if binBytes, rErr := os.ReadFile(overrideBin); rErr == nil {
+	tryExecWithNoexecFallback := func(binPath string) error {
+		err := execReplaceProcess(binPath, os.Args, env)
+		if err != nil && errors.Is(err, os.ErrPermission) {
+			if binBytes, rErr := os.ReadFile(binPath); rErr == nil {
 				if fbPath, _, fbErr := stageExecFallbackCopy(binBytes, exePath); fbErr == nil {
-					if execReplaceProcess(fbPath, os.Args, env) == nil {
-						return
-					}
+					st.FallbackPath = fbPath
+					_ = writeOverrideState(dataDir, st)
+					return execReplaceProcess(fbPath, os.Args, env)
 				}
 			}
 		}
+		return err
+	}
+	if err := tryExecWithNoexecFallback(overrideBin); err != nil {
 		restored := rollbackOverrideBinary(dataDir, overrideBin, &st, func(_, _ string) string {
 			return fmt.Sprintf("exec override failed (%v); rolled back", err)
 		})
@@ -219,9 +247,10 @@ func MaybeBootstrap(dataDir string, log *slog.Logger) {
 			_ = os.Chmod(overrideBin, 0o755)
 			st.BootAttempts = 1
 			st.Healthy = false
-			_ = writeOverrideState(dataDir, st)
-			if execReplaceProcess(overrideBin, os.Args, env) == nil {
-				return
+			if writeOverrideState(dataDir, st) == nil {
+				if tryExecWithNoexecFallback(overrideBin) == nil {
+					return
+				}
 			}
 			_ = os.Remove(overrideBin)
 			_ = writeOverrideState(dataDir, st)
@@ -278,6 +307,9 @@ func cleanupStaleOverrideStateIfUpgraded(dataDir, exePath string) {
 	if err != nil {
 		return
 	}
+	if st.FallbackPath != "" {
+		_ = os.Remove(st.FallbackPath)
+	}
 	rolledVer := strings.TrimSpace(st.RolledBackVersion)
 	if rolledVer == "" {
 		if strings.TrimSpace(st.RolledBackNote) == "" {
@@ -304,9 +336,17 @@ func MarkBootHealthy(dataDir string) {
 		cleanupStaleOverrideStateIfUpgraded(dataDir, exePath)
 		return
 	}
-	st, err := readOverrideState(dataDir)
-	if err != nil {
+	if runtime.GOOS != "windows" && os.Getenv(envBootstrapped) != "1" {
 		return
+	}
+	st, err := readOverrideState(dataDir)
+	if err != nil || strings.TrimSpace(st.SHA256) == "" {
+		return
+	}
+	if exePath, exeErr := os.Executable(); exeErr == nil && exePath != "" {
+		if runHash, hErr := fileSHA256(exePath); hErr == nil && runHash != "" && !strings.EqualFold(runHash, strings.TrimSpace(st.SHA256)) {
+			return
+		}
 	}
 	if st.Healthy && st.BootAttempts == 0 {
 		return
@@ -340,6 +380,9 @@ func ExecReload(targetBin, dataDir string) error {
 func stageExecFallbackCopy(binBytes []byte, baseExe string) (string, string, error) {
 	var dirs []string
 	if baseExe != "" {
+		if absBase, err := filepath.Abs(baseExe); err == nil && absBase != "" {
+			baseExe = absBase
+		}
 		if resolved, err := filepath.EvalSymlinks(baseExe); err == nil && resolved != "" {
 			dirs = append(dirs, filepath.Dir(resolved))
 		} else {

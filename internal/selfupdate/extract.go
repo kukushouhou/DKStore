@@ -53,8 +53,8 @@ func extractBinaryFromBytes(data []byte, origName string, depth int) ([]byte, er
 			return nil, ErrUnsupportedPackage
 		}
 		defer gr.Close()
-		uncompressed, err := io.ReadAll(io.LimitReader(gr, maxExtractedBinaryBytes))
-		if err != nil {
+		uncompressed, err := io.ReadAll(io.LimitReader(gr, maxExtractedBinaryBytes+1))
+		if err != nil || int64(len(uncompressed)) > maxExtractedBinaryBytes {
 			return nil, ErrUnsupportedPackage
 		}
 		if isELF(uncompressed) || isPE(uncompressed) {
@@ -125,10 +125,10 @@ func extractFromZip(data []byte) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			b, err := io.ReadAll(io.LimitReader(rc, maxExtractedBinaryBytes))
+			b, err := io.ReadAll(io.LimitReader(rc, maxExtractedBinaryBytes+1))
 			rc.Close()
-			if err != nil {
-				return nil, err
+			if err != nil || int64(len(b)) > maxExtractedBinaryBytes {
+				return nil, ErrUnsupportedPackage
 			}
 			if isELF(b) || isPE(b) {
 				return b, nil
@@ -155,17 +155,17 @@ func extractFromTar(data []byte, depth int) ([]byte, error) {
 		clean := strings.TrimPrefix(path.Clean(strings.ReplaceAll(hdr.Name, "\\", "/")), "./")
 		base := strings.ToLower(path.Base(clean))
 		if base == "dkstore" || base == "dkstore.exe" {
-			b, err := io.ReadAll(io.LimitReader(tr, maxExtractedBinaryBytes))
-			if err != nil {
-				return nil, err
+			b, err := io.ReadAll(io.LimitReader(tr, maxExtractedBinaryBytes+1))
+			if err != nil || int64(len(b)) > maxExtractedBinaryBytes {
+				return nil, ErrUnsupportedPackage
 			}
 			if isELF(b) || isPE(b) {
 				return b, nil
 			}
 		}
 		if base == "package.tgz" || base == "app.tgz" || base == "data.tar.gz" {
-			b, err := io.ReadAll(io.LimitReader(tr, maxExtractedBinaryBytes))
-			if err == nil && len(b) > 0 {
+			b, err := io.ReadAll(io.LimitReader(tr, maxExtractedBinaryBytes+1))
+			if err == nil && len(b) > 0 && int64(len(b)) <= maxExtractedBinaryBytes {
 				nestedArchives = append(nestedArchives, b)
 			}
 		}
@@ -191,13 +191,13 @@ func extractFromAr(data []byte, depth int) ([]byte, error) {
 		if err != nil || sz < 0 {
 			break
 		}
-		bodyStart := pos + 60
-		bodyEnd := bodyStart + int(sz)
-		if bodyEnd > len(data) {
+		bodyStart := int64(pos) + 60
+		if sz > int64(len(data))-bodyStart {
 			break
 		}
+		bodyEnd := int(bodyStart + sz)
 		if strings.HasPrefix(name, "data.tar") {
-			return extractBinaryFromBytes(data[bodyStart:bodyEnd], name, depth+1)
+			return extractBinaryFromBytes(data[int(bodyStart):bodyEnd], name, depth+1)
 		}
 		pos = bodyEnd
 		if pos%2 == 1 {
@@ -215,11 +215,12 @@ func isPE(b []byte) bool {
 	if len(b) < 0x40 || b[0] != 'M' || b[1] != 'Z' {
 		return false
 	}
-	peOff := int(binary.LittleEndian.Uint32(b[0x3c:0x40]))
-	if peOff < 0 || peOff+6 > len(b) {
+	peOff := uint64(binary.LittleEndian.Uint32(b[0x3c:0x40]))
+	if peOff+6 > uint64(len(b)) {
 		return false
 	}
-	return b[peOff] == 'P' && b[peOff+1] == 'E' && b[peOff+2] == 0 && b[peOff+3] == 0
+	off := int(peOff)
+	return b[off] == 'P' && b[off+1] == 'E' && b[off+2] == 0 && b[off+3] == 0
 }
 
 func verifyBinaryFileArch(path, goos, goarch string) error {
@@ -268,7 +269,7 @@ func verifyBinaryArch(b []byte, goos, goarch string) error {
 		if !isPE(b) {
 			return fmt.Errorf("%w: expected Windows PE executable", ErrArchMismatch)
 		}
-		peOff := int(binary.LittleEndian.Uint32(b[0x3c:0x40]))
+		peOff := int(uint64(binary.LittleEndian.Uint32(b[0x3c:0x40])))
 		machine := binary.LittleEndian.Uint16(b[peOff+4 : peOff+6])
 		switch goarch {
 		case "amd64":
