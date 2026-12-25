@@ -1105,8 +1105,8 @@ func writeFileScriptWithEmpty(path string, empty bool) string {
 	if empty {
 		writeStep = fmt.Sprintf(": > %s", qTmp)
 	}
-	return fmt.Sprintf("%s{ { LC_ALL=C cp -p -- %s %s 2>/dev/null || :; } && %s && LC_ALL=C mv -f -- %s %s; } || { LC_ALL=C rm -f -- %s; exit 1; }",
-		mkdirPart, qPath, qTmp, writeStep, qTmp, qPath, qTmp)
+	return fmt.Sprintf("%s{ { LC_ALL=C cp -p -- %s %s 2>/dev/null && LC_ALL=C chmod u+w %s 2>/dev/null || :; } && %s && LC_ALL=C mv -f -- %s %s; } || { LC_ALL=C rm -f -- %s; exit 1; }",
+		mkdirPart, qPath, qTmp, qTmp, writeStep, qTmp, qPath, qTmp)
 }
 
 func posixParentDir(p string) string {

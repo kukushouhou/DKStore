@@ -124,6 +124,7 @@ func (a *Adapter) UpdateService(
 		svcEnvPath       string
 		svcOrigEnvBytes  []byte
 		svcEnvExisted    bool
+		svcEnvReadErr    error
 		svcEnvRewritten  bool
 	)
 	if (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) &&
@@ -155,6 +156,8 @@ func (a *Adapter) UpdateService(
 			if eb, eErr := a.tr.ReadFile(ctx, svcEnvPath); eErr == nil {
 				svcOrigEnvBytes = eb
 				svcEnvExisted = true
+			} else if !transport.IsNotExistError(eErr) {
+				svcEnvReadErr = eErr
 			}
 		}
 		envForLookup := ParseDotEnv(svcOrigEnvBytes)
@@ -317,6 +320,12 @@ func (a *Adapter) UpdateService(
 				}
 			}
 			if envVarName != "" && svcEnvPath != "" {
+				if svcEnvReadErr != nil {
+					return nil, &platform.UpdateError{
+						Code:    "recreate_failed",
+						Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, svcEnvPath, svcEnvReadErr.Error()),
+					}
+				}
 				if err := a.WriteHostFile(ctx, svcEnvPath, updatedEnv, 0o600); err != nil {
 					return nil, &platform.UpdateError{
 						Code:    "recreate_failed",

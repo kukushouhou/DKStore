@@ -28,11 +28,11 @@ const dkstoreBackupNameMarker = "-dkstore-bak-"
 //   - 迁移格式：<orig>-dkstore-bak-mr-<digits>（单容器迁 Compose 原运行中）或 <orig>-dkstore-bak-ms-<digits>（原已停止）
 //   - 重建格式：<orig>-dkstore-bak-r-<digits>（原运行中）或 <orig>-dkstore-bak-s-<digits>（原已停止）
 //   - 兼容旧格式：<orig>-dkstore-bak-<digits>（默认按原已停止处理）
-func parseDKStoreBackupContainerNameEx(name string) (origName string, wasRunning bool, isMigration bool, ok bool) {
+func parseDKStoreBackupContainerNameEx(name string) (origName string, wasRunning bool, isMigration bool, isLegacy bool, ok bool) {
 	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
 	idx := strings.LastIndex(clean, dkstoreBackupNameMarker)
 	if idx <= 0 {
-		return "", false, false, false
+		return "", false, false, false, false
 	}
 	origName = clean[:idx]
 	suffix := clean[idx+len(dkstoreBackupNameMarker):]
@@ -51,21 +51,23 @@ func parseDKStoreBackupContainerNameEx(name string) (origName string, wasRunning
 	case strings.HasPrefix(suffix, "s-"):
 		wasRunning = false
 		suffix = suffix[2:]
+	default:
+		isLegacy = true
 	}
 	if len(suffix) == 0 {
-		return "", false, false, false
+		return "", false, false, false, false
 	}
 	for i := 0; i < len(suffix); i++ {
 		if suffix[i] < '0' || suffix[i] > '9' {
-			return "", false, false, false
+			return "", false, false, false, false
 		}
 	}
-	return origName, wasRunning, isMigration, true
+	return origName, wasRunning, isMigration, isLegacy, true
 }
 
 // parseDKStoreBackupContainerName 解析临时回滚备份容器名。
 func parseDKStoreBackupContainerName(name string) (origName string, wasRunning bool, ok bool) {
-	origName, wasRunning, _, ok = parseDKStoreBackupContainerNameEx(name)
+	origName, wasRunning, _, _, ok = parseDKStoreBackupContainerNameEx(name)
 	return origName, wasRunning, ok
 }
 
@@ -125,10 +127,11 @@ func (a *Adapter) ReconcileBackupContainersIfIdle(ctx context.Context, isBusy fu
 		var origName string
 		var wasRunning bool
 		var isMigration bool
+		var isLegacy bool
 		var isBak bool
 		for _, raw := range c.Names {
-			if o, r, mig, ok := parseDKStoreBackupContainerNameEx(raw); ok {
-				origName, wasRunning, isMigration, isBak = o, r, mig, true
+			if o, r, mig, leg, ok := parseDKStoreBackupContainerNameEx(raw); ok {
+				origName, wasRunning, isMigration, isLegacy, isBak = o, r, mig, leg, true
 				break
 			}
 		}
@@ -136,10 +139,10 @@ func (a *Adapter) ReconcileBackupContainersIfIdle(ctx context.Context, isBusy fu
 			continue
 		}
 
-		// 若属于单容器迁 Compose 的备份（显式 -mr-/-ms- 标记，或旧格式无 compose.project 标签的独立备份），
+		// 若属于单容器迁 Compose 的备份（显式 -mr-/-ms- 标记，或旧格式无 r/s 标记且无 compose.project 标签的独立备份），
 		// 先检查是否存在项目名匹配 origName / NormalizeComposeProjectPrefix(origName) 的已落定 Compose 项目容器，
 		// 避免断电发生在 compose up 成功、删备份之前时误复活旧单容器导致双实例并发写坏挂载数据。
-		if isMigration || strings.TrimSpace(c.Labels["com.docker.compose.project"]) == "" {
+		if isMigration || (isLegacy && strings.TrimSpace(c.Labels["com.docker.compose.project"]) == "") {
 			var migratedLive []containerSummary
 			seenMigID := make(map[string]bool)
 			for _, key := range []string{strings.ToLower(origName), NormalizeComposeProjectPrefix(origName)} {
@@ -452,6 +455,7 @@ func volumeBindsFromMounts(binds []string, hcMounts any, mounts any) []string {
 func volumeBindsFromMountsFiltered(binds []string, hcMounts any, mounts any, anonymousOnly bool) []string {
 	declared := make(map[string]bool)
 	for _, b := range binds {
+		// NOTE: DKStore 管理的容器宿主机均为 Linux Docker，Binds 路径不含 Windows 盘符冒号，保持轻量 strings.Split 即可。
 		parts := strings.Split(b, ":")
 		if len(parts) >= 2 {
 			declared[parts[1]] = true

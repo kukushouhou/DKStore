@@ -1488,7 +1488,7 @@ func extractProbeManifestDigests(body []byte) (layerDigest, subManifestDigest st
 			Digest   string `json:"digest"`
 			Platform struct {
 				OS   string `json:"os"`
-				Arch string `json:"arch"`
+				Arch string `json:"architecture"`
 			} `json:"platform"`
 		} `json:"manifests"`
 	}

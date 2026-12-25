@@ -270,13 +270,27 @@ func (s *Service) VerifyRollback(ctx context.Context, jobID string, lang i18n.La
 	}
 
 	// 检查目标服务是否已被标记卸载删除（gone_at IS NOT NULL 时拒绝回退）
+	// 0. 查询服务与宿主平台信息（若整项目单服务记录的 ServiceKey 存为 appKey，按 app_key + name 解析真实 service.key）
+	lookupSvcKey := j.ServiceKey
+	if lookupSvcKey == j.AppKey && j.AppKey != "" {
+		var realKey string
+		if j.ServiceName != "" {
+			_ = s.st.DB.QueryRowContext(ctx, `SELECT key FROM service WHERE app_key=? AND name=? AND gone_at IS NULL LIMIT 1`, j.AppKey, j.ServiceName).Scan(&realKey)
+		}
+		if realKey == "" {
+			_ = s.st.DB.QueryRowContext(ctx, `SELECT key FROM service WHERE app_key=? AND gone_at IS NULL LIMIT 1`, j.AppKey).Scan(&realKey)
+		}
+		if realKey != "" {
+			lookupSvcKey = realKey
+		}
+	}
 	var plat string
 	var svcGone, appGone sql.NullInt64
 	svcErr := s.st.DB.QueryRowContext(ctx, `
 		SELECT COALESCE(s.platform,''), s.gone_at, a.gone_at
 		FROM service s
 		LEFT JOIN app a ON s.app_key = a.key
-		WHERE s.key=?`, j.ServiceKey).Scan(&plat, &svcGone, &appGone)
+		WHERE s.key=?`, lookupSvcKey).Scan(&plat, &svcGone, &appGone)
 	isGone := svcErr == nil && (svcGone.Valid || appGone.Valid)
 	if errors.Is(svcErr, sql.ErrNoRows) && j.AppKey != "" {
 		if s.st.DB.QueryRowContext(ctx, `SELECT gone_at FROM app WHERE key=?`, j.AppKey).Scan(&appGone) == nil && appGone.Valid {
@@ -422,8 +436,23 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 	}
 
 	// 审计 M4：在同一次 s.mu.Lock() 内检查并占位写入 activeJobs
+	// 若原记录为单服务整项目 Compose 更新（ServiceKey == AppKey），解析真实 service.key 供回退写回 service/finding
+	effectiveSvcKey := orig.ServiceKey
+	if effectiveSvcKey == orig.AppKey && orig.AppKey != "" {
+		var realKey string
+		if orig.ServiceName != "" {
+			_ = s.st.DB.QueryRowContext(ctx, `SELECT key FROM service WHERE app_key=? AND name=? AND gone_at IS NULL LIMIT 1`, orig.AppKey, orig.ServiceName).Scan(&realKey)
+		}
+		if realKey == "" {
+			_ = s.st.DB.QueryRowContext(ctx, `SELECT key FROM service WHERE app_key=? AND gone_at IS NULL LIMIT 1`, orig.AppKey).Scan(&realKey)
+		}
+		if realKey != "" {
+			effectiveSvcKey = realKey
+		}
+	}
+
 	s.mu.Lock()
-	if active, ok := s.findActiveJobLocked(orig.ServiceKey, orig.AppKey); ok {
+	if active, ok := s.findActiveJobLocked(effectiveSvcKey, orig.AppKey); ok {
 		s.mu.Unlock()
 		if active.ID == "" {
 			return nil, activeOpBusyErr(lang)
@@ -431,13 +460,13 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 		loc := active.LocalizeFor(lang)
 		return &loc, nil
 	}
-	s.activeJobs[orig.ServiceKey] = Job{HostID: orig.HostID, AppKey: orig.AppKey, ServiceKey: orig.ServiceKey, Status: "queued", Phase: "precheck"}
+	s.activeJobs[effectiveSvcKey] = Job{HostID: orig.HostID, AppKey: orig.AppKey, ServiceKey: effectiveSvcKey, Status: "queued", Phase: "precheck"}
 	s.mu.Unlock()
 
 	cleanupPlaceholder := func() {
 		s.mu.Lock()
-		if cur, ok := s.activeJobs[orig.ServiceKey]; ok && cur.ID == "" {
-			delete(s.activeJobs, orig.ServiceKey)
+		if cur, ok := s.activeJobs[effectiveSvcKey]; ok && cur.ID == "" {
+			delete(s.activeJobs, effectiveSvcKey)
 		}
 		s.mu.Unlock()
 	}
@@ -445,7 +474,11 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 	var curImageRef, curImageID, curRepoDigest string
 	_ = s.st.DB.QueryRowContext(ctx, `
 		SELECT COALESCE(image_ref,''), COALESCE(image_id,''), COALESCE(repo_digest,'')
-		FROM service WHERE key=?`, orig.ServiceKey).Scan(&curImageRef, &curImageID, &curRepoDigest)
+		FROM service WHERE key=?`, effectiveSvcKey).Scan(&curImageRef, &curImageID, &curRepoDigest)
+
+	// 读取原任务未本地化的 raw target_version，避免将当前请求语言的提示文案固化写入 update_job.old_version
+	rawOrigTargetVer := orig.TargetVersion
+	_ = s.st.DB.QueryRowContext(ctx, `SELECT COALESCE(target_version,'') FROM update_job WHERE id=?`, orig.ID).Scan(&rawOrigTargetVer)
 
 	now := time.Now().Unix()
 	targetRef := ver.RollbackRef
@@ -459,7 +492,7 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 		HostName:           orig.HostName,
 		AppKey:             orig.AppKey,
 		AppName:            orig.AppName,
-		ServiceKey:         orig.ServiceKey,
+		ServiceKey:         effectiveSvcKey,
 		ServiceName:        orig.ServiceName,
 		Source:             orig.Source,
 		Status:             "running",
@@ -468,7 +501,7 @@ func (s *Service) ExecuteRollback(ctx context.Context, jobID string, lang i18n.L
 		OldImageRef:        curImageRef,
 		OldImageID:         curImageID,
 		OldRepoDigest:      curRepoDigest,
-		OldVersion:         orig.TargetVersion,
+		OldVersion:         rawOrigTargetVer,
 		OldResolvedTag:     orig.TargetResolvedTag,
 		TargetImageRef:     targetRef,
 		TargetRepoDigest:   orig.OldRepoDigest,

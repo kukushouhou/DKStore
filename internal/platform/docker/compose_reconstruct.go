@@ -1066,6 +1066,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 
 		nm := extractDockerNetworkMode(hostCfg, rawInspect["NetworkSettings"])
 		defaultProjNet := projName + "_default"
+		// NOTE: 仅在标准 network_mode 显式命中时输出 network_mode，不额外覆盖多自定义网络且 NetworkMode 为空的罕见容器反推分支。
 		if nm == "host" || nm == "none" || nm == "bridge" || strings.HasPrefix(nm, "container:") {
 			spec.NetworkMode = nm
 		} else {
