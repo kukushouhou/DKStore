@@ -677,3 +677,274 @@ func TestListRuntimeAppsWithOptions_ExtractsUnhealthyDetailsAcrossDSMBranches(t 
 		t.Fatalf("unexpected standalone unhealthy fields: %+v", stdCtr)
 	}
 }
+
+func TestDSMProjectUpdateGracefulStopBeforeBuildAndRollback(t *testing.T) {
+	t.Run("prepull_succeeds_stops_container_after_yaml_update_and_before_build", func(t *testing.T) {
+		curYAML := "services:\n  comfy-gate:\n    image: ghcr.io/org/comfy:0.7.7\n"
+		curImgID := "sha256:old077"
+		pulled := false
+		var order []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			apiName := r.FormValue("api")
+			method := r.FormValue("method")
+			write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+			switch apiName + "." + method {
+			case "SYNO.API.Auth.login":
+				write(map[string]any{"success": true, "data": map[string]any{"sid": "sid-1"}})
+			case "SYNO.Docker.Image.list":
+				imgs := []any{
+					map[string]any{"id": "sha256:old077", "repository": "ghcr.io/org/comfy", "tags": []string{"0.7.7"}},
+				}
+				if pulled {
+					imgs = append(imgs, map[string]any{"id": "sha256:new080", "repository": "ghcr.io/org/comfy", "tags": []string{"0.8.0"}})
+				}
+				write(map[string]any{"success": true, "data": map[string]any{"images": imgs}})
+			case "SYNO.Docker.Image.pull_start":
+				order = append(order, "pull")
+				pulled = true
+				write(map[string]any{"success": true, "data": map[string]any{"task_id": ""}})
+			case "SYNO.Docker.Project.get":
+				write(map[string]any{"success": true, "data": map[string]any{
+					"id": "p1", "name": "comfy-colab-kit", "path": "/volume1/docker/comfy-colab-kit", "content": curYAML,
+					"containers": []any{map[string]any{
+						"Id": "c1", "Name": "/comfy-colab-kit", "Image": curImgID,
+						"Config": map[string]any{"Image": "ghcr.io/org/comfy:0.7.7", "Labels": map[string]string{"com.docker.compose.service": "comfy-gate"}},
+						"State":  map[string]any{"Status": "running", "Running": true},
+					}},
+				}})
+			case "SYNO.Docker.Project.update":
+				order = append(order, "update")
+				_ = json.Unmarshal([]byte(r.FormValue("content")), &curYAML)
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Container.stop":
+				var name string
+				_ = json.Unmarshal([]byte(r.FormValue("name")), &name)
+				order = append(order, "stop:"+name)
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Project.build_stream":
+				order = append(order, "build_stream")
+				curImgID = "sha256:new080"
+				_, _ = w.Write([]byte("Container comfy-colab-kit Started\n"))
+			default:
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			}
+		}))
+		defer srv.Close()
+
+		ad := New("h-nas", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "pass"})
+		defer ad.Close()
+
+		res, err := ad.UpdateService(t.Context(), platform.UpdateRequest{
+			AppName:        "comfy-colab-kit",
+			ServiceName:    "comfy-gate",
+			Source:         platform.SourceDSMProject,
+			Project:        &platform.ProjectInfo{Name: "comfy-colab-kit", DSMProjectID: "p1"},
+			OldImageRef:    "ghcr.io/org/comfy:0.7.7",
+			TargetImageRef: "ghcr.io/org/comfy:0.8.0",
+		}, nil)
+		if err != nil {
+			t.Fatalf("UpdateService failed: %v", err)
+		}
+		if res.NewImageID != "sha256:new080" {
+			t.Fatalf("expected NewImageID=sha256:new080, got %s", res.NewImageID)
+		}
+		want := "pull,update,stop:comfy-colab-kit,build_stream"
+		if got := strings.Join(order, ","); got != want {
+			t.Fatalf("call order = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("prepull_dsm_error_skips_early_stop_and_delegates_to_build_stream", func(t *testing.T) {
+		curYAML := "services:\n  comfy-gate:\n    image: custom.reg.local/org/comfy:0.7.7\n"
+		curImgID := "sha256:old077"
+		stopCalled := false
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			apiName := r.FormValue("api")
+			method := r.FormValue("method")
+			write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+			switch apiName + "." + method {
+			case "SYNO.API.Auth.login":
+				write(map[string]any{"success": true, "data": map[string]any{"sid": "sid-1"}})
+			case "SYNO.Docker.Image.list":
+				write(map[string]any{"success": true, "data": map[string]any{"images": []any{
+					map[string]any{"id": curImgID, "repository": "custom.reg.local/org/comfy", "tags": []string{"0.8.0"}},
+				}}})
+			case "SYNO.Docker.Image.pull_start":
+				write(map[string]any{"success": false, "error": map[string]any{"code": 1202}})
+			case "SYNO.Docker.Project.get":
+				write(map[string]any{"success": true, "data": map[string]any{
+					"id": "p1", "name": "comfy-colab-kit", "path": "/volume1/docker/comfy-colab-kit", "content": curYAML,
+					"containers": []any{map[string]any{
+						"Id": "c1", "Name": "/comfy-colab-kit", "Image": curImgID,
+						"Config": map[string]any{"Image": "custom.reg.local/org/comfy:0.7.7", "Labels": map[string]string{"com.docker.compose.service": "comfy-gate"}},
+						"State":  map[string]any{"Status": "running", "Running": true},
+					}},
+				}})
+			case "SYNO.Docker.Project.update":
+				_ = json.Unmarshal([]byte(r.FormValue("content")), &curYAML)
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Container.stop":
+				stopCalled = true
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Project.build_stream":
+				curImgID = "sha256:new080"
+				_, _ = w.Write([]byte("Container comfy-colab-kit Started\n"))
+			default:
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			}
+		}))
+		defer srv.Close()
+
+		ad := New("h-nas", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "pass"})
+		defer ad.Close()
+
+		// 使用同标签 digest_update 触发 pull_start 返回 1202
+		res, err := ad.UpdateService(t.Context(), platform.UpdateRequest{
+			AppName:        "comfy-colab-kit",
+			ServiceName:    "comfy-gate",
+			Source:         platform.SourceDSMProject,
+			Project:        &platform.ProjectInfo{Name: "comfy-colab-kit", DSMProjectID: "p1"},
+			OldImageRef:    "custom.reg.local/org/comfy:0.7.7",
+			TargetImageRef: "custom.reg.local/org/comfy:0.7.7",
+		}, nil)
+		if err != nil {
+			t.Fatalf("UpdateService fallback failed: %v", err)
+		}
+		if res.NewImageID != "sha256:new080" {
+			t.Fatalf("expected NewImageID=sha256:new080, got %s", res.NewImageID)
+		}
+		if stopCalled {
+			t.Fatal("must not stop old container early when pre-pull failed and build_stream handles pulling")
+		}
+	})
+
+	t.Run("same_tag_build_failure_restarts_stopped_container", func(t *testing.T) {
+		curYAML := "services:\n  db:\n    image: mysql:8.4\n"
+		var stopped, started []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			apiName := r.FormValue("api")
+			method := r.FormValue("method")
+			write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+			switch apiName + "." + method {
+			case "SYNO.API.Auth.login":
+				write(map[string]any{"success": true, "data": map[string]any{"sid": "sid-1"}})
+			case "SYNO.Docker.Image.pull_start":
+				write(map[string]any{"success": true, "data": map[string]any{"task_id": ""}})
+			case "SYNO.Docker.Project.get":
+				write(map[string]any{"success": true, "data": map[string]any{
+					"id": "p-db", "name": "mysql84", "path": "/volume1/docker/mysql84", "content": curYAML,
+					"containers": []any{map[string]any{
+						"Id": "c1", "Name": "/mysql84", "Image": "sha256:old",
+						"Config": map[string]any{"Image": "mysql:8.4", "Labels": map[string]string{"com.docker.compose.service": "db"}},
+						"State":  map[string]any{"Status": "running", "Running": true},
+					}},
+				}})
+			case "SYNO.Docker.Container.stop":
+				var name string
+				_ = json.Unmarshal([]byte(r.FormValue("name")), &name)
+				stopped = append(stopped, name)
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Container.start":
+				var name string
+				_ = json.Unmarshal([]byte(r.FormValue("name")), &name)
+				started = append(started, name)
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Project.build_stream", "SYNO.Docker.Project.build":
+				write(map[string]any{"success": false, "error": map[string]any{"code": 500}})
+			default:
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			}
+		}))
+		defer srv.Close()
+
+		ad := New("h-nas", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "pass"})
+		defer ad.Close()
+
+		_, err := ad.UpdateService(t.Context(), platform.UpdateRequest{
+			AppName:        "mysql84",
+			ServiceName:    "db",
+			Source:         platform.SourceDSMProject,
+			Project:        &platform.ProjectInfo{Name: "mysql84", DSMProjectID: "p-db"},
+			OldImageRef:    "mysql:8.4",
+			TargetImageRef: "mysql:8.4",
+		}, nil)
+		if err == nil {
+			t.Fatal("expected build failure")
+		}
+		if strings.Join(stopped, ",") != "mysql84" || strings.Join(started, ",") != "mysql84" {
+			t.Fatalf("expected stopped=[mysql84] and restarted=[mysql84] on failure, got stopped=%v started=%v", stopped, started)
+		}
+	})
+
+	t.Run("compose_update_only_stops_changed_running_services_when_images_local", func(t *testing.T) {
+		beforeYAML := "services:\n  app:\n    image: nginx:1.26\n    environment:\n      - FOO=1\n  db:\n    image: postgres:16\n"
+		afterYAML := "services:\n  app:\n    image: nginx:1.26\n    environment:\n      - FOO=2\n  db:\n    image: postgres:16\n"
+		curYAML := beforeYAML
+		var order []string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			apiName := r.FormValue("api")
+			method := r.FormValue("method")
+			write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+			switch apiName + "." + method {
+			case "SYNO.API.Auth.login":
+				write(map[string]any{"success": true, "data": map[string]any{"sid": "sid-1"}})
+			case "SYNO.Docker.Image.list":
+				write(map[string]any{"success": true, "data": map[string]any{"images": []any{
+					map[string]any{"id": "sha256:n1", "repository": "nginx", "tags": []string{"1.26"}},
+					map[string]any{"id": "sha256:p1", "repository": "postgres", "tags": []string{"16"}},
+				}}})
+			case "SYNO.Docker.Project.get":
+				write(map[string]any{"success": true, "data": map[string]any{
+					"id": "p-multi", "name": "stack", "path": "/volume1/docker/stack", "content": curYAML,
+					"containers": []any{
+						map[string]any{
+							"Id": "c1", "Name": "/stack-app-1", "Image": "sha256:n1",
+							"Config": map[string]any{"Image": "nginx:1.26", "Labels": map[string]string{"com.docker.compose.service": "app"}},
+							"State":  map[string]any{"Status": "running", "Running": true},
+						},
+						map[string]any{
+							"Id": "c2", "Name": "/stack-db-1", "Image": "sha256:p1",
+							"Config": map[string]any{"Image": "postgres:16", "Labels": map[string]string{"com.docker.compose.service": "db"}},
+							"State":  map[string]any{"Status": "running", "Running": true},
+						},
+					},
+				}})
+			case "SYNO.Docker.Project.update":
+				order = append(order, "update")
+				_ = json.Unmarshal([]byte(r.FormValue("content")), &curYAML)
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Container.stop":
+				var name string
+				_ = json.Unmarshal([]byte(r.FormValue("name")), &name)
+				order = append(order, "stop:"+name)
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			case "SYNO.Docker.Project.build_stream":
+				order = append(order, "build_stream")
+				_, _ = w.Write([]byte("Container stack-app-1 Started\n"))
+			default:
+				write(map[string]any{"success": true, "data": map[string]any{}})
+			}
+		}))
+		defer srv.Close()
+
+		ad := New("h-nas", nil, DSMConfig{URL: srv.URL, Username: "admin", Secret: "pass"})
+		defer ad.Close()
+
+		proj := &platform.ProjectInfo{Name: "stack", DSMProjectID: "p-multi"}
+		if err := ad.UpdateProjectCompose(t.Context(), "stack", proj, afterYAML, nil); err != nil {
+			t.Fatalf("UpdateProjectCompose failed: %v", err)
+		}
+		want := "update,stop:stack-app-1,build_stream"
+		if got := strings.Join(order, ","); got != want {
+			t.Fatalf("call order = %q, want %q (must not stop unchanged db)", got, want)
+		}
+	})
+}

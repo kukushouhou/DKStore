@@ -1198,11 +1198,25 @@ func (c *dsmClient) UpdateAndBuildProject(ctx context.Context, projectID, conten
 // UpdateAndBuildProjectStream 通过 SYNO.Docker.Project 写入新版 compose.yaml 并实时流式读取 build_stream 输出。
 // build_stream 与 build 均失败时返回 *ProjectBuildError{YAMLWritten: true}，由调用方写回原 YAML。
 func (c *dsmClient) UpdateAndBuildProjectStream(ctx context.Context, projectID, content string, onChunk func(chunk string)) error {
+	return c.UpdateAndBuildProjectStreamWithBeforeBuild(ctx, projectID, content, nil, onChunk)
+}
+
+// UpdateAndBuildProjectStreamWithBeforeBuild 在成功写入新版 compose.yaml 后、调用 build_stream 前执行 beforeBuild 钩子
+// （用于在镜像已本地就绪时通过 SYNO.Docker.Container.stop 优雅停掉旧容器，避免群晖 docker_event_watcherd 误报「容器意外停止」）。
+func (c *dsmClient) UpdateAndBuildProjectStreamWithBeforeBuild(
+	ctx context.Context,
+	projectID, content string,
+	beforeBuild func(),
+	onChunk func(chunk string),
+) error {
 	if err := c.call(ctx, "SYNO.Docker.Project", "1", "update", map[string]string{
 		"id":      jsonParam(projectID),
 		"content": jsonParam(content),
 	}, nil); err != nil {
 		return &ProjectBuildError{YAMLWritten: false, Err: err}
+	}
+	if beforeBuild != nil {
+		beforeBuild()
 	}
 	if err := c.buildProjectWithStream(ctx, projectID, onChunk); err != nil {
 		return &ProjectBuildError{YAMLWritten: true, Err: err}

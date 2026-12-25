@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"os/exec"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/kukushouhou/DKStore/internal/platform"
 	"github.com/kukushouhou/DKStore/internal/platform/docker"
 	"github.com/kukushouhou/DKStore/internal/transport"
+	"gopkg.in/yaml.v3"
 )
 
 // DSMConfig 是群晖 DSM WebAPI 连接配置（支持纯 DSM WebAPI 免 SSH 模式，或作为 SSH 模式的补充）。
@@ -264,37 +266,50 @@ func (a *Adapter) UpdateService(
 	if isProject {
 		oldRepo, oldTag := splitDSMRepoTag(req.OldImageRef)
 		sameRepoTag := req.OldImageRef != "" && normalizeRepo(oldRepo) == normalizeRepo(repo) && oldTag == tag
-		if sameRepoTag && !req.LocalImageOnly {
-			// 同标签 digest_update：先尝试带正确 registry 地址调用 PullImage 拉取最新层；
-			// 若群晖后台尚未将该第三方仓库登记到 SYNO.Docker.Registry（返回 1202/1051/1052 等 DSMError），
-			// 不中断任务，继续交由 updateProjectService 的原生 build_stream 尝试拉取与重建校验（附录 E.1）。
-			if authUser != "" {
-				regURL, _ := splitDSMRegistryAndRepo(repo)
-				a.dsmCli.ensureRegistryRegistered(ctx, regURL)
+		imageReady := req.LocalImageOnly
+		if !req.LocalImageOnly {
+			if !sameRepoTag {
+				if imgs, lErr := a.dsmCli.ListImages(ctx); lErr == nil && findImageID(imgs, repo, tag) != "" {
+					imageReady = true
+				}
 			}
-			if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
-				if ctx.Err() != nil {
-					return nil, &platform.UpdateError{
-						Code:    "pull_failed",
-						Message: fmt.Sprintf("%s:%s — %s", repo, tag, biErr(err)),
-					}
+			if !imageReady {
+				// 预先尝试通过 SYNO.Docker.Image.pull_start 拉取目标镜像：
+				// 1) 同标签 digest_update 时确保拉取到最新层；
+				// 2) 版本更新时提前将新镜像拉取到位，使后续可在 build_stream 重建前经由 SYNO.Docker.Container.stop 优雅停掉旧容器，
+				//    让群晖 Container Manager 登记为主动停止，避免触发「容器意外停止」误报；
+				// 3) 若群晖后台不支持该仓库拉取（返回 1202/1051/1052 等 DSMError）或非同标签预拉取失败，不中断任务，
+				//    交由 updateProjectService 的原生 build_stream 拉取并重建（且此时不提前停容器，避免拉镜像期间停服）。
+				if authUser != "" {
+					regURL, _ := splitDSMRegistryAndRepo(repo)
+					a.dsmCli.ensureRegistryRegistered(ctx, regURL)
 				}
-				var de *DSMError
-				if !errors.As(err, &de) {
-					return nil, &platform.UpdateError{
-						Code:    "pull_failed",
-						Message: fmt.Sprintf("%s:%s — %s", repo, tag, biErr(err)),
+				if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
+					if ctx.Err() != nil {
+						return nil, &platform.UpdateError{
+							Code:    "pull_failed",
+							Message: fmt.Sprintf("%s:%s — %s", repo, tag, biErr(err)),
+						}
 					}
+					var de *DSMError
+					if sameRepoTag && !errors.As(err, &de) {
+						return nil, &platform.UpdateError{
+							Code:    "pull_failed",
+							Message: fmt.Sprintf("%s:%s — %s", repo, tag, biErr(err)),
+						}
+					}
+					emit(platform.PullProgress{
+						Phase:      "pulling",
+						StatusText: "Fallback to native Docker Compose build_stream",
+						Percent:    0,
+						LogChunk:   fmt.Sprintf("Pre-pull skipped (%v), delegating pull to native Compose build_stream...\r\n", err),
+					})
+				} else {
+					imageReady = true
 				}
-				emit(platform.PullProgress{
-					Phase:      "pulling",
-					StatusText: "Fallback to native Docker Compose build_stream",
-					Percent:    0,
-					LogChunk:   fmt.Sprintf("DSM Image API returned code %d, delegating pull to native Compose build_stream...\r\n", de.Code),
-				})
 			}
 		}
-		return a.updateProjectService(ctx, req, repo, tag, authUser, authPass, onProgress, emit)
+		return a.updateProjectService(ctx, req, repo, tag, authUser, authPass, imageReady, onProgress, emit)
 	}
 
 	containers, err := a.dsmCli.ListContainers(ctx)
@@ -367,6 +382,7 @@ func (a *Adapter) updateProjectService(
 	ctx context.Context,
 	req platform.UpdateRequest,
 	repo, tag, authUser, authPass string,
+	imageReady bool,
 	onProgress func(platform.PullProgress),
 	emit func(platform.PullProgress),
 ) (*platform.UpdateResult, error) {
@@ -444,10 +460,34 @@ func (a *Adapter) updateProjectService(
 	streamChunk := func(chunk string) {
 		emit(parser.Feed(chunk))
 	}
+	var (
+		stopBeforeBuild      func()
+		stoppedContainerName string
+	)
+	if imageReady && svcWasRunning {
+		if targetC := findProjectServiceContainer(detail, req.ServiceName); targetC != nil {
+			if cName := strings.TrimPrefix(strings.TrimSpace(targetC.Name), "/"); cName != "" {
+				stopBeforeBuild = func() {
+					emit(platform.PullProgress{
+						Phase:      "recreating",
+						StatusText: "Stopping old container gracefully via DSM WebAPI",
+						Percent:    88,
+						LogChunk:   fmt.Sprintf("Stopping old container %s via DSM WebAPI before rebuild...\r\n", cName),
+					})
+					if sErr := a.dsmCli.StopContainer(ctx, cName); sErr == nil {
+						stoppedContainerName = cName
+					}
+				}
+			}
+		}
+	}
 	var buildErr error
 	if yamlChanged {
-		buildErr = a.dsmCli.UpdateAndBuildProjectStream(ctx, projectID, string(afterBytes), streamChunk)
+		buildErr = a.dsmCli.UpdateAndBuildProjectStreamWithBeforeBuild(ctx, projectID, string(afterBytes), stopBeforeBuild, streamChunk)
 	} else {
+		if stopBeforeBuild != nil {
+			stopBeforeBuild()
+		}
 		buildErr = a.dsmCli.buildProjectWithStream(ctx, projectID, streamChunk)
 	}
 	if buildErr != nil && authUser != "" && isRegistryAuthStreamErr(buildErr) {
@@ -463,13 +503,23 @@ func (a *Adapter) updateProjectService(
 		}
 	}
 	if buildErr != nil {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		a.rollbackDSMProjectEnv(rctx, envBackup)
-		cancel()
+		envCtx, envCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.rollbackDSMProjectEnv(envCtx, envBackup)
+		envCancel()
 		var pbe *ProjectBuildError
 		restoreNote := ""
+		needRestartStopped := stoppedContainerName != ""
 		if (yamlChanged && (!errors.As(buildErr, &pbe) || pbe.YAMLWritten)) || (envBackup != nil && envBackup.wrote) {
-			restoreNote = a.restoreProjectYAML(ctx, projectID, beforeYAML)
+			var rebuiltOK bool
+			restoreNote, rebuiltOK = a.restoreProjectYAMLWithStatus(ctx, projectID, beforeYAML)
+			if rebuiltOK {
+				needRestartStopped = false
+			}
+		}
+		if needRestartStopped {
+			startCtx, startCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = a.dsmCli.StartContainer(startCtx, stoppedContainerName)
+			startCancel()
 		}
 		return nil, &platform.UpdateError{
 			Code:    "recreate_failed",
@@ -585,6 +635,11 @@ func (a *Adapter) updateProjectService(
 
 // restoreProjectYAML 写回原 YAML 并尽力按原配置重建，返回附加到错误消息中的说明。
 func (a *Adapter) restoreProjectYAML(ctx context.Context, projectID, beforeYAML string) string {
+	note, _ := a.restoreProjectYAMLWithStatus(ctx, projectID, beforeYAML)
+	return note
+}
+
+func (a *Adapter) restoreProjectYAMLWithStatus(ctx context.Context, projectID, beforeYAML string) (string, bool) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dsmLongCallTimeout)
 	defer cancel()
 	if err := a.dsmCli.call(rctx, "SYNO.Docker.Project", "1", "update", map[string]string{
@@ -592,13 +647,13 @@ func (a *Adapter) restoreProjectYAML(ctx context.Context, projectID, beforeYAML 
 		"content": jsonParam(beforeYAML),
 	}, nil); err != nil {
 		return " | " + bi("写回原 YAML 失败，请在 Container Manager 中手动检查："+i18n.LocalizeErr(i18n.ZhCN, err),
-			"failed to restore original YAML, please check in Container Manager: "+i18n.LocalizeErr(i18n.EnUS, err))
+			"failed to restore original YAML, please check in Container Manager: "+i18n.LocalizeErr(i18n.EnUS, err)), false
 	}
 	if err := a.dsmCli.buildProject(rctx, projectID); err != nil {
 		return " | " + bi("已写回原 YAML，但按原配置重建失败，请在 Container Manager 中手动构建",
-			"original YAML restored, but rebuilding with it failed; please build it manually in Container Manager")
+			"original YAML restored, but rebuilding with it failed; please build it manually in Container Manager"), false
 	}
-	return " | " + bi("已写回原 YAML", "original YAML restored")
+	return " | " + bi("已写回原 YAML", "original YAML restored"), true
 }
 
 func isInvalidVolumeMountPathErr(err error) bool {
@@ -2165,10 +2220,48 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	if len(opts.RegistryAuths) > 0 {
 		_ = a.prePullDSMProjectAuthenticatedImages(ctx, newYAML, curEnvBytes, opts.RegistryAuths, onProgress)
 	}
+	var (
+		stopChangedBeforeBuild func()
+		stoppedContainers      []string
+	)
+	if a.dsmProjectImagesAllLocal(ctx, newYAML, curEnvBytes) {
+		envChanged := envBackup != nil && envBackup.wrote
+		changedSvcs := changedDSMComposeServices(beforeYAML, newYAML, envChanged)
+		var toStop []string
+		seenStop := make(map[string]bool)
+		for _, dc := range detail.Containers {
+			if !dsmDetailedIsRunning(dc) {
+				continue
+			}
+			sn := strings.TrimSpace(dc.Config.Labels["com.docker.compose.service"])
+			if sn == "" || !changedSvcs[sn] {
+				continue
+			}
+			if cName := strings.TrimPrefix(strings.TrimSpace(dc.Name), "/"); cName != "" && !seenStop[cName] {
+				seenStop[cName] = true
+				toStop = append(toStop, cName)
+			}
+		}
+		if len(toStop) > 0 {
+			stopChangedBeforeBuild = func() {
+				for _, cName := range toStop {
+					emit(platform.PullProgress{
+						Phase:      "recreating",
+						StatusText: "Stopping old container gracefully via DSM WebAPI",
+						Percent:    88,
+						LogChunk:   fmt.Sprintf("Stopping old container %s via DSM WebAPI before rebuild...\r\n", cName),
+					})
+					if sErr := a.dsmCli.StopContainer(ctx, cName); sErr == nil {
+						stoppedContainers = append(stoppedContainers, cName)
+					}
+				}
+			}
+		}
+	}
 	streamChunk := func(chunk string) {
 		emit(parser.Feed(chunk))
 	}
-	buildErr := a.dsmCli.UpdateAndBuildProjectStream(ctx, project.DSMProjectID, newYAML, streamChunk)
+	buildErr := a.dsmCli.UpdateAndBuildProjectStreamWithBeforeBuild(ctx, project.DSMProjectID, newYAML, stopChangedBeforeBuild, streamChunk)
 	if buildErr != nil && len(opts.RegistryAuths) > 0 && isRegistryAuthStreamErr(buildErr) {
 		if pErr := a.prePullDSMProjectAuthenticatedImages(ctx, newYAML, curEnvBytes, opts.RegistryAuths, onProgress); pErr == nil {
 			buildErr = a.dsmCli.buildProjectWithStream(ctx, project.DSMProjectID, streamChunk)
@@ -2185,13 +2278,21 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		}
 	}
 	if buildErr != nil {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		a.rollbackDSMProjectEnv(rctx, envBackup)
-		cancel()
+		envCtx, envCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		a.rollbackDSMProjectEnv(envCtx, envBackup)
+		envCancel()
 		var pbe *ProjectBuildError
 		restoreNote := ""
+		rebuiltOK := false
 		if !errors.As(buildErr, &pbe) || pbe.YAMLWritten {
-			restoreNote = a.restoreProjectYAML(ctx, project.DSMProjectID, beforeYAML)
+			restoreNote, rebuiltOK = a.restoreProjectYAMLWithStatus(ctx, project.DSMProjectID, beforeYAML)
+		}
+		if !rebuiltOK && len(stoppedContainers) > 0 {
+			startCtx, startCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			for _, cName := range stoppedContainers {
+				_ = a.dsmCli.StartContainer(startCtx, cName)
+			}
+			startCancel()
 		}
 		return &platform.UpdateError{
 			Code:    "recreate_failed",
@@ -3619,4 +3720,79 @@ func parseSynoWebAPIProjects(raw []byte) ([]dsmProject, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// dsmProjectImagesAllLocal 检查新版 Compose YAML 中所有服务声明的镜像是否均已存在于群晖本地镜像缓存中。
+// 仅当全部服务均声明了可解析的 image（不含仅 build: 的服务）且全部镜像均已在本地就绪时返回 true，
+// 以便在 build_stream 前安全调用 SYNO.Docker.Container.stop 优雅停旧容器，避免拉取/构建镜像期间造成额外停服。
+func (a *Adapter) dsmProjectImagesAllLocal(ctx context.Context, yamlContent string, envBytes []byte) bool {
+	if a == nil || a.dsmCli == nil {
+		return false
+	}
+	allSvcs, err := docker.ParseComposeServiceNames(yamlContent)
+	if err != nil || len(allSvcs) == 0 {
+		return false
+	}
+	svcImgs, err := docker.ValidateComposeYAML(yamlContent)
+	if err != nil || len(svcImgs) != len(allSvcs) {
+		return false
+	}
+	imgs, err := a.dsmCli.ListImages(ctx)
+	if err != nil || len(imgs) == 0 {
+		return false
+	}
+	envMap := docker.ParseDotEnv(envBytes)
+	for _, rawTpl := range svcImgs {
+		resolved := strings.TrimSpace(docker.ExpandEnv(rawTpl, envMap))
+		if resolved == "" || strings.Contains(resolved, "$") {
+			return false
+		}
+		repo, tag := splitDSMRepoTag(resolved)
+		if findImageID(imgs, repo, tag) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// changedDSMComposeServices 按语义对比新旧 Compose YAML（忽略注释、空行、键序与引号风格差异，并展开锚点），
+// 返回配置发生变化、被移除或（当 .env 发生修改时）含环境变量/env_file 引用的服务名集合。
+func changedDSMComposeServices(beforeYAML, newYAML string, envChanged bool) map[string]bool {
+	out := make(map[string]bool)
+	parseDoc := func(raw string) (map[string]any, map[string]any) {
+		var root map[string]any
+		if err := yaml.Unmarshal([]byte(raw), &root); err != nil || root == nil {
+			return nil, nil
+		}
+		svcs, _ := root["services"].(map[string]any)
+		top := make(map[string]any)
+		for _, k := range []string{"volumes", "networks", "configs", "secrets"} {
+			if v, ok := root[k]; ok {
+				top[k] = v
+			}
+		}
+		return svcs, top
+	}
+	oldSvcs, oldTop := parseDoc(beforeYAML)
+	newSvcs, newTop := parseDoc(newYAML)
+	topChanged := !reflect.DeepEqual(oldTop, newTop)
+	for name, oldDef := range oldSvcs {
+		newDef, ok := newSvcs[name]
+		if !ok || topChanged || !reflect.DeepEqual(oldDef, newDef) {
+			out[name] = true
+			continue
+		}
+		if envChanged {
+			if m, ok := newDef.(map[string]any); ok {
+				if _, hasEnvFile := m["env_file"]; hasEnvFile {
+					out[name] = true
+					continue
+				}
+			}
+			if b, err := yaml.Marshal(newDef); err == nil && strings.Contains(string(b), "$") {
+				out[name] = true
+			}
+		}
+	}
+	return out
 }
