@@ -1362,7 +1362,12 @@ function HostFolderPickerBody({
                     size="small"
                     type="primary"
                     style={{ background: token.colorWarning, borderColor: token.colorWarning }}
-                    onClick={() => onConfirmFile(overwritePrompt.targetFile)}
+                    onClick={() =>
+                      onConfirmFile(overwritePrompt.targetFile, {
+                        cleanResiduals: false,
+                        cleanVolumeNames: [],
+                      })
+                    }
                   >
                     {t.composeSaveLocation.confirmOverwriteBtn}
                   </Button>

@@ -287,6 +287,7 @@ function CreateContainerModalBody({
   const [tagPool, setTagPool] = useState<string[]>([])
   const [tagSearchLoading, setTagSearchLoading] = useState(false)
   const lastResolvedRepoRef = useRef<string>('')
+  const userEditedTagRef = useRef(false)
 
   // 在线公开仓库搜索防抖（点击候选行切换已选仓库时保留当前候选列表不重搜闪烁）
   useEffect(() => {
@@ -327,6 +328,7 @@ function CreateContainerModalBody({
 
   // 仅当镜像来源类型、仓库名或目标主机变化时重置远程标签搜索状态与候选池（编辑显式 :tag 时不打断远程搜索）
   useEffect(() => {
+    userEditedTagRef.current = false
     tagSearchSeqRef.current += 1
     if (handleTagSearch.current) {
       clearTimeout(handleTagSearch.current)
@@ -373,7 +375,9 @@ function CreateContainerModalBody({
         if (cancelled) return
         lastResolvedRepoRef.current = resolveKey
         const chosen = res.selectedTag || 'latest'
-        setSelectedTag(chosen)
+        if (!userEditedTagRef.current) {
+          setSelectedTag(chosen)
+        }
         if (res.tags && res.tags.length > 0) {
           setTagPool(res.tags)
         } else {
@@ -388,7 +392,9 @@ function CreateContainerModalBody({
         }
       } catch {
         if (!cancelled) {
-          setSelectedTag('latest')
+          if (!userEditedTagRef.current) {
+            setSelectedTag('latest')
+          }
           setTagPool(['latest'])
           setResolvedHint(t.createContainer.resolvedFallbackHint)
         }
@@ -942,7 +948,9 @@ function CreateContainerModalBody({
           }
         }
         const shouldSendEnv =
-          envText.trim() !== '' || scanComposeTemplateVars(yamlText).length > 0
+          envText !== origEnvText ||
+          envText.trim() !== '' ||
+          scanComposeTemplateVars(yamlText).length > 0
         const finalEnvPath = (envPath.trim() || `${cleanDir}/.env`).trim()
         const shouldClean =
           isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice) &&
@@ -1004,7 +1012,7 @@ function CreateContainerModalBody({
           ports: cleanedPorts,
           volumes: cleanedVols,
           devices: cleanedDevs,
-          networkMode: cmdCfg.networkMode || 'bridge',
+          networkMode: cmdNetMode || 'bridge',
           restartPolicy: normalizeRestart(cmdCfg.restartPolicy) || 'no',
           user: cmdCfg.user.trim(),
           privileged: cmdCfg.privileged,
@@ -1687,6 +1695,7 @@ function CreateContainerModalBody({
                     suffix={tagSearchLoading ? <LoadingOutlined /> : undefined}
                     style={{ fontFamily: token.fontFamilyCode, fontSize: 13 }}
                     onChange={(e) => {
+                      userEditedTagRef.current = true
                       const val = e.target.value
                       if (parsedImageInput.explicitTag) {
                         const digestSuffix = parsedImageInput.explicitDigest
