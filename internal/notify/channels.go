@@ -74,7 +74,11 @@ func randomDeliveryKey() string {
 	return "instance:" + hex.EncodeToString(b)
 }
 
-func (s *Service) sealChannelConfig(ctx context.Context, secretID string, cfg map[string]any) (secretRef, fallbackJSON sql.NullString, err error) {
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (s *Service) sealChannelConfigTx(ctx context.Context, ex execer, secretID string, cfg map[string]any) (secretRef, fallbackJSON sql.NullString, err error) {
 	plain, err := json.Marshal(cfg)
 	if err != nil {
 		return sql.NullString{}, sql.NullString{}, err
@@ -86,7 +90,7 @@ func (s *Service) sealChannelConfig(ctx context.Context, secretID string, cfg ma
 	if err != nil {
 		return sql.NullString{}, sql.NullString{}, err
 	}
-	if _, err := s.st.DB.ExecContext(ctx, `
+	if _, err := ex.ExecContext(ctx, `
 		INSERT INTO secret(id, nonce, cipher) VALUES (?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce, cipher=excluded.cipher`,
 		secretID, nonce, cipherBytes); err != nil {
@@ -195,16 +199,45 @@ func (s *Service) getChannelRow(ctx context.Context, id int64) (channelRow, erro
 	return r, nil
 }
 
-// HasEnabledChannels 判断当前是否存在至少一个已启用的通知渠道（含旧版兼容字段）。
+func (s *Service) countAllChannels(ctx context.Context) (int, error) {
+	if s == nil || s.st == nil || s.st.DB == nil {
+		return 0, nil
+	}
+	var cnt int
+	if err := s.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_channel`).Scan(&cnt); err != nil {
+		return 0, err
+	}
+	return cnt, nil
+}
+
+func (s *Service) hasEnabledChannelsWithErr(ctx context.Context, cfg Config) (bool, error) {
+	if s == nil || s.st == nil || s.st.DB == nil {
+		return false, nil
+	}
+	var enabledCnt int
+	if err := s.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_channel WHERE enabled = 1`).Scan(&enabledCnt); err != nil {
+		return false, err
+	}
+	if enabledCnt > 0 {
+		return true, nil
+	}
+	totalCnt, err := s.countAllChannels(ctx)
+	if err != nil {
+		return false, err
+	}
+	if totalCnt > 0 {
+		return false, nil
+	}
+	return strings.TrimSpace(cfg.Channel) != "", nil
+}
+
+// HasEnabledChannels 判断当前是否存在至少一个已启用的通知渠道（仅当新表行数为 0 时回退旧版兼容字段）。
 func (s *Service) HasEnabledChannels(ctx context.Context) bool {
 	if s == nil || s.st == nil || s.st.DB == nil {
 		return false
 	}
-	var cnt int
-	if err := s.st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM notification_channel WHERE enabled = 1`).Scan(&cnt); err == nil && cnt > 0 {
-		return true
-	}
-	return strings.TrimSpace(s.LoadConfig(ctx).Channel) != ""
+	has, err := s.hasEnabledChannelsWithErr(ctx, s.LoadConfig(ctx))
+	return err == nil && has
 }
 
 // GetChannelSettings 返回所有内置渠道定义及已创建的通知渠道实例列表。
@@ -251,7 +284,13 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelCreateInput, lang
 	deliveryKey := randomDeliveryKey()
 	secretID := "ntf:" + deliveryKey
 
-	secRef, cfgJSON, err := s.sealChannelConfig(ctx, secretID, parsed)
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return ChannelView{}, err
+	}
+	defer tx.Rollback()
+
+	secRef, cfgJSON, err := s.sealChannelConfigTx(ctx, tx, secretID, parsed)
 	if err != nil {
 		return ChannelView{}, err
 	}
@@ -261,7 +300,7 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelCreateInput, lang
 		enInt = 1
 	}
 	now := time.Now().Unix()
-	res, err := s.st.DB.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO notification_channel(delivery_key, type, name, enabled, secret_ref, config_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		deliveryKey, chType, name, enInt, secRef, cfgJSON, now, now)
@@ -270,6 +309,9 @@ func (s *Service) CreateChannel(ctx context.Context, in ChannelCreateInput, lang
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
+		return ChannelView{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return ChannelView{}, err
 	}
 	row, err := s.getChannelRow(ctx, id)
@@ -307,28 +349,42 @@ func (s *Service) UpdateChannel(ctx context.Context, id int64, in ChannelUpdateI
 		enInt = 1
 	}
 
-	secRef := existing.secretRef
-	cfgJSON := existing.configJSON
+	var parsedCfg map[string]any
 	if in.Config != nil {
 		parsed, pErr := ParseChannelConfig(existing.chType, in.Config, lang)
 		if pErr != nil {
 			return ChannelView{}, pErr
 		}
+		parsedCfg = parsed
+	}
+
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return ChannelView{}, err
+	}
+	defer tx.Rollback()
+
+	secRef := existing.secretRef
+	cfgJSON := existing.configJSON
+	if parsedCfg != nil {
 		secretID := existing.secretRef.String
 		if secretID == "" {
 			secretID = "ntf:" + existing.deliveryKey
 		}
-		secRef, cfgJSON, err = s.sealChannelConfig(ctx, secretID, parsed)
+		secRef, cfgJSON, err = s.sealChannelConfigTx(ctx, tx, secretID, parsedCfg)
 		if err != nil {
 			return ChannelView{}, err
 		}
 	}
 
-	if _, err := s.st.DB.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE notification_channel
 		SET name = ?, enabled = ?, secret_ref = ?, config_json = ?, updated_at = ?
 		WHERE id = ?`,
 		nextName, enInt, secRef, cfgJSON, time.Now().Unix(), id); err != nil {
+		return ChannelView{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return ChannelView{}, err
 	}
 
@@ -339,19 +395,26 @@ func (s *Service) UpdateChannel(ctx context.Context, id int64, in ChannelUpdateI
 	return s.resolveChannelRow(ctx, updated, lang), nil
 }
 
-// DeleteChannel 删除指定通知渠道实例及其加密密钥记录。
+// DeleteChannel 删除指定通知渠道实例及其加密密钥记录（单事务原子清理）。
 func (s *Service) DeleteChannel(ctx context.Context, id int64) error {
 	existing, err := s.getChannelRow(ctx, id)
 	if err != nil {
 		return err
 	}
-	if _, err := s.st.DB.ExecContext(ctx, `DELETE FROM notification_channel WHERE id = ?`, id); err != nil {
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM notification_channel WHERE id = ?`, id); err != nil {
 		return err
 	}
 	if existing.secretRef.Valid && existing.secretRef.String != "" {
-		_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM secret WHERE id = ?`, existing.secretRef.String)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM secret WHERE id = ?`, existing.secretRef.String); err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func formatChannelTestCopy(lang i18n.Lang, channelName string) (title, body string) {
@@ -467,7 +530,11 @@ func (s *Service) EnsureMigrated(ctx context.Context) {
 						basePath = "/" + trimmedPath[:idx]
 						topic = trimmedPath[idx+1:]
 					}
-					srvURL := u.Scheme + "://" + u.Host + basePath
+					userInfo := ""
+					if u.User != nil {
+						userInfo = u.User.String() + "@"
+					}
+					srvURL := u.Scheme + "://" + userInfo + u.Host + basePath
 					createIn = &ChannelCreateInput{
 						Type: "ntfy",
 						Name: "ntfy",
@@ -499,12 +566,17 @@ func (s *Service) EnsureMigrated(ctx context.Context) {
 	}
 
 	if createIn != nil {
-		if _, err := s.CreateChannel(ctx, *createIn, lang); err == nil {
-			cfg.Channel = ""
-			cfg.WebhookURL = ""
-			cfg.TelegramBotToken = ""
-			cfg.TelegramChatID = ""
-			_ = s.SaveConfig(ctx, cfg)
+		if _, err := s.CreateChannel(ctx, *createIn, lang); err != nil {
+			s.logger().Warn("迁移旧版通知渠道失败，将在下次启动重试", "channel", ch, "err", err)
+			return
+		}
+		cfg.Channel = ""
+		cfg.WebhookURL = ""
+		cfg.TelegramBotToken = ""
+		cfg.TelegramChatID = ""
+		if err := s.SaveConfig(ctx, cfg); err != nil {
+			s.logger().Warn("清理旧版明文通知配置失败", "err", err)
+			return
 		}
 	}
 	markDone()

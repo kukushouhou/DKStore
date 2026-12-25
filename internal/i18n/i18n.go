@@ -228,6 +228,9 @@ func APIErrorMessage(lang Lang, code, fallback string) string {
 	if lang == EnUS {
 		switch code {
 		case "not_found":
+			if fallback != "" {
+				return fallback
+			}
 			return "Endpoint or resource not found"
 		case "unauthorized":
 			return "Authentication required, please sign in"
@@ -274,6 +277,9 @@ func APIErrorMessage(lang Lang, code, fallback string) string {
 	} else {
 		switch code {
 		case "not_found":
+			if fallback != "" {
+				return fallback
+			}
 			return "接口或资源不存在"
 		case "unauthorized":
 			return "请先登录管理员账号"
@@ -497,7 +503,17 @@ func DiagnoseUpdateError(stageCode, rawDetail string, downloadedBytes int64, has
 		return stageCode
 	}
 
-	detail := strings.TrimSpace(LocalizeDetail(ZhCN, rawDetail))
+	// 先按英文还原并拼接原始文本执行关键字匹配，避免 HumanizeRawNetError 或中文翻译吃掉底层英文关键字
+	detailEn := strings.TrimSpace(LocalizeDetail(EnUS, rawDetail))
+	rawTrim := strings.TrimSpace(rawDetail)
+	detail := detailEn
+	if rawTrim != "" && rawTrim != detailEn {
+		if detail == "" {
+			detail = rawTrim
+		} else {
+			detail = detail + " " + rawTrim
+		}
+	}
 	if detail == "" {
 		return stageCode
 	}
@@ -620,8 +636,8 @@ func DiagnoseUpdateError(stageCode, rawDetail string, downloadedBytes int64, has
 
 // FormatUpdateError 根据更新错误编码生成面向普通用户的可读错误说明（立项文档 §7.2）。
 func FormatUpdateError(lang Lang, code, detail string) string {
-	detail = strings.TrimSpace(LocalizeDetail(lang, detail))
 	resolved := DiagnoseUpdateError(code, detail, 0, false)
+	detail = strings.TrimSpace(LocalizeDetail(lang, detail))
 	if msg, ok := formatUpdateErrorBySemanticCode(lang, resolved, detail); ok {
 		return msg
 	}
@@ -1074,10 +1090,12 @@ func FormatStructuredUpdateError(
 
 	full := FormatUpdateError(lang, resolved, rawDetail)
 	sep := "："
+	maxHeadRunes := 28
 	if lang == EnUS {
 		sep = ": "
+		maxHeadRunes = 48
 	}
-	if head, body, ok := strings.Cut(full, sep); ok && strings.TrimSpace(head) != "" && strings.TrimSpace(body) != "" && len([]rune(head)) <= 24 {
+	if head, body, ok := strings.Cut(full, sep); ok && strings.TrimSpace(head) != "" && strings.TrimSpace(body) != "" && len([]rune(head)) <= maxHeadRunes {
 		return StructuredUpdateError{
 			Title:  strings.TrimSpace(head),
 			Detail: strings.TrimSpace(body),

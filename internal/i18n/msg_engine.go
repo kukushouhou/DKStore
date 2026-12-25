@@ -250,7 +250,7 @@ func EngineDetail(key string, args ...string) string {
 	return detailPrefix + string(b)
 }
 
-// DetailOf 将任意 error 转换为可落库的字符串（EngineError 编码，其余取 Error()）。
+// DetailOf 将任意 error 转换为可落库的字符串（EngineError 编码，其余 Localizer 双语编码，普通错误取 Error()）。
 func DetailOf(err error) string {
 	if err == nil {
 		return ""
@@ -259,21 +259,53 @@ func DetailOf(err error) string {
 	if errors.As(err, &ee) {
 		return ee.Detail()
 	}
+	var l Localizer
+	if errors.As(err, &l) {
+		zh := l.Localize(ZhCN)
+		en := l.Localize(EnUS)
+		if zh != en && en != "" {
+			return Bilingual(zh, en)
+		}
+		return zh
+	}
 	return err.Error()
 }
 
-// LocalizeDetail 将 EngineDetail / Bilingual 编码的字符串按语言还原，并兼容清理历史双语拼接串。
+// LocalizeDetail 将 EngineDetail / Bilingual 编码的字符串按语言还原（支持带前后缀的内联 @msg:），并兼容清理历史双语拼接串。
 func LocalizeDetail(lang Lang, s string) string {
 	if strings.Contains(s, biOpen) {
 		s = resolveInlineBilingual(lang, s)
 	}
-	if strings.HasPrefix(s, detailPrefix) {
-		var d encodedDetail
-		if err := json.Unmarshal([]byte(s[len(detailPrefix):]), &d); err == nil && d.K != "" {
-			return EngineMessage(lang, d.K, d.A...)
-		}
+	if strings.Contains(s, detailPrefix) {
+		s = resolveInlineDetails(lang, s)
 	}
 	return stripLegacyBilingual(lang, s)
+}
+
+func resolveInlineDetails(lang Lang, s string) string {
+	pos := 0
+	for range 32 {
+		if pos >= len(s) {
+			break
+		}
+		rel := strings.Index(s[pos:], detailPrefix)
+		if rel < 0 {
+			break
+		}
+		idx := pos + rel
+		rest := s[idx+len(detailPrefix):]
+		dec := json.NewDecoder(strings.NewReader(rest))
+		var d encodedDetail
+		if err := dec.Decode(&d); err != nil || d.K == "" {
+			pos = idx + len(detailPrefix)
+			continue
+		}
+		consumed := int(dec.InputOffset())
+		rendered := EngineMessage(lang, d.K, d.A...)
+		s = s[:idx] + rendered + rest[consumed:]
+		pos = idx + len(rendered)
+	}
+	return s
 }
 
 func resolveInlineBilingual(lang Lang, s string) string {
@@ -356,14 +388,14 @@ func containsASCIIAlpha(s string) bool {
 	return false
 }
 
-// LocalizeError 按语言渲染任意 error（EngineError 与编码字符串按语言还原，其余原样）。
+// LocalizeError 按语言渲染任意 error（统一支持所有 Localizer 与编码字符串，其余原样）。
 func LocalizeError(lang Lang, err error) string {
 	if err == nil {
 		return ""
 	}
-	var ee *EngineError
-	if errors.As(err, &ee) {
-		return ee.Localize(lang)
+	var l Localizer
+	if errors.As(err, &l) {
+		return LocalizeDetail(lang, l.Localize(lang))
 	}
 	return LocalizeDetail(lang, err.Error())
 }

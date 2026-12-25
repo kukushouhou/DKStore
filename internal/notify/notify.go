@@ -141,7 +141,11 @@ func (s *Service) logger() *slog.Logger {
 
 func (s *Service) sendToActiveChannels(ctx context.Context, cfg Config, lang i18n.Lang, title, body string, itemCount int) (delivered bool, hasTarget bool, err error) {
 	rows, qErr := s.listChannelRows(ctx, true)
-	if qErr == nil && len(rows) > 0 {
+	if qErr != nil {
+		// DB 查询失败必须原样返回，严禁伪装为 ErrNoChannel 误删待发自更新通知
+		return false, true, qErr
+	}
+	if len(rows) > 0 {
 		type channelFailure struct {
 			id     int64
 			name   string
@@ -204,7 +208,12 @@ func (s *Service) sendToActiveChannels(ctx context.Context, cfg Config, lang i18
 		return false, true, firstErr
 	}
 
-	if strings.TrimSpace(cfg.Channel) != "" {
+	// 仅当新表 notification_channel 完全为空（总行数=0）时才兼容旧版单渠道配置，防止停用新渠道后旧配置诈尸
+	totalCnt, cErr := s.countAllChannels(ctx)
+	if cErr != nil {
+		return false, true, cErr
+	}
+	if totalCnt == 0 && strings.TrimSpace(cfg.Channel) != "" {
 		dErr := s.dispatch(ctx, cfg, lang, title, body)
 		return dErr == nil, true, dErr
 	}
@@ -220,7 +229,11 @@ func (s *Service) SendUpdates(ctx context.Context, items []i18n.NotifyItem) erro
 		return ErrNoChannel
 	}
 	cfg := s.LoadConfig(ctx)
-	if !s.HasEnabledChannels(ctx) {
+	has, err := s.hasEnabledChannelsWithErr(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if !has {
 		return ErrNoChannel
 	}
 	if inQuietHours(time.Now(), cfg.QuietHoursStart, cfg.QuietHoursEnd) {
@@ -241,7 +254,11 @@ func (s *Service) SendMessage(ctx context.Context, titleZh, bodyZh, titleEn, bod
 		return ErrNoChannel
 	}
 	cfg := s.LoadConfig(ctx)
-	if !s.HasEnabledChannels(ctx) {
+	has, err := s.hasEnabledChannelsWithErr(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if !has {
 		return ErrNoChannel
 	}
 	if inQuietHours(time.Now(), cfg.QuietHoursStart, cfg.QuietHoursEnd) {
@@ -286,35 +303,57 @@ func parseHHMM(s string) (int, bool) {
 	return h*60 + m, true
 }
 
-// SendTest 发送一条测试通知（优先使用传入的 cfg，若 Channel 为空则读取已保存的设置）。
+// SendTest 发送一条测试通知（优先使用传入的 override；未传入时优先使用新通知渠道表，最后回退旧版设置）。
 func (s *Service) SendTest(ctx context.Context, override *Config, lang i18n.Lang) error {
 	cfg := s.LoadConfig(ctx)
-	if override != nil && override.Channel != "" {
+	useOverride := override != nil && strings.TrimSpace(override.Channel) != ""
+	if useOverride {
 		cfg = *override
 	}
 	if lang == "" {
 		lang = i18n.Normalize(cfg.Locale)
 	}
 	title, body := i18n.FormatTestNotification(lang)
+	if !useOverride && s != nil && s.st != nil && s.st.DB != nil {
+		_, hasTarget, err := s.sendToActiveChannels(ctx, cfg, lang, title, body, 1)
+		if err != nil {
+			return err
+		}
+		if hasTarget {
+			return nil
+		}
+		return notifyValidationErr(lang, "尚未选择通知推送渠道", "Notification channel is not configured")
+	}
 	return s.dispatch(ctx, cfg, lang, title, body)
 }
 
 func (s *Service) dispatch(ctx context.Context, cfg Config, lang i18n.Lang, title, body string) error {
+	redactLegacy := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		secrets := map[string]any{
+			"webhookUrl":       cfg.WebhookURL,
+			"telegramBotToken": cfg.TelegramBotToken,
+			"telegramChatId":   cfg.TelegramChatID,
+		}
+		return errors.New(RedactNotificationError(err.Error(), secrets, lang))
+	}
 	switch cfg.Channel {
 	case "webhook":
-		return s.postJSON(ctx, cfg.WebhookURL, lang, map[string]any{
+		return redactLegacy(s.postJSON(ctx, cfg.WebhookURL, lang, map[string]any{
 			"title":   title,
 			"message": body,
 			"source":  "dkstore",
 			"time":    time.Now().Unix(),
-		})
+		}))
 	case "wecom":
-		return s.postJSON(ctx, cfg.WebhookURL, lang, map[string]any{
+		return redactLegacy(s.postJSON(ctx, cfg.WebhookURL, lang, map[string]any{
 			"msgtype": "text",
 			"text": map[string]string{
-				"content": title + "\n\n" + body,
+				"content": truncateUTF8Bytes(title+"\n\n"+body, wecomMaxBytes),
 			},
-		})
+		}))
 	case "bark":
 		if strings.TrimSpace(cfg.WebhookURL) == "" {
 			return notifyValidationErr(lang, "请填写 Bark 推送地址", "Bark URL cannot be empty")
@@ -322,11 +361,11 @@ func (s *Service) dispatch(ctx context.Context, cfg Config, lang i18n.Lang, titl
 		u := strings.TrimRight(cfg.WebhookURL, "/") + "/" + url.PathEscape(title) + "/" + url.PathEscape(body)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
-			return err
+			return redactLegacy(err)
 		}
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
-			return err
+			return redactLegacy(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {
@@ -338,22 +377,22 @@ func (s *Service) dispatch(ctx context.Context, cfg Config, lang i18n.Lang, titl
 			return notifyValidationErr(lang, "请填写 Telegram Bot Token 与 Chat ID", "Telegram Bot Token / Chat ID cannot be empty")
 		}
 		u := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", cfg.TelegramBotToken)
-		return s.postJSON(ctx, u, lang, map[string]any{
+		return redactLegacy(s.postJSON(ctx, u, lang, map[string]any{
 			"chat_id": cfg.TelegramChatID,
 			"text":    title + "\n\n" + body,
-		})
+		}))
 	case "ntfy":
 		if strings.TrimSpace(cfg.WebhookURL) == "" {
 			return notifyValidationErr(lang, "请填写 ntfy 推送地址", "ntfy URL cannot be empty")
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.WebhookURL, strings.NewReader(body))
 		if err != nil {
-			return err
+			return redactLegacy(err)
 		}
 		req.Header.Set("Title", sanitizeHeaderValue(title))
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
-			return err
+			return redactLegacy(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 300 {

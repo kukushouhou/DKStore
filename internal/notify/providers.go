@@ -911,7 +911,7 @@ func (s *Service) sendProviderMessage(
 	case "wecom":
 		resp, dErr := doJSONPost(strField(parsed, "webhookUrl"), nil, map[string]any{
 			"msgtype": "text",
-			"text":    map[string]string{"content": joinTitleAndBody(title, body)},
+			"text":    map[string]string{"content": truncateUTF8Bytes(joinTitleAndBody(title, body), wecomMaxBytes)},
 		})
 		if dErr != nil {
 			sendErr = dErr
@@ -1019,7 +1019,7 @@ func (s *Service) sendProviderMessage(
 			"appName": "DKStore",
 		}
 		method := strField(parsed, "method")
-		u, uErr := url.Parse(renderTemplateVarsWith(strField(parsed, "url"), vars, url.QueryEscape))
+		u, uErr := url.Parse(renderCustomHTTPURL(strField(parsed, "url"), vars))
 		if uErr != nil {
 			sendErr = notifyValidationErr(lang, "自定义推送 URL 格式错误", "Invalid custom HTTP URL")
 			break
@@ -1170,8 +1170,14 @@ func RedactNotificationError(errMsg string, cfg any, lang i18n.Lang) string {
 					}
 				}
 				segs := strings.Split(strings.TrimRight(u.Path, "/"), "/")
-				if len(segs) > 0 {
-					addHidden(segs[len(segs)-1])
+				for idx, seg := range segs {
+					if seg == "" {
+						continue
+					}
+					// 脱敏末段路径及包含令牌特征的中间路径段（如 /bot123:abc/sendMessage 或 /api/v1/<token>/push）
+					if idx == len(segs)-1 || len(seg) >= 8 || strings.Contains(seg, ":") {
+						addHidden(seg)
+					}
 				}
 			}
 		case map[string]any:
@@ -1199,8 +1205,14 @@ func RedactNotificationError(errMsg string, cfg any, lang i18n.Lang) string {
 	mask := pickText(lang, "[已隐藏]", "[redacted]")
 	out := errMsg
 	for _, k := range keys {
+		// 避免短词二次命中并污染已写入的 mask（如 "red" / "act" 匹配 "[redacted]"）
+		if strings.Contains(mask, k) {
+			continue
+		}
 		out = strings.ReplaceAll(out, k, mask)
-		out = strings.ReplaceAll(out, url.QueryEscape(k), mask)
+		if esc := url.QueryEscape(k); esc != k && !strings.Contains(mask, esc) {
+			out = strings.ReplaceAll(out, esc, mask)
+		}
 	}
 	out = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -1209,4 +1221,44 @@ func RedactNotificationError(errMsg string, cfg any, lang i18n.Lang) string {
 		return r
 	}, out)
 	return truncateRunes(strings.TrimSpace(out), 500)
+}
+
+const wecomMaxBytes = 2048
+
+// truncateUTF8Bytes 按 UTF-8 字节上限安全截断字符串（严禁截断多字节字符），超出时末尾附 "..."。
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	const ellipsis = "..."
+	if maxBytes <= len(ellipsis) {
+		cut := 0
+		for i := range s {
+			if i > maxBytes {
+				break
+			}
+			cut = i
+		}
+		return s[:cut]
+	}
+	limit := maxBytes - len(ellipsis)
+	cut := 0
+	for i := range s {
+		if i > limit {
+			break
+		}
+		cut = i
+	}
+	return s[:cut] + ellipsis
+}
+
+// renderCustomHTTPURL 对路径段占位符使用 url.PathEscape（空格转 %20），对查询串占位符使用 url.QueryEscape。
+func renderCustomHTTPURL(rawURL string, vars map[string]string) string {
+	if base, query, hasQ := strings.Cut(rawURL, "?"); hasQ {
+		return renderTemplateVarsWith(base, vars, url.PathEscape) + "?" + renderTemplateVarsWith(query, vars, url.QueryEscape)
+	}
+	return renderTemplateVarsWith(rawURL, vars, url.PathEscape)
 }

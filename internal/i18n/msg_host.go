@@ -63,16 +63,16 @@ type Localizer interface {
 	Localize(lang Lang) string
 }
 
-// LocalizeErr 若错误链中存在 Localizer，则按语言渲染；否则返回 err.Error()。
+// LocalizeErr 若错误链中存在 Localizer，则按语言渲染；否则对 err.Error() 执行 LocalizeDetail 还原。
 func LocalizeErr(lang Lang, err error) string {
 	if err == nil {
 		return ""
 	}
 	var l Localizer
 	if errors.As(err, &l) {
-		return l.Localize(lang)
+		return LocalizeDetail(lang, l.Localize(lang))
 	}
-	return err.Error()
+	return LocalizeDetail(lang, err.Error())
 }
 
 // HostError 是主机 / 群晖相关的可本地化错误：Key 对应 HostText 文案，Err 为可选的底层原因。
@@ -109,14 +109,9 @@ func FormatHostConnError(lang Lang, err error) string {
 	if err == nil {
 		return ""
 	}
-	var ee *EngineError
-	if errors.As(err, &ee) {
-		raw := ee.Localize(lang)
-		return simplifyHostErrText(lang, raw)
-	}
-	var he *HostError
-	if errors.As(err, &he) {
-		return simplifyHostErrText(lang, he.Localize(lang))
+	var l Localizer
+	if errors.As(err, &l) {
+		return simplifyHostErrText(lang, LocalizeDetail(lang, l.Localize(lang)))
 	}
 	return simplifyHostErrText(lang, LocalizeDetail(lang, err.Error()))
 }

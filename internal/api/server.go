@@ -1181,13 +1181,11 @@ func (s *Server) handleUpdateNotifyChannel(w http.ResponseWriter, r *http.Reques
 	}
 	updated, err := s.d.Notify.UpdateChannel(r.Context(), id, in, lang)
 	if err != nil {
-		code := http.StatusBadRequest
-		errCode := "bad_request"
 		if errors.Is(err, notify.ErrChannelNotFound) {
-			code = http.StatusNotFound
-			errCode = "not_found"
+			writeError(w, lang, http.StatusNotFound, "not_found", "")
+			return
 		}
-		writeError(w, lang, code, errCode, err.Error())
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 	if updated.Enabled && s.d.SelfUpdate != nil {
@@ -1203,13 +1201,11 @@ func (s *Server) handleDeleteNotifyChannel(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.d.Notify.DeleteChannel(r.Context(), id); err != nil {
-		code := http.StatusInternalServerError
-		errCode := "db_error"
 		if errors.Is(err, notify.ErrChannelNotFound) {
-			code = http.StatusNotFound
-			errCode = "not_found"
+			writeError(w, lang, http.StatusNotFound, "not_found", "")
+			return
 		}
-		writeError(w, lang, code, errCode, err.Error())
+		writeError(w, lang, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1236,13 +1232,11 @@ func (s *Server) handleTestSavedNotifyChannel(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err := s.d.Notify.TestSavedChannel(r.Context(), id, lang); err != nil {
-		code := http.StatusBadRequest
-		errCode := "bad_request"
 		if errors.Is(err, notify.ErrChannelNotFound) {
-			code = http.StatusNotFound
-			errCode = "not_found"
+			writeError(w, lang, http.StatusNotFound, "not_found", "")
+			return
 		}
-		writeError(w, lang, code, errCode, err.Error())
+		writeError(w, lang, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

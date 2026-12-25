@@ -47,6 +47,9 @@ type RegistryError struct {
 // Error 返回默认语言（zh-CN）文案；Message 可能是 i18n.EngineDetail 编码，展示时应使用 i18n.LocalizeDetail 按请求语言还原。
 func (e *RegistryError) Error() string { return i18n.LocalizeDetail(i18n.ZhCN, e.Message) }
 
+// Localize 实现 i18n.Localizer 接口，使 LocalizeError / DetailOf / FormatHostConnError 统一按语言还原。
+func (e *RegistryError) Localize(lang i18n.Lang) string { return i18n.LocalizeDetail(lang, e.Message) }
+
 // ManifestResult 是对远端 tag 的 Manifest/Index 检查结果。
 type ManifestResult struct {
 	RepoDigest     string            `json:"repoDigest,omitempty"`     // 顶层 Docker-Content-Digest（Index 或单架构 Manifest）
