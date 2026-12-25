@@ -663,6 +663,7 @@ export interface DeleteAppResult {
 export interface ServiceEnvItem {
   key: string
   value: string
+  passthrough?: boolean
 }
 
 export interface ServicePortItem {

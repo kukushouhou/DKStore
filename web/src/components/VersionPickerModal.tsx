@@ -558,7 +558,13 @@ function VersionPickerModalBody({
     setSelectedTag(tag)
 
     if (yamlLoaded && yamlEditable) {
-      const updated = replaceComposeImageTagOrEnv(yamlText, envText, service.imageRef, tag)
+      const updated = replaceComposeImageTagOrEnv(
+        yamlText,
+        envText,
+        service.imageRef,
+        tag,
+        service.name,
+      )
       setYamlText(updated.yaml)
       setEnvText(updated.env)
     }
@@ -687,7 +693,13 @@ function VersionPickerModalBody({
         setEffectiveOrigServices(res.effectiveServices ?? [])
         setExtraFileServices(res.extraFileServices ?? [])
         if (userPickedVersionRef.current) {
-          const updated = replaceComposeImageTagOrEnv(raw, rawEnv, service.imageRef, selectedTag)
+          const updated = replaceComposeImageTagOrEnv(
+            raw,
+            rawEnv,
+            service.imageRef,
+            selectedTag,
+            service.name,
+          )
           setYamlText(updated.yaml)
           setEnvText(updated.env)
         } else {
@@ -706,7 +718,7 @@ function VersionPickerModalBody({
     return () => {
       cancelled = true
     }
-  }, [tab, app, isRawStandaloneApp, yamlLoaded, service.imageRef, selectedTag])
+  }, [tab, app, isRawStandaloneApp, yamlLoaded, service.imageRef, service.name, selectedTag])
 
   const cleanMigratedDir = migratedComposeDir.trim().replace(/\/+$/, '')
 

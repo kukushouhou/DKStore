@@ -832,7 +832,9 @@ export default function ConfigVisualEditor({
         const oe = targetOrig.envs.find((x) => x.key.trim() === it.itemKey)
         if (oe) {
           draft.envs = draft.envs.map((ce) =>
-            ce.key.trim() === it.itemKey ? { ...ce, value: oe.value } : ce,
+            ce.key.trim() === it.itemKey
+              ? { ...ce, value: oe.value, passthrough: oe.passthrough }
+              : ce,
           )
         }
         break
@@ -2237,6 +2239,7 @@ export default function ConfigVisualEditor({
                     onChange={(val) =>
                       updateActiveSvc((d) => {
                         d.networkMode = val
+                        d.networkSource = undefined
                       })
                     }
                   />
@@ -3531,6 +3534,7 @@ export default function ConfigVisualEditor({
                                 }
                                 updateActiveSvc((d) => {
                                   d.envs[idx].value = nextVal
+                                  d.envs[idx].passthrough = undefined
                                 })
                               }}
                             />
@@ -3564,6 +3568,7 @@ export default function ConfigVisualEditor({
                               () =>
                                 updateActiveSvc((d) => {
                                   d.envs[idx].value = origEnv.value
+                                  d.envs[idx].passthrough = origEnv.passthrough
                                 }),
                             )}
                         </div>

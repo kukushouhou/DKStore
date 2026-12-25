@@ -267,7 +267,7 @@ export function validateVolumeRow(
   const resolvedHostExpr =
     opts.mode === 'yaml' ? expandComposeValue(hpRaw, opts.envMap).value.trim() : hpRaw
   const inferredKind: 'bind' | 'volume' =
-    resolvedHostExpr === '' || hpRaw.includes('$')
+    resolvedHostExpr === '' || resolvedHostExpr.includes('$')
       ? 'bind'
       : isBindMountPath(resolvedHostExpr)
         ? 'bind'
@@ -303,7 +303,11 @@ export function validateVolumeRow(
     if (opts.mode === 'cmd') {
       isInvalidHostPath =
         hpRaw.includes('$') || (!hpRaw.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(hpRaw))
-    } else if (!hpRaw.includes('$') && !isBindMountPath(resolvedHostExpr)) {
+    } else if (
+      resolvedHostExpr !== '' &&
+      !resolvedHostExpr.includes('$') &&
+      !isBindMountPath(resolvedHostExpr)
+    ) {
       isInvalidHostPath = true
     }
   }
@@ -433,7 +437,11 @@ export function editableConfigFromApi(
 function shellQuote(val: string): string {
   if (!val) return '""'
   if (/[\s"'\\$`]/.test(val)) {
-    return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+    return `"${val
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\$/g, '\\$')
+      .replace(/`/g, '\\`')}"`
   }
   return val
 }
@@ -555,6 +563,10 @@ function tokenizeShell(raw: string): string[] {
         cur = ''
         inToken = false
       }
+      continue
+    }
+    if (!inToken && ch === '#') {
+      while (i < joined.length && joined[i] !== '\n') i++
       continue
     }
     cur += ch
@@ -772,6 +784,29 @@ const VALUE_FLAGS = new Set([
   '--health-start-interval',
   '--stop-signal',
   '--stop-timeout',
+  '--expose',
+  '--volumes-from',
+  '--label-file',
+  '--cidfile',
+  '--blkio-weight',
+  '--cpu-period',
+  '--cpu-quota',
+  '--cpu-rt-period',
+  '--cpu-rt-runtime',
+  '--cpuset-mems',
+  '--device-cgroup-rule',
+  '--device-read-bps',
+  '--device-read-iops',
+  '--device-write-bps',
+  '--device-write-iops',
+  '--isolation',
+  '--kernel-memory',
+  '--memory-swappiness',
+  '--oom-score-adj',
+  '--storage-opt',
+  '--userns',
+  '--volume-driver',
+  '--annotation',
 ])
 
 /** 解析 docker run 命令字符串为结构化配置 */
@@ -1085,7 +1120,7 @@ function locateComposeServiceBlocks(lines: string[]): ServiceBlockRange[] {
   let servicesIndent = -1
   let svcIndent = -1
   const blocks: ServiceBlockRange[] = []
-  const keyRe = /^["']?([A-Za-z0-9._-]+)["']?\s*:(?:\s*(?:#.*)?)?$/
+  const keyRe = /^["']?([A-Za-z0-9._-]+)["']?\s*:(?:\s*(?:&[A-Za-z0-9._-]+\s*)?(?:\{\s*\}\s*)?(?:#.*)?)?$/
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = lines[i].trim()
@@ -1158,6 +1193,63 @@ function locateComposeServiceBlocks(lines: string[]): ServiceBlockRange[] {
   return blocks
 }
 
+function parseYamlFlowList(rest: string): string[] | null {
+  const clean = stripYamlInlineComment(rest).trim()
+  if (!clean.startsWith('[') || !clean.endsWith(']')) return null
+  const inner = clean.slice(1, -1).trim()
+  if (!inner) return []
+  const items: string[] = []
+  let cur = ''
+  let quote: '"' | "'" | null = null
+  let depth = 0
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]
+    if (quote === "'") {
+      cur += ch
+      if (ch === "'" && i + 1 < inner.length && inner[i + 1] === "'") {
+        cur += inner[++i]
+      } else if (ch === "'") {
+        quote = null
+      }
+      continue
+    }
+    if (quote === '"') {
+      cur += ch
+      if (ch === '\\' && i + 1 < inner.length) {
+        cur += inner[++i]
+      } else if (ch === '"') {
+        quote = null
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === '[' || ch === '{') {
+      depth++
+      cur += ch
+      continue
+    }
+    if ((ch === ']' || ch === '}') && depth > 0) {
+      depth--
+      cur += ch
+      continue
+    }
+    if (ch === ',' && depth === 0) {
+      const item = unquoteYamlScalar(cur)
+      if (item) items.push(item)
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  const tail = unquoteYamlScalar(cur)
+  if (tail) items.push(tail)
+  return items
+}
+
 export function parseComposeServices(yamlContent: string): EditableServiceConfig[] {
   if (!yamlContent.trim()) return []
   const lines = yamlContent.split(/\r?\n/)
@@ -1186,9 +1278,27 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
 
     let curProp = ''
     let propBaseIndent = b.propIndent
+    let networksChildIndent = -1
     let curObjItem: Record<string, string> | null = null
     let curObjKind: 'ports' | 'volumes' | 'env_file' | null = null
     let curObjIndent = -1
+
+    const pushEnvListItem = (item: string) => {
+      const eq = item.indexOf('=')
+      if (eq >= 0) {
+        cfg.envs.push({ key: item.slice(0, eq).trim(), value: item.slice(eq + 1) })
+      } else {
+        const col = item.indexOf(':')
+        if (col >= 0) {
+          cfg.envs.push({
+            key: item.slice(0, col).trim(),
+            value: unquoteYamlScalar(item.slice(col + 1)),
+          })
+        } else if (item) {
+          cfg.envs.push({ key: item, value: '', passthrough: true })
+        }
+      }
+    }
 
     const flushCurObj = () => {
       if (!curObjItem || !curObjKind) return
@@ -1206,6 +1316,13 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           })
         }
       } else if (curObjKind === 'volumes') {
+        const volType = (curObjItem.type ?? '').trim().toLowerCase()
+        if (volType === 'tmpfs' || volType === 'npipe') {
+          curObjItem = null
+          curObjKind = null
+          curObjIndent = -1
+          return
+        }
         const src = (curObjItem.source ?? '').trim()
         const tgt = (curObjItem.target ?? '').trim()
         const ro =
@@ -1236,6 +1353,7 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
       if (ind === b.propIndent) {
         flushCurObj()
         curProp = ''
+        networksChildIndent = -1
         const colonIdx = trimmed.indexOf(':')
         if (colonIdx < 0) continue
         const key = trimmed.slice(0, colonIdx).trim()
@@ -1258,8 +1376,13 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           cfg.hostname = unquoteYamlScalar(rest)
         } else if (key === 'env_file') {
           if (rest && !rest.startsWith('#')) {
-            const singlePath = unquoteYamlScalar(rest)
-            if (singlePath) cfg.envFiles = [singlePath]
+            const flow = parseYamlFlowList(rest)
+            if (flow !== null) {
+              cfg.envFiles = [...(cfg.envFiles ?? []), ...flow]
+            } else {
+              const singlePath = unquoteYamlScalar(rest)
+              if (singlePath) cfg.envFiles = [singlePath]
+            }
           } else {
             curProp = 'env_file'
             propBaseIndent = ind
@@ -1275,6 +1398,25 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           if (!rest || rest.startsWith('#')) {
             curProp = key
             propBaseIndent = ind
+          } else {
+            const flow = parseYamlFlowList(rest)
+            if (flow !== null) {
+              if (key === 'environment') {
+                cfg.envStyle = 'list'
+                for (const item of flow) pushEnvListItem(item)
+              } else if (key === 'ports') {
+                for (const item of flow) cfg.ports.push(parsePortSpec(item))
+              } else if (key === 'volumes') {
+                for (const item of flow) cfg.volumes.push(parseVolumeSpec(item))
+              } else if (key === 'devices') {
+                for (const item of flow) cfg.devices.push(parseDeviceSpec(item))
+              } else if (key === 'networks' && !cfg.networkSource && flow.length > 0) {
+                cfg.networkMode = flow[0]
+                cfg.networkSource = 'networks'
+              } else if (key === 'cap_add') {
+                cfg.capAdd.push(...flow)
+              }
+            }
           }
         }
         continue
@@ -1298,36 +1440,28 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           if (trimmed.startsWith('-')) {
             cfg.envStyle = 'list'
             const item = unquoteYamlScalar(trimmed.replace(/^-\s*/, ''))
-            const eq = item.indexOf('=')
-            if (eq >= 0) {
-              cfg.envs.push({ key: item.slice(0, eq).trim(), value: item.slice(eq + 1) })
-            } else {
-              const col = item.indexOf(':')
-              if (col >= 0) {
-                cfg.envs.push({
-                  key: item.slice(0, col).trim(),
-                  value: unquoteYamlScalar(item.slice(col + 1)),
-                })
-              } else if (item) {
-                cfg.envs.push({ key: item, value: '' })
-              }
-            }
+            pushEnvListItem(item)
           } else {
             const col = trimmed.indexOf(':')
             if (col > 0) {
               if (cfg.envs.length === 0) cfg.envStyle = 'map'
               const k = unquoteYamlScalar(trimmed.slice(0, col))
-              const v = unquoteYamlScalar(trimmed.slice(col + 1))
-              cfg.envs.push({ key: k, value: v })
+              const rawVal = stripYamlInlineComment(trimmed.slice(col + 1)).trim()
+              if (rawVal === '' || rawVal === 'null' || rawVal === '~') {
+                cfg.envs.push({ key: k, value: '', passthrough: true })
+              } else {
+                cfg.envs.push({ key: k, value: unquoteYamlScalar(rawVal) })
+              }
             }
           }
         } else if (curProp === 'env_file') {
           if (trimmed.startsWith('-')) {
             const body = trimmed.replace(/^-\s*/, '').trim()
-            if (body.startsWith('path:')) {
+            const kvMatch = /^(path|required|format)\s*:(?:\s+(.*))?$/.exec(body)
+            if (kvMatch) {
               curObjKind = 'env_file'
               curObjIndent = ind
-              curObjItem = { path: unquoteYamlScalar(body.slice(5)) }
+              curObjItem = { [kvMatch[1]]: unquoteYamlScalar(kvMatch[2] ?? '') }
             } else {
               const item = unquoteYamlScalar(body)
               if (item) cfg.envFiles = [...(cfg.envFiles ?? []), item]
@@ -1337,11 +1471,11 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           if (trimmed.startsWith('-')) {
             const body = trimmed.replace(/^-\s*/, '').trim()
             const unq = unquoteYamlScalar(body)
-            const kvMatch = /^(target|published|host_ip|protocol|mode)\s*:\s*(.*)$/.exec(body)
+            const kvMatch = /^(target|published|host_ip|protocol|mode|name|app_protocol)\s*:(?:\s+(.*))?$/.exec(body)
             if (kvMatch) {
               curObjKind = 'ports'
               curObjIndent = ind
-              curObjItem = { [kvMatch[1]]: unquoteYamlScalar(kvMatch[2]) }
+              curObjItem = { [kvMatch[1]]: unquoteYamlScalar(kvMatch[2] ?? '') }
             } else if (unq) {
               cfg.ports.push(parsePortSpec(unq))
             }
@@ -1350,11 +1484,11 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           if (trimmed.startsWith('-')) {
             const body = trimmed.replace(/^-\s*/, '').trim()
             const unq = unquoteYamlScalar(body)
-            const kvMatch = /^(type|source|target|read_only|readonly)\s*:\s*(.*)$/.exec(body)
+            const kvMatch = /^(type|source|target|read_only|readonly|bind|volume|tmpfs|consistency)\s*:(?:\s+(.*))?$/.exec(body)
             if (kvMatch) {
               curObjKind = 'volumes'
               curObjIndent = ind
-              curObjItem = { [kvMatch[1]]: unquoteYamlScalar(kvMatch[2]) }
+              curObjItem = { [kvMatch[1]]: unquoteYamlScalar(kvMatch[2] ?? '') }
             } else if (unq) {
               cfg.volumes.push(parseVolumeSpec(unq))
             }
@@ -1365,17 +1499,24 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
             if (item) cfg.devices.push(parseDeviceSpec(item))
           }
         } else if (curProp === 'networks' && !cfg.networkSource) {
-          if (trimmed.startsWith('-')) {
-            const netName = unquoteYamlScalar(trimmed.replace(/^-\s*/, ''))
-            if (netName) {
-              cfg.networkMode = netName
-              cfg.networkSource = 'networks'
-            }
-          } else if (trimmed.endsWith(':')) {
-            const netName = unquoteYamlScalar(trimmed.slice(0, -1))
-            if (netName) {
-              cfg.networkMode = netName
-              cfg.networkSource = 'networks'
+          if (networksChildIndent < 0) networksChildIndent = ind
+          if (ind === networksChildIndent) {
+            if (trimmed.startsWith('-')) {
+              const netName = unquoteYamlScalar(trimmed.replace(/^-\s*/, ''))
+              if (netName) {
+                cfg.networkMode = netName
+                cfg.networkSource = 'networks'
+              }
+            } else {
+              const cleanNet = stripYamlInlineComment(trimmed).trim()
+              const col = cleanNet.indexOf(':')
+              if (col > 0) {
+                const netName = unquoteYamlScalar(cleanNet.slice(0, col))
+                if (netName) {
+                  cfg.networkMode = netName
+                  cfg.networkSource = 'networks'
+                }
+              }
             }
           }
         } else if (curProp === 'cap_add') {
@@ -1411,7 +1552,14 @@ function findServicePropRanges(
     const ind = countIndent(lines[i])
     if (ind === block.propIndent) {
       if (curKey && curStart >= 0) {
-        map[curKey] = { start: curStart, end: i }
+        let end = i
+        while (
+          end > curStart &&
+          (lines[end - 1].trim() === '' || lines[end - 1].trim().startsWith('#'))
+        ) {
+          end--
+        }
+        map[curKey] = { start: curStart, end }
       }
       const col = trimmed.indexOf(':')
       if (col > 0) {
@@ -1425,12 +1573,56 @@ function findServicePropRanges(
   }
   if (curKey && curStart >= 0) {
     let end = block.endLine
-    while (end > curStart && lines[end - 1].trim() === '') {
+    while (
+      end > curStart &&
+      (lines[end - 1].trim() === '' || lines[end - 1].trim().startsWith('#'))
+    ) {
       end--
     }
     map[curKey] = { start: curStart, end }
   }
   return map
+}
+
+function listTopLevelComposeNetworks(lines: string[]): Set<string> {
+  const declared = new Set<string>()
+  let topNetLine = -1
+  let topNetEnd = lines.length
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = countIndent(raw)
+    if (ind === 0) {
+      if (topNetLine >= 0) {
+        topNetEnd = i
+        break
+      }
+      if (/^networks\s*:(?:\s*(?:#.*)?)?$/.test(trimmed)) {
+        topNetLine = i
+      }
+    }
+  }
+  if (topNetLine < 0) return declared
+  let netKeyIndent = -1
+  for (let i = topNetLine + 1; i < topNetEnd; i++) {
+    const raw = lines[i]
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = countIndent(raw)
+    if (ind > 0) {
+      if (netKeyIndent < 0) netKeyIndent = ind
+      if (ind === netKeyIndent) {
+        const clean = stripYamlInlineComment(trimmed).trim()
+        const col = clean.indexOf(':')
+        if (col > 0) {
+          const name = unquoteYamlScalar(clean.slice(0, col).trim())
+          if (name) declared.add(name)
+        }
+      }
+    }
+  }
+  return declared
 }
 
 function sameJson(a: unknown, b: unknown): boolean {
@@ -1482,8 +1674,13 @@ export function patchComposeServiceInYaml(
     applyKeyPatch(work, 'image', [`${pad}image: ${next.image.trim()}`])
   }
 
-  if (normalizeNetMode(next.networkMode) !== normalizeNetMode(currentParsed.networkMode)) {
+  const netModeChanged =
+    normalizeNetMode(next.networkMode) !== normalizeNetMode(currentParsed.networkMode)
+  const netSourceChanged =
+    Boolean(next.networkSource) && next.networkSource !== currentParsed.networkSource
+  if (netModeChanged || netSourceChanged) {
     const nm = normalizeNetMode(next.networkMode)
+    const topNets = listTopLevelComposeNetworks(work)
     if (nm === 'bridge') {
       applyKeyPatch(work, 'network_mode', null)
       if (currentParsed.networkSource === 'networks') {
@@ -1493,11 +1690,20 @@ export function patchComposeServiceInYaml(
       if (currentParsed.networkSource === 'networks') {
         applyKeyPatch(work, 'networks', null)
       }
-      applyKeyPatch(work, 'network_mode', [`${pad}network_mode: ${nm}`])
-    } else if (currentParsed.networkSource === 'networks') {
-      applyKeyPatch(work, 'networks', [`${pad}networks:`, `${itemPad}- ${nm}`])
+      applyKeyPatch(work, 'network_mode', [`${pad}network_mode: ${formatYamlScalar(nm)}`])
+    } else if (
+      topNets.has(nm) &&
+      (next.networkSource === 'networks' ||
+        (!next.networkSource && currentParsed.networkSource === 'networks') ||
+        !next.networkSource)
+    ) {
+      applyKeyPatch(work, 'network_mode', null)
+      applyKeyPatch(work, 'networks', [`${pad}networks:`, `${itemPad}- ${formatYamlScalar(nm)}`])
     } else {
-      applyKeyPatch(work, 'network_mode', [`${pad}network_mode: ${nm}`])
+      if (currentParsed.networkSource === 'networks') {
+        applyKeyPatch(work, 'networks', null)
+      }
+      applyKeyPatch(work, 'network_mode', [`${pad}network_mode: ${formatYamlScalar(nm)}`])
     }
   }
 
@@ -1509,7 +1715,7 @@ export function patchComposeServiceInYaml(
 
   if (next.user.trim() !== currentParsed.user.trim()) {
     const u = next.user.trim()
-    applyKeyPatch(work, 'user', u ? [`${pad}user: "${u}"`] : null)
+    applyKeyPatch(work, 'user', u ? [`${pad}user: "${escapeYamlDoubleQuoted(u)}"`] : null)
   }
 
   if (Boolean(next.privileged) !== Boolean(currentParsed.privileged)) {
@@ -1535,7 +1741,8 @@ export function patchComposeServiceInYaml(
         const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
         const proto = (p.protocol || 'tcp').toLowerCase()
         const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-        pLines.push(`${itemPad}- "${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}"`)
+        const spec = `${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}`
+        pLines.push(`${itemPad}- "${escapeYamlDoubleQuoted(spec)}"`)
       }
       applyKeyPatch(work, 'ports', pLines)
     }
@@ -1564,6 +1771,14 @@ export function patchComposeServiceInYaml(
       const origEnvMap = new Map(currentParsed.envs.map((x) => [x.key.trim(), x.value]))
       for (const e of validEnvs) {
         const kTrim = e.key.trim()
+        if (e.passthrough && e.value === '') {
+          if (useMap) {
+            eLines.push(`${itemPad}${kTrim}:`)
+          } else {
+            eLines.push(`${itemPad}- ${formatYamlScalar(kTrim)}`)
+          }
+          continue
+        }
         const wasOrig = origEnvMap.get(kTrim) === e.value
         const safeVal = escapeComposeLiteralDollars(e.value, wasOrig)
         if (useMap) {
@@ -1617,7 +1832,7 @@ export function patchComposeServiceInYaml(
         const cp = (d.containerPath || d.hostPath).trim()
         const permPart =
           d.permissions && d.permissions !== 'rwm' ? `:${d.permissions.trim()}` : ''
-        dLines.push(`${itemPad}- "${hp || cp}:${cp || hp}${permPart}"`)
+        dLines.push(`${itemPad}- "${escapeYamlDoubleQuoted(`${hp || cp}:${cp || hp}${permPart}`)}"`)
       }
       applyKeyPatch(work, 'devices', dLines)
     }
@@ -1732,24 +1947,24 @@ export function buildComposeYamlFromConfig(
     lines.push(`    image: ${cfg.image.trim()}`)
   }
   if (cfg.name.trim()) {
-    lines.push(`    container_name: ${cfg.name.trim()}`)
+    lines.push(`    container_name: ${formatYamlScalar(cfg.name.trim())}`)
   }
   const net = normalizeNetMode(cfg.networkMode)
   if (net && net !== 'bridge') {
-    lines.push(`    network_mode: ${net}`)
+    lines.push(`    network_mode: ${formatYamlScalar(net)}`)
   }
   const rp = cfg.restartPolicy.trim() ? normalizeRestart(cfg.restartPolicy) : 'unless-stopped'
   if (rp && rp !== 'no') {
     lines.push(`    restart: ${rp}`)
   }
   if (cfg.user.trim()) {
-    lines.push(`    user: "${cfg.user.trim()}"`)
+    lines.push(`    user: "${escapeYamlDoubleQuoted(cfg.user.trim())}"`)
   }
   if (cfg.privileged) {
     lines.push('    privileged: true')
   }
   if (cfg.hostname.trim()) {
-    lines.push(`    hostname: ${cfg.hostname.trim()}`)
+    lines.push(`    hostname: ${formatYamlScalar(cfg.hostname.trim())}`)
   }
   const validCaps = cfg.capAdd.map((c) => c.trim()).filter(Boolean)
   if (validCaps.length > 0) {
@@ -1779,7 +1994,8 @@ export function buildComposeYamlFromConfig(
       const ipPart = p.hostIp?.trim() ? `${p.hostIp.trim()}:` : ''
       const proto = (p.protocol || 'tcp').toLowerCase()
       const protoPart = proto !== 'tcp' ? `/${proto}` : ''
-      lines.push(`      - "${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}"`)
+      const spec = `${ipPart}${p.hostPort.trim()}:${p.containerPort.trim()}${protoPart}`
+      lines.push(`      - "${escapeYamlDoubleQuoted(spec)}"`)
     }
   }
   const validEnvFiles = (cfg.envFiles ?? []).map((p) => p.trim()).filter(Boolean)
@@ -1829,7 +2045,7 @@ export function buildComposeYamlFromConfig(
       const cp = (d.containerPath || d.hostPath).trim()
       const permPart =
         d.permissions && d.permissions !== 'rwm' ? `:${d.permissions.trim()}` : ''
-      lines.push(`      - "${hp || cp}:${cp || hp}${permPart}"`)
+      lines.push(`      - "${escapeYamlDoubleQuoted(`${hp || cp}:${cp || hp}${permPart}`)}"`)
     }
   }
   syncTopLevelComposeNamedVolumes(lines, opts?.externalVolumes)
@@ -2083,7 +2299,9 @@ export function restoreServiceChangedValues(
       const k = ce.key.trim()
       if (!k) return ce
       const oe = origSvc.envs.find((x) => x.key.trim() === k)
-      return oe && oe.value !== ce.value ? { ...ce, value: oe.value } : ce
+      return oe && (oe.value !== ce.value || Boolean(oe.passthrough) !== Boolean(ce.passthrough))
+        ? { ...ce, value: oe.value, passthrough: oe.passthrough }
+        : ce
     })
   }
 
@@ -2327,7 +2545,9 @@ export function extractSingleVarBinding(
   const s = expr.trim()
   if (!s.startsWith('${') || !s.endsWith('}')) return null
   if (findMatchingComposeBrace(s, 1) !== s.length - 1) return null
-  return parseBracedComposeExpr(s.slice(2, -1))
+  const parsed = parseBracedComposeExpr(s.slice(2, -1))
+  if (!parsed || parsed.op === ':+' || parsed.op === '+') return null
+  return parsed
 }
 
 export function expandComposeValue(
@@ -2505,7 +2725,7 @@ export function scanComposeTemplateVars(yamlContent: string): ComposeTemplateVar
         const parsed = parseBracedComposeExpr(s.slice(i + 2, end))
         if (parsed) {
           recordVar(parsed.name, parsed.op, parsed.arg, svcName)
-          if (parsed.arg.includes('$')) {
+          if (parsed.op !== ':?' && parsed.op !== '?' && parsed.arg.includes('$')) {
             scanStr(parsed.arg, svcName)
           }
         }
@@ -2685,8 +2905,10 @@ export function deriveComposeProjectName(
     withResolved.find((item) => !isInfraComposeService(item.svc, item.resolvedImg)) ??
     withResolved[0]
 
-  const fromImg = extractCleanLeafFromImage(primary.resolvedImg)
-  if (fromImg && !fromImg.includes('$')) {
+  const fromImg = !primary.resolvedImg.includes('$')
+    ? extractCleanLeafFromImage(primary.resolvedImg)
+    : ''
+  if (fromImg) {
     return fromImg
   }
   const sName = primary.svc.name.trim()
@@ -2707,6 +2929,7 @@ export function parseRegistryInputRef(raw: string): {
   let s = raw.trim()
   s = s.replace(/^(?:sudo\s+)?docker\s+pull\s+/i, '').trim()
   s = s.replace(/^["']|["']$/g, '').trim()
+  const hadHTTPPrefix = /^https?:\/\//i.test(s)
   s = s.replace(/^https?:\/\//i, '').trim()
   const sampleCand = s.replace(/\/+\*?$/, '')
   let refSuffix = ':latest'
@@ -2738,7 +2961,8 @@ export function parseRegistryInputRef(raw: string): {
       const hostPart = s.slice(0, colonIdx).trim()
       const restPart = s.slice(colonIdx + 1).trim()
       const isHostWithPort =
-        (hostPart.includes('.') || hostPart.toLowerCase() === 'localhost') && /^\d+$/.test(restPart)
+        (hadHTTPPrefix || hostPart.includes('.') || hostPart.toLowerCase() === 'localhost') &&
+        /^\d+$/.test(restPart)
       if (!isHostWithPort && !hostPart.includes('.') && hostPart.toLowerCase() !== 'localhost') {
         const imgName = hostPart.toLowerCase()
         return {
@@ -2793,7 +3017,11 @@ export function parseRegistryInputRef(raw: string): {
     .split('/')
     .map((x) => x.trim().toLowerCase())
     .filter((x) => x !== '' && x !== '*')
-  if (segments.length === 1 && (segments[0] === 'v1' || segments[0] === 'v2')) {
+  if (
+    segments.length === 1 &&
+    (segments[0] === 'v1' || segments[0] === 'v2') &&
+    (hadHTTPPrefix || domain === 'docker.io')
+  ) {
     segments = []
   }
 
