@@ -160,14 +160,19 @@ func NewSharedDSMSession(cfg DSMConfig) *DSMSession {
 	return &DSMSession{cli: newDSMClient(cfg)}
 }
 
-// SyncDeviceToken 在共享会话尚未记录设备令牌时补齐数据库中的令牌（不重置已有 SID 或运行期轮换后的新令牌）。
+// SyncDeviceToken 在共享会话尚未记录设备令牌时补齐数据库中的令牌（不重置已有 SID 或运行期轮换后的新令牌），
+// 并清除前置认证冷却态，避免旧的 need_otp 冷却阻断新令牌登录。
 func (s *DSMSession) SyncDeviceToken(tok string) {
-	if s == nil || s.cli == nil || strings.TrimSpace(tok) == "" {
+	tok = strings.TrimSpace(tok)
+	if s == nil || s.cli == nil || tok == "" {
 		return
 	}
 	s.cli.mu.Lock()
 	if s.cli.deviceToken == "" {
 		s.cli.deviceToken = tok
+		s.cli.authFailCount = 0
+		s.cli.cooldownUntil = time.Time{}
+		s.cli.lastAuthErr = nil
 	}
 	s.cli.mu.Unlock()
 }
@@ -1409,8 +1414,8 @@ func (c *dsmClient) UpgradeByRepository(ctx context.Context, repository string) 
 		ctx, cancel = context.WithTimeout(ctx, dsmLongCallTimeout)
 		defer cancel()
 	}
-	_, strippedRepo := splitDSMRegistryAndRepo(repository)
-	if strippedRepo != "" {
+	regURL, strippedRepo := splitDSMRegistryAndRepo(repository)
+	if regURL == "" && strippedRepo != "" {
 		repository = strippedRepo
 	}
 	var startRes struct {
@@ -1718,12 +1723,14 @@ func (c *dsmClient) GetHostMetrics(ctx context.Context) (*platform.HostRuntimeSt
 	if !probed {
 		var sysInfo map[string]any
 		if err := c.call(ctx, "SYNO.Core.System", "1", "info", nil, &sysInfo); err == nil {
-			cores = parseLeadingInt(anyString(sysInfo["cpu_cores"]))
+			if parsed := parseLeadingInt(anyString(sysInfo["cpu_cores"])); parsed > 0 {
+				cores = parsed
+				c.mu.Lock()
+				c.cachedCores = cores
+				c.coresProbed = true
+				c.mu.Unlock()
+			}
 		}
-		c.mu.Lock()
-		c.cachedCores = cores
-		c.coresProbed = true
-		c.mu.Unlock()
 	}
 
 	disks := c.fetchDSMVolumes(ctx)

@@ -152,50 +152,42 @@ var synoRegistryJSONCandidates = []string{
 }
 
 // GetDockerHubMirrors 读取群晖设备上当前生效的 Docker Hub 镜像加速地址。
-// 实时读取失败时原样返回错误，不静默降级为空列表。
+// 混合模式下与 ApplyMirrorPairs 保持一致，优先通过 SSH/Local 读取群晖 dockerd.json；
+// 非 NotExist 的读取失败不跌落 a.dock，仅在存在 dsmCli 时回退 DSM WebAPI，否则原样返回错误。
 func (a *Adapter) GetDockerHubMirrors(ctx context.Context) ([]string, error) {
 	if a == nil {
 		return nil, fmt.Errorf("synology adapter unavailable")
 	}
-	var lastErr error
-	if a.dsmCli != nil {
-		if urls, err := a.dsmCli.GetDockerHubMirrors(ctx); err == nil {
-			return urls, nil
-		} else {
-			lastErr = err
-			if a.tr == nil {
-				return nil, err
-			}
-		}
-	}
 	if a.tr != nil {
-		sawCandidate := false
+		var readAccessErr error
 		for _, p := range synoDockerdJSONCandidates {
 			b, err := a.tr.ReadFile(ctx, p)
 			if err == nil {
-				sawCandidate = true
-				if len(bytes.TrimSpace(b)) > 0 {
-					urls, ok := docker.ExtractMirrorsFromDaemonJSON(b)
-					if !ok {
-						return nil, fmt.Errorf("invalid %s JSON", p)
-					}
-					return urls, nil
+				if len(bytes.TrimSpace(b)) == 0 {
+					return nil, nil
 				}
-				continue
+				urls, ok := docker.ExtractMirrorsFromDaemonJSON(b)
+				if !ok {
+					return nil, fmt.Errorf("invalid %s JSON", p)
+				}
+				return urls, nil
 			}
-			if !transport.IsNotExistError(err) && lastErr == nil {
-				lastErr = err
+			if !transport.IsNotExistError(err) && readAccessErr == nil {
+				readAccessErr = err
 			}
 		}
-		if sawCandidate {
-			return nil, nil
+		if readAccessErr != nil {
+			if a.dsmCli != nil {
+				return a.dsmCli.GetDockerHubMirrors(ctx)
+			}
+			return nil, readAccessErr
 		}
 		if a.dock != nil {
 			return a.dock.GetDockerHubMirrors(ctx)
 		}
 	}
-	if lastErr != nil {
-		return nil, lastErr
+	if a.dsmCli != nil {
+		return a.dsmCli.GetDockerHubMirrors(ctx)
 	}
 	return nil, fmt.Errorf("no mirror channel available for Synology host")
 }
@@ -220,19 +212,27 @@ func (a *Adapter) ApplyMirrorPairs(ctx context.Context, pairs []platform.MirrorP
 			var readAccessErr error
 			for _, p := range synoDockerdJSONCandidates {
 				b, err := a.tr.ReadFile(ctx, p)
-				if err == nil && len(bytes.TrimSpace(b)) > 0 {
+				if err == nil {
 					targetDockerdPath = p
 					existingBytes = b
 					break
 				}
-				if err != nil && !transport.IsNotExistError(err) && readAccessErr == nil {
+				if !transport.IsNotExistError(err) && readAccessErr == nil {
 					readAccessErr = err
 				}
 			}
 			if targetDockerdPath != "" {
-				prevURLs, prevValid := docker.ExtractMirrorsFromDaemonJSON(existingBytes)
+				var prevURLs []string
+				prevValid := true
+				if len(bytes.TrimSpace(existingBytes)) > 0 {
+					prevURLs, prevValid = docker.ExtractMirrorsFromDaemonJSON(existingBytes)
+				}
 				if !prevValid || !equalStrSlices(prevURLs, dockerHubURLs) {
-					newBytes, _, err := docker.UpdateDaemonJSONMirrors(existingBytes, dockerHubURLs)
+					baseBytes := existingBytes
+					if len(bytes.TrimSpace(baseBytes)) == 0 {
+						baseBytes = []byte("{}")
+					}
+					newBytes, _, err := docker.UpdateDaemonJSONMirrors(baseBytes, dockerHubURLs)
 					if err != nil {
 						return false, err
 					}

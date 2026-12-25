@@ -420,15 +420,27 @@ func (c *dsmClient) ensureRegistryRegistered(ctx context.Context, registryURL st
 	if regURL == "" {
 		return
 	}
+	stripScheme := func(u string) string {
+		low := strings.ToLower(u)
+		if strings.HasPrefix(low, "https://") {
+			return u[8:]
+		}
+		if strings.HasPrefix(low, "http://") {
+			return u[7:]
+		}
+		return u
+	}
+	regName := stripScheme(regURL)
 	items, _, err := c.getRegistries(ctx)
 	if err == nil {
 		for _, item := range items {
-			if strings.EqualFold(strings.TrimRight(strings.TrimSpace(item.URL), "/"), regURL) {
+			itemURL := strings.TrimRight(strings.TrimSpace(item.URL), "/")
+			itemHost := stripScheme(itemURL)
+			if strings.EqualFold(itemURL, regURL) || (regName != "" && strings.EqualFold(itemHost, regName)) {
 				return
 			}
 		}
 	}
-	regName := strings.TrimPrefix(strings.TrimPrefix(regURL, "https://"), "http://")
 	_ = c.call(ctx, "SYNO.Docker.Registry", "1", "add", map[string]string{
 		"name":             jsonParam(regName),
 		"url":              jsonParam(regURL),

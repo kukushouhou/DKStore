@@ -6,6 +6,7 @@ import (
 
 	"github.com/kukushouhou/DKStore/internal/i18n"
 	"github.com/kukushouhou/DKStore/internal/platform"
+	"github.com/kukushouhou/DKStore/internal/platform/docker"
 )
 
 func (c *dsmClient) StartContainer(ctx context.Context, name string) error {
@@ -89,13 +90,64 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	// 整项目操作
 	if req.Project != nil && strings.TrimSpace(req.Project.DSMProjectID) != "" {
 		pid := strings.TrimSpace(req.Project.DSMProjectID)
+		if detail, dErr := a.dsmCli.GetProject(ctx, pid); dErr == nil && detail != nil {
+			if detail.IsPackage || strings.HasPrefix(strings.TrimSpace(detail.Path), "/var/packages/") {
+				return &platform.UpdateError{
+					Code:    "vendor_managed_readonly",
+					Message: bi("群晖套件中心托管的项目受只读保护", "This project is managed by Synology Package Center and is read-only"),
+				}
+			}
+			hasSelf := false
+			var nonSelfNames []string
+			for _, c := range detail.Containers {
+				if c.Config.Labels["dkstore.self"] == "true" {
+					hasSelf = true
+					continue
+				}
+				if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+					nonSelfNames = append(nonSelfNames, n)
+				}
+			}
+			if hasSelf {
+				if len(nonSelfNames) == 0 {
+					return &platform.UpdateError{
+						Code:    "vendor_managed_readonly",
+						Message: bi("DKStore 自身容器受保护，不支持直接启停", "DKStore self container is protected and cannot be controlled directly"),
+					}
+				}
+				for _, n := range nonSelfNames {
+					var actErr error
+					switch action {
+					case string(platform.ActionStart):
+						actErr = a.dsmCli.StartContainer(ctx, n)
+					case string(platform.ActionStop):
+						actErr = a.dsmCli.StopContainer(ctx, n)
+					case string(platform.ActionRestart):
+						actErr = a.dsmCli.RestartContainer(ctx, n)
+					default:
+						return &platform.UpdateError{Code: "bad_request", Message: "unsupported action: " + action}
+					}
+					if actErr != nil {
+						a.invalidateProjectCache()
+						return &platform.UpdateError{Code: "lifecycle_failed", Message: biErr(actErr)}
+					}
+				}
+				a.invalidateProjectCache()
+				return nil
+			}
+		}
+
 		var projErr error
 		switch action {
 		case string(platform.ActionStart):
 			projErr = a.dsmCli.StartProject(ctx, pid)
-			if projErr != nil {
+			if projErr != nil && ctx.Err() == nil {
 				// 若项目尚未构建容器，回退调用 buildProject 拉起
-				projErr = a.dsmCli.buildProject(ctx, pid)
+				if buildErr := a.dsmCli.buildProject(ctx, pid); buildErr == nil {
+					projErr = nil
+				} else {
+					projErr = buildErr
+				}
 			}
 		case string(platform.ActionStop):
 			projErr = a.dsmCli.StopProject(ctx, pid)
@@ -104,13 +156,14 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 		default:
 			return &platform.UpdateError{Code: "bad_request", Message: "unsupported action: " + action}
 		}
-		if projErr == nil {
-			a.invalidateProjectCache()
-			return nil
+		a.invalidateProjectCache()
+		if projErr != nil {
+			return &platform.UpdateError{Code: "lifecycle_failed", Message: biErr(projErr)}
 		}
+		return nil
 	}
 
-	// 回退按项目所属容器逐个执行
+	// 无 DSMProjectID 时按项目所属容器逐个执行（跳过套件与自身容器）
 	containers, err := a.dsmCli.ListContainers(ctx)
 	if err != nil {
 		return &platform.UpdateError{Code: "lifecycle_failed", Message: biErr(err)}
@@ -119,18 +172,29 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	if req.Project != nil && strings.TrimSpace(req.Project.Name) != "" {
 		projName = strings.TrimSpace(req.Project.Name)
 	}
+	normProj := docker.NormalizeComposeProjectPrefix(projName)
 	var names []string
+	var sawProtected bool
 	for _, c := range containers {
-		if c.IsPackage {
+		cProj := strings.TrimSpace(c.Label("com.docker.compose.project"))
+		if !matchesDSMLifecycleProject(cProj, projName, normProj) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) {
-			if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
-				names = append(names, n)
-			}
+		if c.IsPackage || c.Label("dkstore.self") == "true" {
+			sawProtected = true
+			continue
+		}
+		if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+			names = append(names, n)
 		}
 	}
 	if len(names) == 0 {
+		if sawProtected {
+			return &platform.UpdateError{
+				Code:    "vendor_managed_readonly",
+				Message: bi("群晖套件中心或受保护容器不支持启停操作", "This container is managed by Synology Package Center or protected and cannot be controlled"),
+			}
+		}
 		return &platform.UpdateError{
 			Code:    "lifecycle_failed",
 			Message: bi("未找到项目所属容器："+projName, "No containers found for project: "+projName),
@@ -155,29 +219,125 @@ func (a *Adapter) ControlLifecycle(ctx context.Context, req platform.LifecycleRe
 	return nil
 }
 
+func matchesDSMLifecycleProject(labelProj, targetProj, targetNorm string) bool {
+	if labelProj == "" {
+		return false
+	}
+	if targetProj != "" && strings.EqualFold(labelProj, targetProj) {
+		return true
+	}
+	if targetNorm != "" && docker.NormalizeComposeProjectPrefix(labelProj) == targetNorm {
+		return true
+	}
+	return false
+}
+
+func matchesDSMContainerID(actualID, wantID string) bool {
+	a := strings.TrimSpace(actualID)
+	w := strings.TrimSpace(wantID)
+	if a == "" || w == "" {
+		return false
+	}
+	return a == w || strings.HasPrefix(a, w) || strings.HasPrefix(w, a)
+}
+
+// stripTwelveHexRebuildPrefix 严格剥离 Docker Compose v2 重建容器的 <12位hex>_ 前缀，避免误碰 8 位日期或 6 位短词前缀。
+func stripTwelveHexRebuildPrefix(name string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	if len(clean) <= 13 || clean[12] != '_' {
+		return ""
+	}
+	for i := 0; i < 12; i++ {
+		ch := clean[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return ""
+		}
+	}
+	return clean[13:]
+}
+
+func matchesDSMLifecycleContainerName(actualName, wantName string) bool {
+	actual := strings.TrimPrefix(strings.TrimSpace(actualName), "/")
+	want := strings.TrimPrefix(strings.TrimSpace(wantName), "/")
+	if actual == "" || want == "" {
+		return false
+	}
+	if strings.EqualFold(actual, want) {
+		return true
+	}
+	if stripped := stripTwelveHexRebuildPrefix(actual); stripped != "" && strings.EqualFold(stripped, want) {
+		return true
+	}
+	if strippedWant := stripTwelveHexRebuildPrefix(want); strippedWant != "" {
+		if strings.EqualFold(actual, strippedWant) {
+			return true
+		}
+		if stripped := stripTwelveHexRebuildPrefix(actual); stripped != "" && strings.EqualFold(stripped, strippedWant) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Adapter) resolveDSMLifecycleContainerName(ctx context.Context, req platform.LifecycleRequest) (string, error) {
 	wantName := strings.TrimPrefix(strings.TrimSpace(req.ContainerName), "/")
-	if wantName != "" {
-		return wantName, nil
-	}
 	wantID := strings.TrimSpace(req.ContainerID)
 	wantSvc := strings.TrimSpace(req.ServiceName)
 	projName := strings.TrimSpace(req.AppName)
 	if req.Project != nil && strings.TrimSpace(req.Project.Name) != "" {
 		projName = strings.TrimSpace(req.Project.Name)
 	}
+	normProj := docker.NormalizeComposeProjectPrefix(projName)
+	isProject := req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject || req.Project != nil
+
+	protectedErr := func() error {
+		return &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: bi("群晖套件中心托管或受保护的容器不支持直接操作", "This container is managed by Synology Package Center or protected and cannot be controlled directly"),
+		}
+	}
 
 	if req.Project != nil && strings.TrimSpace(req.Project.DSMProjectID) != "" {
 		if detail, err := a.dsmCli.GetProject(ctx, strings.TrimSpace(req.Project.DSMProjectID)); err == nil && detail != nil {
-			for _, c := range detail.Containers {
-				if wantID != "" && (c.ID == wantID || strings.HasPrefix(c.ID, wantID) || strings.HasPrefix(wantID, c.ID)) {
-					if n := strings.TrimPrefix(c.Name, "/"); n != "" {
-						return n, nil
+			if detail.IsPackage || strings.HasPrefix(strings.TrimSpace(detail.Path), "/var/packages/") {
+				return "", protectedErr()
+			}
+			// 严格优先级：1) 显式 wantID 仅按 ID 匹配；2) 显式 wantName 优先于 wantSvc；3) 最后按 wantSvc 匹配
+			if wantID != "" {
+				for _, c := range detail.Containers {
+					if matchesDSMContainerID(c.ID, wantID) {
+						if c.Config.Labels["dkstore.self"] == "true" {
+							return "", protectedErr()
+						}
+						if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+							return n, nil
+						}
 					}
 				}
-				if wantSvc != "" && c.Config.Labels["com.docker.compose.service"] == wantSvc {
-					if n := strings.TrimPrefix(c.Name, "/"); n != "" {
-						return n, nil
+			} else {
+				if wantName != "" {
+					for _, c := range detail.Containers {
+						n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+						if matchesDSMLifecycleContainerName(n, wantName) {
+							if c.Config.Labels["dkstore.self"] == "true" {
+								return "", protectedErr()
+							}
+							if n != "" {
+								return n, nil
+							}
+						}
+					}
+				}
+				if wantSvc != "" {
+					for _, c := range detail.Containers {
+						if strings.TrimSpace(c.Config.Labels["com.docker.compose.service"]) == wantSvc {
+							if c.Config.Labels["dkstore.self"] == "true" {
+								return "", protectedErr()
+							}
+							if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+								return n, nil
+							}
+						}
 					}
 				}
 			}
@@ -188,32 +348,70 @@ func (a *Adapter) resolveDSMLifecycleContainerName(ctx context.Context, req plat
 	if err != nil {
 		return "", &platform.UpdateError{Code: "lifecycle_failed", Message: biErr(err)}
 	}
-	for _, c := range containers {
-		n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
-		if wantID != "" && (c.ID == wantID || strings.HasPrefix(c.ID, wantID) || strings.HasPrefix(wantID, c.ID)) && n != "" {
-			return n, nil
-		}
-		if c.IsPackage {
-			continue
-		}
-		cProj := strings.TrimSpace(c.Label("com.docker.compose.project"))
-		if wantSvc != "" && (req.Source == platform.SourceCompose || req.Source == platform.SourceDSMProject) {
-			if strings.EqualFold(cProj, projName) &&
-				strings.TrimSpace(c.Label("com.docker.compose.service")) == wantSvc && n != "" {
+	if wantID != "" {
+		for _, c := range containers {
+			n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+			if n != "" && matchesDSMContainerID(c.ID, wantID) {
+				if c.IsPackage || c.Label("dkstore.self") == "true" {
+					return "", protectedErr()
+				}
 				return n, nil
 			}
+		}
+		return "", &platform.UpdateError{
+			Code:    "lifecycle_failed",
+			Message: bi("未找到目标容器", "Target container not found"),
+		}
+	}
+
+	if isProject {
+		if wantName != "" {
+			for _, c := range containers {
+				n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+				if n == "" || !matchesDSMLifecycleProject(strings.TrimSpace(c.Label("com.docker.compose.project")), projName, normProj) {
+					continue
+				}
+				if matchesDSMLifecycleContainerName(n, wantName) {
+					if c.IsPackage || c.Label("dkstore.self") == "true" {
+						return "", protectedErr()
+					}
+					return n, nil
+				}
+			}
+		}
+		if wantSvc != "" {
+			for _, c := range containers {
+				n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+				if n == "" || !matchesDSMLifecycleProject(strings.TrimSpace(c.Label("com.docker.compose.project")), projName, normProj) {
+					continue
+				}
+				if strings.TrimSpace(c.Label("com.docker.compose.service")) == wantSvc {
+					if c.IsPackage || c.Label("dkstore.self") == "true" {
+						return "", protectedErr()
+					}
+					return n, nil
+				}
+			}
+		}
+		return "", &platform.UpdateError{
+			Code:    "lifecycle_failed",
+			Message: bi("未找到目标容器", "Target container not found"),
+		}
+	}
+
+	// 独立单容器：严禁匹配归属 Compose 项目的容器
+	for _, c := range containers {
+		n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+		if n == "" || strings.TrimSpace(c.Label("com.docker.compose.project")) != "" {
 			continue
 		}
-		if cProj == "" && n != "" && (strings.EqualFold(n, wantSvc) || strings.EqualFold(n, strings.TrimSpace(req.AppName))) {
+		if (wantName != "" && matchesDSMLifecycleContainerName(n, wantName)) ||
+			(wantName == "" && (matchesDSMLifecycleContainerName(n, wantSvc) || matchesDSMLifecycleContainerName(n, req.AppName))) {
+			if c.IsPackage || c.Label("dkstore.self") == "true" {
+				return "", protectedErr()
+			}
 			return n, nil
 		}
-	}
-	fallback := wantSvc
-	if fallback == "" || fallback == "main" {
-		fallback = strings.TrimSpace(req.AppName)
-	}
-	if fallback != "" {
-		return fallback, nil
 	}
 	return "", &platform.UpdateError{
 		Code:    "lifecycle_failed",
