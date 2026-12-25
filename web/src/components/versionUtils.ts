@@ -21,6 +21,100 @@ export function unwrapConcreteVersion(tag?: string): string {
   return s
 }
 
+const ROLLING_CHANNEL_TAGS = new Set([
+  'latest',
+  'stable',
+  'release',
+  'prod',
+  'production',
+  'main',
+  'master',
+  'edge',
+  'nightly',
+  'canary',
+  'dev',
+  'devel',
+  'develop',
+  'next',
+  'beta',
+  'alpha',
+  'rc',
+  'preview',
+  'snapshot',
+  'testing',
+])
+
+const IGNORE_PLACEHOLDER_STRINGS = new Set([
+  '@new_digest',
+  '@republished',
+  '检测到新镜像',
+  '发现新版本',
+  '当前版本未知',
+  'new image detected',
+  'new version available',
+  'current version unknown',
+])
+
+const RE_REPUBLISHED_SUFFIX = /(?:@republished|\s*\(republished\)|（重新发布）)$/i
+const RE_PLACEHOLDER_SUFFIX = /(?:@(?:new_digest|republished)|\s*\(republished\)|（重新发布）)$/i
+
+/** 清洗可供选择的镜像标签：剔除 @new_digest/@republished/重新发布后缀或纯占位符与含空白提示文案 */
+export function sanitizeSelectableTag(raw?: string): string {
+  if (!raw) return ''
+  const s = raw.trim()
+  if (!s) return ''
+  const stripped = s.replace(RE_PLACEHOLDER_SUFFIX, '').trim()
+  if (!stripped || stripped.startsWith('@') || /\s/.test(stripped)) return ''
+  if (IGNORE_PLACEHOLDER_STRINGS.has(stripped.toLowerCase())) return ''
+  return stripped
+}
+
+/** 统一清洗待写入忽略规则的具体版本标签：剔除占位符（@new_digest/@republished/重新发布/提示文案）、含空白串、滚动通道标签及与当前版本相同的标签 */
+export function sanitizeIgnoreTargetTag(
+  targetVersion?: string,
+  currentVersion?: string,
+  extraPlaceholders: string[] = [],
+): string | undefined {
+  if (!targetVersion) return undefined
+  const raw = targetVersion.trim()
+  if (!raw) return undefined
+  const rawLower = raw.toLowerCase()
+  if (IGNORE_PLACEHOLDER_STRINGS.has(rawLower)) return undefined
+  if (RE_REPUBLISHED_SUFFIX.test(raw)) return undefined
+  const allPlaceholders = [...IGNORE_PLACEHOLDER_STRINGS, ...extraPlaceholders]
+  if (
+    currentVersion &&
+    isSameDisplayVersion(currentVersion, raw, extraPlaceholders)
+  ) {
+    return undefined
+  }
+  const stripped = raw.replace(RE_PLACEHOLDER_SUFFIX, '').trim()
+  if (!stripped || IGNORE_PLACEHOLDER_STRINGS.has(stripped.toLowerCase())) {
+    return undefined
+  }
+  const unwrapped = unwrapConcreteVersion(stripped).trim()
+  if (!unwrapped || unwrapped.startsWith('@') || /\s/.test(unwrapped)) return undefined
+  const low = unwrapped.toLowerCase()
+  if (ROLLING_CHANNEL_TAGS.has(low) || IGNORE_PLACEHOLDER_STRINGS.has(low)) {
+    return undefined
+  }
+  for (const ph of allPlaceholders) {
+    if (ph && low === ph.trim().toLowerCase()) {
+      return undefined
+    }
+  }
+  if (currentVersion) {
+    const curConcrete = unwrapConcreteVersion(currentVersion).trim().toLowerCase()
+    if (curConcrete && curConcrete === low) {
+      return undefined
+    }
+    if (isSameDisplayVersion(currentVersion, unwrapped, extraPlaceholders)) {
+      return undefined
+    }
+  }
+  return unwrapped
+}
+
 function parseCoreSegs(raw: string): string[] {
   const clean = raw.trim().replace(/^v/i, '').split(/[-+_]/)[0]
   if (!/^\d+(\.\d+)+$/.test(clean)) return []

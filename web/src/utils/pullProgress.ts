@@ -225,12 +225,16 @@ export function resolveJobProgressDisplay(
       }
       return {
         isExtractingStage: false,
-        phaseText: t.home.phasePulling,
+        phaseText: job.kind === 'create' ? t.home.phasePullingCreate : t.home.phasePulling,
         byteText,
       }
     }
     case 'recreating':
-      return { isExtractingStage: false, phaseText: t.home.phaseRecreating, byteText: '' }
+      return {
+        isExtractingStage: false,
+        phaseText: job.kind === 'create' ? t.home.phaseRecreatingCreate : t.home.phaseRecreating,
+        byteText: '',
+      }
     case 'verifying':
       return { isExtractingStage: false, phaseText: t.home.phaseVerifying, byteText: '' }
     case 'done':

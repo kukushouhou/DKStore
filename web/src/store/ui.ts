@@ -46,17 +46,53 @@ export function emitJobLog(jobId: string, chunk: string, offset?: number): void 
   }
 }
 
+export function safeStorageGet(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null
+  } catch {
+    return null
+  }
+}
+
+export function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(key, value)
+    }
+  } catch {
+    // 跨源 iframe 或隐私模式下忽略 localStorage 写入异常
+  }
+}
+
+export function safeStorageRemove(key: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(key)
+    }
+  } catch {
+    // 跨源 iframe 或隐私模式下忽略 localStorage 删除异常
+  }
+}
+
+function detectInitialThemeMode(): ThemeMode {
+  const saved = safeStorageGet('dkstore.theme')
+  if (saved === 'system' || saved === 'light' || saved === 'dark') {
+    return saved
+  }
+  return 'system'
+}
+
 function detectInitialLocale(): Locale {
-  const saved = localStorage.getItem('dkstore.locale')
+  const saved = safeStorageGet('dkstore.locale')
   if (saved === 'zh-CN' || saved === 'en-US') {
     return saved
   }
-  const nav = (navigator.language || '').toLowerCase()
+  const nav = (typeof navigator !== 'undefined' ? navigator.language || '' : '').toLowerCase()
   return nav.startsWith('zh') ? 'zh-CN' : 'en-US'
 }
 
 function detectInitialProgressStyle(): ProgressStyle {
-  const saved = localStorage.getItem('dkstore_progress_style')
+  const saved = safeStorageGet('dkstore_progress_style')
   return saved === 'unified' ? 'unified' : 'layered'
 }
 
@@ -237,7 +273,7 @@ interface UIState {
 }
 
 export const useUIStore = create<UIState>((set, get) => ({
-  themeMode: (localStorage.getItem('dkstore.theme') as ThemeMode) || 'system',
+  themeMode: detectInitialThemeMode(),
   locale: detectInitialLocale(),
   progressStyle: detectInitialProgressStyle(),
   liveProgress: null,
@@ -254,15 +290,16 @@ export const useUIStore = create<UIState>((set, get) => ({
   createModalOpen: false,
   createInitialHostId: null,
   setThemeMode: (m) => {
-    localStorage.setItem('dkstore.theme', m)
-    set({ themeMode: m })
+    const safe: ThemeMode = m === 'light' || m === 'dark' ? m : 'system'
+    safeStorageSet('dkstore.theme', safe)
+    set({ themeMode: safe })
   },
   setLocale: (l) => {
-    localStorage.setItem('dkstore.locale', l)
+    safeStorageSet('dkstore.locale', l)
     set({ locale: l })
   },
   setProgressStyle: (style) => {
-    localStorage.setItem('dkstore_progress_style', style)
+    safeStorageSet('dkstore_progress_style', style)
     set({ progressStyle: style })
   },
   setLiveProgress: (p) => set({ liveProgress: p }),

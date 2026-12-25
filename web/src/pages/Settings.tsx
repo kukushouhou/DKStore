@@ -399,13 +399,18 @@ export default function SettingsPage() {
   }
 
   const switchLang = async (next: Locale) => {
+    const prevLocale = locale
+    const prevSettings = settingsQuery.data
     setLocale(next)
-    if (settingsQuery.data) {
-      const updated = { ...settingsQuery.data, locale: next }
+    void qc.invalidateQueries({ queryKey: ['authStatus'] })
+    if (prevSettings) {
+      const updated = { ...prevSettings, locale: next }
       qc.setQueryData(['settings'], updated)
       try {
         await api.saveSettings(updated)
       } catch (e) {
+        setLocale(prevLocale)
+        qc.setQueryData(['settings'], prevSettings)
         showApiError(e)
       }
     }

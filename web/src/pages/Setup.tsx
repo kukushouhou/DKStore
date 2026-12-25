@@ -43,6 +43,7 @@ import AuthToolbar from '../components/AuthToolbar'
 import DKStoreLogo from '../components/DKStoreLogo'
 import SelfUpdateSourceFields from '../components/SelfUpdateSourceFields'
 import { useI18n } from '../i18n'
+import { safeStorageRemove, safeStorageSet } from '../store/ui'
 
 const MIN_PW = 6
 
@@ -249,7 +250,7 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
     setConnecting(true)
     try {
       await api.createHost(payload)
-      localStorage.removeItem('dkstore_skipped_local')
+      safeStorageRemove('dkstore_skipped_local')
       setOtpModalOpen(false)
       setOtpCode('')
       message.success(t.hosts.saved)
@@ -271,8 +272,8 @@ export default function SetupPage({ authStatus, onStepChange, onDone }: Props) {
   }
 
   const confirmAndSkip = () => {
-    localStorage.setItem('dkstore_skipped_local', '1')
-    localStorage.removeItem('dkstore_dismiss_local_remind')
+    safeStorageSet('dkstore_skipped_local', '1')
+    safeStorageRemove('dkstore_dismiss_local_remind')
     setSkipConfirmOpen(false)
     setStep(3)
   }

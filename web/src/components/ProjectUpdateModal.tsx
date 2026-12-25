@@ -45,7 +45,7 @@ import SameVersionHelpIcon from './SameVersionHelpIcon'
 import StoppedUpdateModal from './StoppedUpdateModal'
 import { ServiceRoleTag } from './VersionCompareGrid'
 import VersionPickerModal, { type VersionPickSelection } from './VersionPickerModal'
-import { isSameDisplayVersion, unwrapConcreteVersion } from './versionUtils'
+import { sanitizeIgnoreTargetTag } from './versionUtils'
 
 interface ProjectUpdateModalProps {
   open: boolean
@@ -267,15 +267,10 @@ function ProjectUpdateModalBody({
   const handleSkipServiceVersion = async (svc: ServiceItem) => {
     if (skippingSvcKey) return
     const rawVer = svc.rawTargetVersion || svc.targetVersion || ''
-    const sameVerRebuild = isSameDisplayVersion(svc.currentVersion, rawVer, [
+    const targetTag = sanitizeIgnoreTargetTag(rawVer, svc.currentVersion, [
       t.home.unknownCurrent,
       t.home.newImageDetected,
     ])
-    const cleanTag = sameVerRebuild ? '' : unwrapConcreteVersion(rawVer)
-    const targetTag =
-      cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
-        ? cleanTag
-        : undefined
     setSkippingSvcKey(svc.key)
     try {
       await api.setIgnore({

@@ -35,14 +35,18 @@ export function useEvents(enabled: boolean) {
       qc.invalidateQueries({ queryKey: ['updates'] })
     }
 
-    const reconcileActiveUpdateJobs = async () => {
+    let pendingIncludeServerRunning = false
+    const reconcileActiveUpdateJobs = async (includeServerRunning = false) => {
       if (disposed) return
       if (reconcilingJobs) {
         pendingReconcile = true
+        pendingIncludeServerRunning = pendingIncludeServerRunning || includeServerRunning
         return
       }
-      const pending = Object.values(useUIStore.getState().activeUpdateJobs).filter((j) => Boolean(j.id))
-      if (pending.length === 0) return
+      const st = useUIStore.getState()
+      const pending = Object.values(st.activeUpdateJobs).filter((j) => Boolean(j.id))
+      const hasQueuedJobs = Object.keys(st.updateQueueJobs).length > 0
+      if (!includeServerRunning && pending.length === 0 && !hasQueuedJobs) return
       reconcilingJobs = true
       try {
         const res = await api.listUpdates()
@@ -50,6 +54,13 @@ export function useEvents(enabled: boolean) {
         const byId = new Map<string, UpdateJobItem>()
         for (const item of res.items ?? []) {
           byId.set(item.id, item)
+          // 首次建连或语言切换时：恢复服务端仍在排队/运行中的任务，并同步队列中仍保留任务的本地化文案
+          if (
+            (includeServerRunning && (item.status === 'queued' || item.status === 'running')) ||
+            Boolean(useUIStore.getState().updateQueueJobs[item.id])
+          ) {
+            useUIStore.getState().upsertUpdateJob(item)
+          }
         }
         let anyFinished = false
         for (const cur of pending) {
@@ -75,8 +86,10 @@ export function useEvents(enabled: boolean) {
       } finally {
         reconcilingJobs = false
         if (pendingReconcile && !disposed) {
+          const nextInclude = pendingIncludeServerRunning
           pendingReconcile = false
-          void reconcileActiveUpdateJobs()
+          pendingIncludeServerRunning = false
+          void reconcileActiveUpdateJobs(nextInclude)
         }
       }
     }
@@ -151,7 +164,7 @@ export function useEvents(enabled: boolean) {
 
       next.onopen = () => {
         if (disposed) return
-        void reconcileActiveUpdateJobs()
+        void reconcileActiveUpdateJobs(true)
       }
 
       next.addEventListener('progress', (ev) => {

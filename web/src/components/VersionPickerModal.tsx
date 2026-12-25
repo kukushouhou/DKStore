@@ -83,6 +83,7 @@ import {
   isPrereleaseTagStr,
   isSameDisplayVersion,
   parseNumericSegs,
+  sanitizeSelectableTag,
   shortImageHash12,
   unwrapConcreteVersion,
 } from './versionUtils'
@@ -182,19 +183,17 @@ function extractTagFromRef(imageRef?: string): string {
 }
 
 function cleanInitialTag(svc: ServiceItem, explicit?: string): string {
-  const expClean = stripDisplayHash(explicit)
+  const expClean = sanitizeSelectableTag(stripDisplayHash(explicit))
   if (expClean) return expClean
-  const targetRefTag = extractTagFromRef(svc.targetRef)
+  const targetRefTag = sanitizeSelectableTag(extractTagFromRef(svc.targetRef))
   if (targetRefTag) return targetRefTag
-  if (svc.rawTargetVersion && !svc.rawTargetVersion.includes(' ')) {
-    return svc.rawTargetVersion.trim()
-  }
-  if (svc.targetVersion && !svc.targetVersion.includes(' ')) {
-    return svc.targetVersion.trim()
-  }
-  const curRefTag = extractTagFromRef(svc.imageRef)
+  const rawTargetClean = sanitizeSelectableTag(svc.rawTargetVersion)
+  if (rawTargetClean) return rawTargetClean
+  const targetVerClean = sanitizeSelectableTag(svc.targetVersion)
+  if (targetVerClean) return targetVerClean
+  const curRefTag = sanitizeSelectableTag(extractTagFromRef(svc.imageRef))
   if (curRefTag) return curRefTag
-  const curClean = stripDisplayHash(svc.currentVersion)
+  const curClean = sanitizeSelectableTag(stripDisplayHash(svc.currentVersion))
   if (curClean) return curClean
   return 'latest'
 }
@@ -509,11 +508,13 @@ function VersionPickerModalBody({
     if (isTagPre && preHi) return preHi
     if (stHi) return stHi
     if (preHi) return preHi
-    if (service.rawTargetVersion && !service.rawTargetVersion.includes(' ')) {
-      return service.rawTargetVersion
+    const rawTargetClean = sanitizeSelectableTag(service.rawTargetVersion)
+    if (rawTargetClean) {
+      return rawTargetClean
     }
-    if (service.targetVersion && !service.targetVersion.includes(' ')) {
-      return service.targetVersion
+    const targetVerClean = sanitizeSelectableTag(service.targetVersion)
+    if (targetVerClean) {
+      return targetVerClean
     }
     const firstVer = pool.find((item) => item.tag !== 'latest')
     if (firstVer) return firstVer.tag

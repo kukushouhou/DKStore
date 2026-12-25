@@ -1,4 +1,4 @@
-import { createBrowserRouter } from 'react-router'
+import { createBrowserRouter, Navigate } from 'react-router'
 import { gatewayPrefix } from './api/client'
 import AppLayout from './layouts/AppLayout'
 import HomePage from './pages/Home'
@@ -20,6 +20,7 @@ export const router = createBrowserRouter(
         { path: 'hosts', Component: HostsPage },
         { path: 'history', Component: HistoryPage },
         { path: 'settings', Component: SettingsPage },
+        { path: '*', element: <Navigate to="/" replace /> },
       ],
     },
   ],

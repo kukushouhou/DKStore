@@ -51,9 +51,8 @@ import StoppedUpdateModal from './StoppedUpdateModal'
 import VersionCompareGrid, { ServiceRoleTag } from './VersionCompareGrid'
 import VersionPickerModal from './VersionPickerModal'
 import {
-  isSameDisplayVersion,
   resolveJobComparisonHashes,
-  unwrapConcreteVersion,
+  sanitizeIgnoreTargetTag,
 } from './versionUtils'
 import {
   EXTRACT_BAR_COLOR,
@@ -476,15 +475,10 @@ export default function AppCard({
       if (updatableSvcs.length > 0) {
         for (const svc of updatableSvcs) {
           const rawVer = svc.rawTargetVersion || svc.targetVersion || ''
-          const sameVerRebuild = isSameDisplayVersion(svc.currentVersion, rawVer, [
+          const targetTag = sanitizeIgnoreTargetTag(rawVer, svc.currentVersion, [
             t.home.unknownCurrent,
             t.home.newImageDetected,
           ])
-          const cleanTag = sameVerRebuild ? '' : unwrapConcreteVersion(rawVer)
-          const targetTag =
-            cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
-              ? cleanTag
-              : undefined
           if (updatableSvcs.length === 1 && targetTag) {
             singleSkippedTag = targetTag
           }
@@ -497,16 +491,10 @@ export default function AppCard({
         }
       } else {
         const rawVer = primaryService?.rawTargetVersion || tgtVer
-        const sameVerRebuild = isSameDisplayVersion(
-          primaryService?.currentVersion || curVer,
-          rawVer,
-          [t.home.unknownCurrent, t.home.newImageDetected],
-        )
-        const cleanTag = sameVerRebuild ? '' : unwrapConcreteVersion(rawVer)
-        const targetTag =
-          cleanTag && !cleanTag.includes(' ') && cleanTag !== t.home.newImageDetected
-            ? cleanTag
-            : undefined
+        const targetTag = sanitizeIgnoreTargetTag(rawVer, primaryService?.currentVersion || curVer, [
+          t.home.unknownCurrent,
+          t.home.newImageDetected,
+        ])
         if (targetTag) singleSkippedTag = targetTag
         await api.setIgnore({
           serviceKeys: ignoreKeys,

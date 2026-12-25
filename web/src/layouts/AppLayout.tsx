@@ -43,7 +43,7 @@ import { useEvents } from '../hooks/useEvents'
 import { useIsUltrawide, useOrderedQueueJobs } from '../hooks/useUpdateQueue'
 import { useI18n } from '../i18n'
 import SetupPage from '../pages/Setup'
-import { useUIStore, type Locale } from '../store/ui'
+import { safeStorageGet, safeStorageSet, useUIStore, type Locale } from '../store/ui'
 
 const AUTH_EXPIRED_MSG_KEY = 'dkstore-auth-expired'
 
@@ -61,10 +61,10 @@ export default function AppLayout() {
   const [loggingIn, setLoggingIn] = useState(false)
   const [inSetupStep2, setInSetupStep2] = useState(false)
   const [skippedLocal, setSkippedLocal] = useState(
-    () => typeof window !== 'undefined' && localStorage.getItem('dkstore_skipped_local') === '1',
+    () => safeStorageGet('dkstore_skipped_local') === '1',
   )
   const [dismissedRemind, setDismissedRemind] = useState(
-    () => typeof window !== 'undefined' && localStorage.getItem('dkstore_dismiss_local_remind') === '1',
+    () => safeStorageGet('dkstore_dismiss_local_remind') === '1',
   )
 
   const isUltrawide = useIsUltrawide()
@@ -122,27 +122,19 @@ export default function AppLayout() {
     }
   }, [settingsQuery.data?.progressStyle])
 
-  // 页面首次加载时若后台已有正在排队/执行中的升级任务，立即恢复到更新队列中
+  // 页面首次加载时若后台已有正在排队/执行中的升级任务，统一交由 useEvents 的 SSE onopen 对账恢复，消除并发竞态
+  // 首次初始化完成后将前端已选语言同步至后端 app_config.locale（确保后台通知语言一致）
+  const syncedLocaleRef = useRef(false)
   useEffect(() => {
-    if (!canSubscribeEvents) return
-    let cancelled = false
-    ;(async () => {
-      try {
-        const res = await api.listUpdates()
-        if (cancelled || !res.items) return
-        for (const job of res.items) {
-          if (job.status === 'queued' || job.status === 'running') {
-            useUIStore.getState().upsertUpdateJob(job)
-          }
-        }
-      } catch {
-        // ignore
-      }
-    })()
-    return () => {
-      cancelled = true
+    if (!canSubscribeEvents || !settingsQuery.data || syncedLocaleRef.current) return
+    syncedLocaleRef.current = true
+    const savedBackendLocale = settingsQuery.data.locale
+    if (!savedBackendLocale) {
+      const updated = { ...settingsQuery.data, locale }
+      qc.setQueryData(['settings'], updated)
+      void api.saveSettings(updated).catch(() => {})
     }
-  }, [canSubscribeEvents])
+  }, [canSubscribeEvents, locale, qc, settingsQuery.data])
 
   const hostsQuery = useQuery({
     queryKey: ['hosts', locale],
@@ -325,16 +317,21 @@ export default function AppLayout() {
   const selected = items.find((i) => i.key !== '/' && pathname.startsWith(i.key))?.key ?? '/'
 
   const onSwitchLang = async (next: Locale) => {
+    const prevLocale = locale
     setLocale(next)
+    void qc.invalidateQueries({ queryKey: ['authStatus'] })
     try {
       const cfg = await api.getSettings()
       const updated = { ...cfg, locale: next }
-      qc.setQueryData(['settings'], updated)
       if (cfg.locale !== next) {
         await api.saveSettings(updated)
       }
-    } catch {
-      // 忽略未登录状态下的保存失败
+      qc.setQueryData(['settings'], updated)
+    } catch (e) {
+      if (canSubscribeEventsRef.current) {
+        setLocale(prevLocale)
+        showApiError(e)
+      }
     }
   }
 
@@ -446,8 +443,8 @@ export default function AppLayout() {
         onStepChange={setInSetupStep2}
         onDone={() => {
           setInSetupStep2(false)
-          setSkippedLocal(localStorage.getItem('dkstore_skipped_local') === '1')
-          setDismissedRemind(localStorage.getItem('dkstore_dismiss_local_remind') === '1')
+          setSkippedLocal(safeStorageGet('dkstore_skipped_local') === '1')
+          setDismissedRemind(safeStorageGet('dkstore_dismiss_local_remind') === '1')
           qc.invalidateQueries()
         }}
       />
@@ -819,7 +816,7 @@ export default function AppLayout() {
             actionText={t.auth.localRemindConnectBtn}
             onAction={() => navigate('/hosts?connectLocal=1')}
             onClose={() => {
-              localStorage.setItem('dkstore_dismiss_local_remind', '1')
+              safeStorageSet('dkstore_dismiss_local_remind', '1')
               setDismissedRemind(true)
             }}
             style={{ marginBottom: 16 }}
