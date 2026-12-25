@@ -59,7 +59,6 @@ import {
   parseDotEnvText,
   patchComposeServiceInYaml,
   resolveComposeServiceImages,
-  scanComposeTemplateVars,
   type EditableServiceConfig,
 } from './configSync'
 import HostCard from './HostCard'
@@ -980,10 +979,7 @@ function CreateContainerModalBody({
             // NOTE: 目录预检瞬时异常时直接放行，由后端创建流程兜底。
           }
         }
-        const shouldSendEnv =
-          envText !== origEnvText ||
-          envText.trim() !== '' ||
-          scanComposeTemplateVars(yamlText).length > 0
+        const shouldSendEnv = envText !== origEnvText || envText.trim() !== ''
         const finalEnvPath = (envPath.trim() || `${cleanDir}/.env`).trim()
         const shouldClean =
           isResidualChoiceValid(selectedHostId, cleanName, cleanDir, activeChoice) &&

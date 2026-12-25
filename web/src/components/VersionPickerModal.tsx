@@ -69,7 +69,6 @@ import {
   parseDotEnvText,
   patchComposeServiceInYaml,
   resolveComposeServiceImages,
-  scanComposeTemplateVars,
   type EditableServiceConfig,
 } from './configSync'
 import AppIconAvatar from './AppIconAvatar'
@@ -1179,11 +1178,7 @@ function VersionPickerModalBody({
     startAfter?: boolean
   }) => {
     if (!app) return
-    const shouldSendEnv =
-      migratedToCompose ||
-      envText !== origEnvText ||
-      envText.trim() !== '' ||
-      scanComposeTemplateVars(yamlText).length > 0
+    const shouldSendEnv = envText !== origEnvText || envText.trim() !== ''
     const isRelocatingNew =
       needYamlSaveChoice && yamlSaveMode === 'new' && Boolean(yamlPickedNewFile)
     const origComposeDir = yamlComposePath

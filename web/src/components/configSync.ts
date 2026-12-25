@@ -586,7 +586,7 @@ export function editableConfigFromApi(
 
 function shellQuote(val: string): string {
   if (!val) return '""'
-  if (/[\s"'\\$`]/.test(val)) {
+  if (/[\s"'\\$`;&|<>()*?[\]#~!{}]/.test(val)) {
     return `"${val
       .replace(/\\/g, '\\\\')
       .replace(/"/g, '\\"')
@@ -1280,7 +1280,7 @@ function locateComposeServiceBlocks(lines: string[]): ServiceBlockRange[] {
     const ind = countIndent(lines[i])
 
     if (!inServices) {
-      if (/^services\s*:(?:\s*#.*)?$/.test(trimmed)) {
+      if (ind === 0 && /^services\s*:(?:\s*#.*)?$/.test(trimmed)) {
         inServices = true
         servicesIndent = ind
         svcIndent = -1
@@ -1293,7 +1293,7 @@ function locateComposeServiceBlocks(lines: string[]): ServiceBlockRange[] {
         blocks[blocks.length - 1].endLine = i
       }
       inServices = false
-      if (/^services\s*:(?:\s*#.*)?$/.test(trimmed)) {
+      if (ind === 0 && /^services\s*:(?:\s*#.*)?$/.test(trimmed)) {
         inServices = true
         servicesIndent = ind
         svcIndent = -1
@@ -1598,8 +1598,13 @@ export function parseComposeServices(yamlContent: string): EditableServiceConfig
           } else {
             const col = trimmed.indexOf(':')
             if (col > 0) {
-              if (cfg.envs.length === 0) cfg.envStyle = 'map'
               const k = unquoteYamlScalar(trimmed.slice(0, col))
+              if (k === '<<') {
+                // 跳过 YAML 锚点合并键（<<: *anchor），避免当作普通环境变量破坏锚点语法
+                if (cfg.envs.length === 0) cfg.envStyle = 'map'
+                continue
+              }
+              if (cfg.envs.length === 0) cfg.envStyle = 'map'
               const rawVal = stripYamlInlineComment(trimmed.slice(col + 1)).trim()
               if (rawVal === '' || rawVal === 'null' || rawVal === '~') {
                 cfg.envs.push({ key: k, value: '', passthrough: true })
@@ -1918,11 +1923,23 @@ export function patchComposeServiceInYaml(
 
   if (!sameJson(next.envs, currentParsed.envs)) {
     const validEnvs = next.envs.filter((e) => Boolean(e.key.trim()))
-    if (validEnvs.length === 0) {
+    const useMap = (currentParsed.envStyle ?? next.envStyle) === 'map'
+    const preservedEnvMergeLines: string[] = []
+    if (useMap) {
+      const curBlk = locateComposeServiceBlocks(work).find((x) => x.name === svcName)
+      const envRange = curBlk ? findServicePropRanges(work, curBlk)['environment'] : undefined
+      if (envRange) {
+        for (let i = envRange.start + 1; i < envRange.end; i++) {
+          if (/^\s*<<\s*:/.test(work[i])) {
+            preservedEnvMergeLines.push(work[i])
+          }
+        }
+      }
+    }
+    if (validEnvs.length === 0 && preservedEnvMergeLines.length === 0) {
       applyKeyPatch(work, 'environment', null)
     } else {
-      const eLines = [`${pad}environment:`]
-      const useMap = (currentParsed.envStyle ?? next.envStyle) === 'map'
+      const eLines = [`${pad}environment:`, ...preservedEnvMergeLines]
       const origEnvMap = new Map(currentParsed.envs.map((x) => [x.key.trim(), x.value]))
       for (const e of validEnvs) {
         const kTrim = e.key.trim()

@@ -37,7 +37,6 @@ import {
   parseDotEnvText,
   patchComposeServiceInYaml,
   resolveComposeServiceImages,
-  scanComposeTemplateVars,
 } from './configSync'
 import DeleteAppModal from './DeleteAppModal'
 import RegistryCredentialModal from './RegistryCredentialModal'
@@ -404,10 +403,7 @@ function ProjectUpdateModalBody({
     deleteRemovedFileIds?: string[]
     startAfter?: boolean
   }) => {
-    const shouldSendEnv =
-      envText !== origEnvText ||
-      envText.trim() !== '' ||
-      scanComposeTemplateVars(yamlText).length > 0
+    const shouldSendEnv = envText !== origEnvText || envText.trim() !== ''
     const isRelocatingNew = needYamlSaveChoice && yamlSaveMode === 'new' && Boolean(yamlPickedNewFile)
     const origComposeDir = yamlComposePath.includes('/')
       ? yamlComposePath.slice(0, yamlComposePath.lastIndexOf('/'))
