@@ -739,8 +739,14 @@ func (a *Adapter) inspectDSMDeletePlan(
 		}
 		var rawBinds []rawBindItem
 		for _, c := range containers {
-			if c.IsPackage || c.Label("dkstore.self") == "true" || !strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) {
+			if !strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) {
 				continue
+			}
+			if c.IsPackage || c.Label("dkstore.self") == "true" {
+				return nil, &platform.UpdateError{
+					Code:    "vendor_managed_readonly",
+					Message: bi("群晖套件中心或受保护容器不支持删除", "This container is managed by Synology Package Center or protected and cannot be deleted"),
+				}
 			}
 			cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
 			if cn != "" {
@@ -1435,6 +1441,29 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 					patchedOnDisk = true
 				}
 			}
+			cleanupRemainingProjectContainers := func() {
+				if remList, lErr := a.dsmCli.ListContainers(ctx); lErr == nil && len(remList) > 0 {
+					wantNames := make(map[string]bool, len(prev.Containers))
+					for _, n := range prev.Containers {
+						wantNames[n] = true
+					}
+					for _, rc := range remList {
+						if rc.IsPackage || rc.Label("dkstore.self") == "true" {
+							continue
+						}
+						rcName := strings.TrimPrefix(strings.TrimSpace(rc.Name), "/")
+						if rcName == "" {
+							continue
+						}
+						if wantNames[rcName] || (plan.projectName != "" && strings.EqualFold(strings.TrimSpace(rc.Label("com.docker.compose.project")), plan.projectName)) {
+							if rc.IsRunning() {
+								_ = a.dsmCli.StopContainer(ctx, rcName)
+							}
+							_ = a.dsmCli.DeleteContainer(ctx, rcName)
+						}
+					}
+				}
+			}
 			if canDirectCleanVols {
 				cleanErr := a.dsmCli.cleanProject(ctx, plan.dsmProjectID, true)
 				if delErr := a.dsmCli.deleteProject(ctx, plan.dsmProjectID); delErr != nil {
@@ -1447,16 +1476,20 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 				}
 				if cleanErr == nil {
 					res.RemovedFiles += len(selectedVolItems)
-				} else if fbErr := a.dsmCli.cleanOrphanVolumes(ctx, plan.shareWorkDir, selectedVolNames); fbErr == nil {
-					res.RemovedFiles += len(selectedVolItems)
 				} else {
-					recordVolumeFailures(cleanErr)
+					cleanupRemainingProjectContainers()
+					if fbErr := a.dsmCli.cleanOrphanVolumes(ctx, plan.shareWorkDir, selectedVolNames); fbErr == nil {
+						res.RemovedFiles += len(selectedVolItems)
+					} else {
+						recordVolumeFailures(cleanErr)
+					}
 				}
 			} else {
 				_ = a.dsmCli.cleanProject(ctx, plan.dsmProjectID, false)
 				if delErr := a.dsmCli.deleteProject(ctx, plan.dsmProjectID); delErr != nil {
 					return nil, delErr
 				}
+				cleanupRemainingProjectContainers()
 				if fbErr := a.dsmCli.cleanOrphanVolumes(ctx, plan.shareWorkDir, selectedVolNames); fbErr == nil {
 					res.RemovedFiles += len(selectedVolItems)
 				} else {
@@ -1471,7 +1504,7 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 				wantNames[n] = true
 			}
 			for _, rc := range remList {
-				if rc.IsPackage {
+				if rc.IsPackage || rc.Label("dkstore.self") == "true" {
 					continue
 				}
 				rcName := strings.TrimPrefix(strings.TrimSpace(rc.Name), "/")

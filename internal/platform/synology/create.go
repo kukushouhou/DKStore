@@ -1397,20 +1397,23 @@ func (a *Adapter) CreateComposeProject(
 		}
 	}
 
-	// 若保留旧目录且已有 compose.yaml，尽力备份以便创建失败时还原（备份读取失败不硬拦新建）
+	// 若保留旧目录且已有 compose.yaml，尽力备份以便创建失败时还原（备份读取失败不硬拦新建，但仅在确认原文件不存在时回滚才删除）
 	composeSharePath := path.Join(sharePath, "compose.yaml")
 	var origComposeBackup []byte
 	hadOrigCompose := false
+	origComposeAbsent := req.CleanResiduals
 	if !req.CleanResiduals {
 		if b, rErr := a.dsmCli.downloadDSMFile(ctx, composeSharePath); rErr == nil {
 			origComposeBackup = b
 			hadOrigCompose = true
+		} else if transport.IsNotExistError(rErr) {
+			origComposeAbsent = true
 		}
 	}
 	restoreComposeFile := func(rctx context.Context) {
 		if hadOrigCompose {
 			_ = a.dsmCli.uploadDSMFile(rctx, sharePath, "compose.yaml", origComposeBackup)
-		} else if !isDSMSharedFolderRoot(composeSharePath) {
+		} else if origComposeAbsent && !isDSMSharedFolderRoot(composeSharePath) {
 			_ = a.dsmCli.deleteDSMSharePathRecursive(rctx, composeSharePath)
 		}
 	}

@@ -950,12 +950,13 @@ func (a *Adapter) recreateStandalone(
 	overridePorts *[]platform.PortBinding,
 	fullReq *platform.StandaloneUpdateRequest,
 ) (*platform.UpdateResult, error) {
-	cName := strings.TrimSpace(req.ServiceName)
-	if cName == "" || cName == "main" {
-		if before != nil {
-			cName = strings.TrimPrefix(before.Name, "/")
-		}
-		if cName == "" {
+	cName := ""
+	if before != nil {
+		cName = strings.TrimPrefix(strings.TrimSpace(before.Name), "/")
+	}
+	if cName == "" {
+		cName = strings.TrimSpace(req.ServiceName)
+		if cName == "" || cName == "main" {
 			cName = strings.TrimSpace(req.AppName)
 		}
 	}

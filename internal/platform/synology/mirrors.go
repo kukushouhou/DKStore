@@ -237,6 +237,9 @@ func (a *Adapter) ApplyMirrorPairs(ctx context.Context, pairs []platform.MirrorP
 						return false, err
 					}
 					if err := execTr.WriteFileAtomic(ctx, targetDockerdPath, newBytes, ""); err != nil {
+						if a.dsmCli != nil && ctx.Err() == nil {
+							return a.dsmCli.SetDockerHubMirrors(ctx, dockerHubURLs)
+						}
 						return false, err
 					}
 					// 同步更新群晖 registry.json 中的展示列表，使群晖后台 UI 显示一致
