@@ -147,7 +147,7 @@ function shouldChildInheritProjectCustomUrl(
     )
   }
   const primaries = eligible.filter(isPrimary)
-  if (primaries.length === 1 && primaries[0] === target) {
+  if (primaries.length === 1 && isPrimary(target)) {
     return cu
   }
   return null

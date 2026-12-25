@@ -1052,13 +1052,20 @@ function VersionPickerModalBody({
       return ''
     }
     if (effectivePolicy === 'prefix' && lockedPrefix) {
+      const selectedConcrete = unwrapConcreteVersion(selectedDisplayVer)
       const hit = allTags.find((r) => {
-        if (r.tag === selectedTag || isTagIgnored(r.tag)) return false
+        if (
+          r.tag === selectedTag ||
+          (selectedConcrete && sameTagToken(r.tag, selectedConcrete)) ||
+          isTagIgnored(r.tag)
+        ) {
+          return false
+        }
         if (!isSelectedPrerelease && (r.prerelease || isPrereleaseTagStr(r.tag))) return false
         const clean = r.tag.replace(/^v/i, '')
         const matchesPrefix = clean === lockedPrefix || clean.startsWith(`${lockedPrefix}.`)
         if (!matchesPrefix) return false
-        return compareNumericSegs(r.tag, selectedTag) > 0
+        return compareNumericSegs(r.tag, selectedDisplayVer) > 0
       })
       if (hit) return hit.tag
     }
@@ -1072,6 +1079,7 @@ function VersionPickerModalBody({
     isLatest,
     isSelectedPrerelease,
     lockedPrefix,
+    selectedDisplayVer,
     selectedTag,
   ])
 
@@ -1373,7 +1381,7 @@ function VersionPickerModalBody({
         const hp = row.hostPort.trim()
         const cp = row.containerPort.trim()
         if (!hp && !cp) continue
-        if (!isValidResolvedPortSpec(hp) || !isValidResolvedPortSpec(cp)) {
+        if ((hp !== '' && !isValidResolvedPortSpec(hp)) || !isValidResolvedPortSpec(cp)) {
           message.warning(t.versionPicker.portInvalidMsg)
           return
         }

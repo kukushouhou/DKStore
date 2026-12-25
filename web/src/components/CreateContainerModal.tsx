@@ -538,6 +538,7 @@ function CreateContainerModalBody({
     dir: '',
     cleanResiduals: false,
   })
+  const lastDefaultRunModeSourceRef = useRef<SourceKind | ''>('')
 
   // Step 5: 实时安装进度状态
   const [createdJobId, setCreatedJobId] = useState<string>('')
@@ -581,6 +582,7 @@ function CreateContainerModalBody({
         return
       }
       setRunMode('compose')
+      lastDefaultRunModeSourceRef.current = 'compose'
       if (!entityNameDirty || !entityName.trim()) {
         setEntityName(deriveComposeProjectName(trimmed))
       }
@@ -590,7 +592,10 @@ function CreateContainerModalBody({
         message.warning(t.createContainer.step2EmptyErr)
         return
       }
-      setRunMode('standalone')
+      if (lastDefaultRunModeSourceRef.current !== 'docker_run') {
+        setRunMode('standalone')
+        lastDefaultRunModeSourceRef.current = 'docker_run'
+      }
       if (!entityNameDirty || !entityName.trim()) {
         setEntityName(
           parsedRun.name && ENTITY_NAME_RE.test(parsedRun.name)
@@ -603,7 +608,10 @@ function CreateContainerModalBody({
         message.warning(t.createContainer.step2EmptyErr)
         return
       }
-      setRunMode('compose')
+      if (lastDefaultRunModeSourceRef.current !== 'image') {
+        setRunMode('compose')
+        lastDefaultRunModeSourceRef.current = 'image'
+      }
       if (!entityNameDirty || !entityName.trim()) {
         setEntityName(deriveEntityNameFromImage(parsedImageInput.repo))
       }
@@ -1227,7 +1235,9 @@ function CreateContainerModalBody({
 
   const renderStep5Progress = () => {
     const status = liveJob?.status ?? 'running'
-    const phase = liveJob?.phase || liveJob?.progress?.phase || 'precheck'
+    const rawPhase =
+      liveJob?.phase && liveJob.phase !== 'done' ? liveJob.phase : liveJob?.progress?.phase
+    const phase = rawPhase || 'precheck'
     const pct =
       status === 'succeeded'
         ? 100
@@ -1756,6 +1766,7 @@ function CreateContainerModalBody({
                             size="small"
                             type={isPicked ? 'primary' : 'default'}
                             onClick={() => {
+                              userEditedTagRef.current = true
                               if (parsedImageInput.explicitTag) {
                                 const digestSuffix = parsedImageInput.explicitDigest
                                   ? `@${parsedImageInput.explicitDigest}`
