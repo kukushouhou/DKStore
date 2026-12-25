@@ -2393,6 +2393,20 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	if err != nil {
 		return &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
 	}
+	if detail.IsPackage || strings.HasPrefix(strings.TrimSpace(detail.Path), "/var/packages/") {
+		return &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: bi("群晖套件中心托管的项目受只读保护", "This project is managed by Synology Package Center and is read-only"),
+		}
+	}
+	for _, dc := range detail.Containers {
+		if dc.Config.Labels["dkstore.self"] == "true" {
+			return &platform.UpdateError{
+				Code:    "vendor_managed_readonly",
+				Message: bi("包含 DKStore 自身容器的项目受保护，不支持直接覆盖项目配置", "Projects containing the DKStore self container are protected and cannot be overwritten directly"),
+			}
+		}
+	}
 	beforeYAML := detail.Content
 	beforeRunningSvcs := make(map[string]bool, len(detail.Containers))
 	for _, dc := range detail.Containers {
@@ -2578,11 +2592,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			buildErr = a.dsmCli.buildProjectWithStream(ctx, project.DSMProjectID, streamChunk)
 		}
 	}
-	if buildErr == nil {
-		if afterCheck, gErr := a.dsmCli.GetProject(ctx, project.DSMProjectID); gErr == nil && afterCheck != nil && len(afterCheck.Containers) == 0 {
-			buildErr = errors.New("compose build finished without creating any project containers")
-		}
-	}
+	// NOTE: build_stream 已成功时不因事后单次 GetProject 元数据延迟或 profiles 空容器触发破坏性回滚。
 	if buildErr != nil {
 		envCtx, envCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		a.rollbackDSMProjectEnv(envCtx, envBackup)

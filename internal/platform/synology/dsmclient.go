@@ -257,6 +257,10 @@ func (c *dsmClient) login(ctx context.Context) (string, error) {
 	} else {
 		var ae *DSMAuthError
 		if errors.As(err, &ae) && (ae.Kind == "login_failed" || ae.Kind == "need_otp" || ae.Kind == "otp_invalid") {
+			if ae.Kind == "otp_invalid" {
+				// 失效的一次性 OTP 必须清空，确保冷却期生效且不再重复提交触发 DSM 自动封锁
+				c.otpCode = ""
+			}
 			c.authFailCount++
 			var cd time.Duration
 			switch c.authFailCount {

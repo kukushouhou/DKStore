@@ -249,13 +249,22 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 	for _, pr := range snap.projects {
 		p := pr.summary
 		det := pr.detail
-		if det == nil {
-			continue
-		}
 		matchesTargetProj := (skipProjectID != "" && p.ID == skipProjectID) ||
 			(skipProjectName != "" && strings.EqualFold(strings.TrimSpace(p.Name), skipProjectName))
 		isSkippedProj := skipWholeProject && matchesTargetProj
 		isUpdatingProj := !skipWholeProject && matchesTargetProj
+		if det == nil {
+			// 单项目 GetProject 失败（如 2105）时仍用 summary.Path 保底参与外部挂载路径保护
+			if !isSkippedProj && !isUpdatingProj && strings.TrimSpace(p.Path) != "" {
+				if _, normProjDir, projDirProtected, _ := normalizeAndClassifyDSMPath(shares, p.Path); normProjDir != "" && !projDirProtected {
+					out = append(out, docker.ExternalMountRef{
+						Label:     strings.TrimSpace(p.Name),
+						HostPaths: []string{normProjDir},
+					})
+				}
+			}
+			continue
+		}
 		projLabel := strings.TrimSpace(det.Name)
 		if projLabel == "" {
 			projLabel = strings.TrimSpace(p.Name)
@@ -456,6 +465,14 @@ func (a *Adapter) inspectDSMDeletePlan(
 			return nil, &platform.UpdateError{
 				Code:    "vendor_managed_readonly",
 				Message: bi("群晖套件中心托管的项目受只读保护", "This project is managed by Synology Package Center"),
+			}
+		}
+		for _, dc := range detail.Containers {
+			if dc.Config.Labels["dkstore.self"] == "true" {
+				return nil, &platform.UpdateError{
+					Code:    "vendor_managed_readonly",
+					Message: bi("包含 DKStore 自身容器的项目受保护，不可直接删除", "Projects containing the DKStore self container are protected and cannot be deleted directly"),
+				}
 			}
 		}
 
@@ -722,7 +739,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 		}
 		var rawBinds []rawBindItem
 		for _, c := range containers {
-			if c.IsPackage || !strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) {
+			if c.IsPackage || c.Label("dkstore.self") == "true" || !strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) {
 				continue
 			}
 			cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
@@ -846,6 +863,12 @@ func (a *Adapter) inspectDSMDeletePlan(
 	standalone := findStandaloneContainer(containers, platform.UpdateRequest{AppName: appName, ServiceName: appName})
 	if standalone == nil {
 		return nil, i18n.NewEngineError(i18n.MsgDeleteAppNotFound, appName)
+	}
+	if standalone.IsPackage || standalone.Label("dkstore.self") == "true" {
+		return nil, &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: bi("群晖套件中心托管或受保护的容器不可直接删除", "This container is managed by Synology Package Center or protected and cannot be deleted directly"),
+		}
 	}
 	cName := strings.TrimPrefix(standalone.Name, "/")
 	if cName == "" {
