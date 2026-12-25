@@ -1750,7 +1750,11 @@ func validateDSMStandaloneSupported(
 	capAdd []string,
 	hostname string,
 	extraHosts []string,
+	networkMode string,
 ) error {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(networkMode)), "container:") {
+		return dsmStandaloneParamUnsupportedErr()
+	}
 	if len(devs) > 0 || strings.TrimSpace(user) != "" || len(capAdd) > 0 || strings.TrimSpace(hostname) != "" || len(extraHosts) > 0 {
 		return dsmStandaloneParamUnsupportedErr()
 	}
@@ -1805,7 +1809,7 @@ func (a *Adapter) CreateStandaloneContainer(
 			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
 		}
 	}
-	if err := validateDSMStandaloneSupported(shares, needShares, req.Volumes, req.Devices, req.User, req.CapAdd, req.Hostname, req.ExtraHosts); err != nil {
+	if err := validateDSMStandaloneSupported(shares, needShares, req.Volumes, req.Devices, req.User, req.CapAdd, req.Hostname, req.ExtraHosts, req.NetworkMode); err != nil {
 		return nil, err
 	}
 
@@ -1855,7 +1859,7 @@ func (a *Adapter) CreateStandaloneContainer(
 	priv := req.Privileged
 	applyDSMRuntimeFieldsToProfile(prof, &nm, &rp, &priv)
 	if len(req.Cmd) > 0 {
-		prof["cmd"] = strings.Join(req.Cmd, " ")
+		prof["cmd"] = joinDSMShellArgs(req.Cmd)
 	}
 
 	if err := a.dsmCli.CreateContainer(ctx, prof, req.StartAfter); err != nil {

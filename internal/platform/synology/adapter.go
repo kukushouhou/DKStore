@@ -189,7 +189,7 @@ func (a *Adapter) ReconcileBackupContainers(ctx context.Context) error {
 	return nil
 }
 
-// HasLocalImage 检查群晖本地 Docker 是否仍保留指定镜像。
+// HasLocalImage 检查群晖本地 Docker 是否仍保留指定镜像（支持完整镜像 ID、带/不带 docker.io/library 前缀的 repo:tag）。
 func (a *Adapter) HasLocalImage(ctx context.Context, imageIDOrRef string) bool {
 	if a.dock != nil {
 		return a.dock.HasLocalImage(ctx, imageIDOrRef)
@@ -202,17 +202,45 @@ func (a *Adapter) HasLocalImage(ctx context.Context, imageIDOrRef string) bool {
 		return false
 	}
 	target := strings.TrimSpace(imageIDOrRef)
+	if target == "" {
+		return false
+	}
 	for _, img := range imgs {
 		if img.ID != "" && sameImageID(img.ID, target) {
 			return true
 		}
-		for _, t := range img.Tags {
-			if img.Repository+":"+t == target || strings.TrimPrefix(img.Repository, "library/")+":"+t == target {
-				return true
-			}
+	}
+	targetRepo, targetTag := splitDSMRepoTag(target)
+	return targetRepo != "" && findImageID(imgs, targetRepo, targetTag) != ""
+}
+
+// verifyLocalRollbackImage 在 LocalImageOnly 模式下校验本地 repo:tag 存在且与期望 LocalImageID 一致，
+// 防止 DSM WebAPI 按标签重建时偷偷联网拉取被覆盖的远端标签或误用错误镜像。
+func (a *Adapter) verifyLocalRollbackImage(ctx context.Context, repo, tag, localImageID string) (string, error) {
+	imgs, err := a.dsmCli.ListImages(ctx)
+	if err != nil {
+		return "", &platform.UpdateError{Code: "pull_failed", Message: biErr(err)}
+	}
+	matchedID := findImageID(imgs, repo, tag)
+	if matchedID == "" {
+		return "", &platform.UpdateError{
+			Code: "pull_failed",
+			Message: bi(
+				fmt.Sprintf("本地未找到目标回退镜像标签 %s:%s", repo, tag),
+				fmt.Sprintf("Local rollback image tag %s:%s not found", repo, tag),
+			),
 		}
 	}
-	return false
+	if localImageID != "" && !sameImageID(matchedID, localImageID) {
+		return "", &platform.UpdateError{
+			Code: "pull_failed",
+			Message: bi(
+				fmt.Sprintf("本地标签 %s:%s 已指向其他镜像（当前 %s，期望 %s），已中止回退", repo, tag, shortID(matchedID), shortID(localImageID)),
+				fmt.Sprintf("Local tag %s:%s points to a different image (current %s, expected %s); rollback aborted", repo, tag, shortID(matchedID), shortID(localImageID)),
+			),
+		}
+	}
+	return matchedID, nil
 }
 
 // bi 生成中英双语文案（UpdateError 不携带语言，由前端/上层原样展示）。
@@ -267,6 +295,11 @@ func (a *Adapter) UpdateService(
 		oldRepo, oldTag := splitDSMRepoTag(req.OldImageRef)
 		sameRepoTag := req.OldImageRef != "" && normalizeRepo(oldRepo) == normalizeRepo(repo) && oldTag == tag
 		imageReady := req.LocalImageOnly
+		if req.LocalImageOnly {
+			if _, lErr := a.verifyLocalRollbackImage(ctx, repo, tag, req.LocalImageID); lErr != nil {
+				return nil, lErr
+			}
+		}
 		if !req.LocalImageOnly {
 			if !sameRepoTag {
 				if imgs, lErr := a.dsmCli.ListImages(ctx); lErr == nil && findImageID(imgs, repo, tag) != "" {
@@ -335,6 +368,18 @@ func (a *Adapter) UpdateService(
 			Message: bi("未在群晖容器列表中找到目标容器 "+req.AppName, "Target container not found in DSM container list: "+req.AppName),
 		}
 	}
+	if standalone.IsPackage || standalone.Label("dkstore.self") == "true" {
+		return nil, &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: bi("群晖套件中心托管或受保护的容器不可直接更新", "This container is managed by Synology Package Center or protected and cannot be updated directly"),
+		}
+	}
+	if req.ExpectedImageID != "" && standalone.ImageID != "" && !sameImageID(standalone.ImageID, req.ExpectedImageID) {
+		return nil, &platform.UpdateError{
+			Code:    "external_conflict",
+			Message: bi("容器镜像已被外部修改，已中止更新", "Container image was modified externally; update aborted"),
+		}
+	}
 	if !sameRepoTag {
 		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
 	}
@@ -355,11 +400,8 @@ func (a *Adapter) UpdateService(
 	}
 
 	if req.LocalImageOnly {
-		if req.LocalImageID != "" && !a.HasLocalImage(ctx, req.LocalImageID) {
-			return nil, &platform.UpdateError{
-				Code:    "pull_failed",
-				Message: bi("本地未找到目标回退镜像 "+shortID(req.LocalImageID), "Local rollback image not found: "+shortID(req.LocalImageID)),
-			}
+		if _, lErr := a.verifyLocalRollbackImage(ctx, repo, tag, req.LocalImageID); lErr != nil {
+			return nil, lErr
 		}
 		return a.recreateStandalone(ctx, req, repo, tag, authUser, authPass, standalone, onProgress, emit, nil, nil, nil)
 	}
@@ -372,7 +414,9 @@ func (a *Adapter) UpdateService(
 	}
 	// 拉取后通过镜像列表取得 repo:tag 对应的镜像 ID，作为校验阶段的期望值
 	expectedID := ""
-	if imgs, err := a.dsmCli.ListImages(ctx); err == nil {
+	if req.LocalImageOnly && req.LocalImageID != "" {
+		expectedID = req.LocalImageID
+	} else if imgs, err := a.dsmCli.ListImages(ctx); err == nil {
 		expectedID = findImageID(imgs, repo, tag)
 	}
 	return a.upgradeStandalone(ctx, req, repo, expectedID, standalone, emit)
@@ -394,6 +438,12 @@ func (a *Adapter) updateProjectService(
 			Message: fmt.Sprintf("%s — %s", req.Project.Name, biErr(err)),
 		}
 	}
+	if detail.IsPackage || strings.HasPrefix(strings.TrimSpace(detail.Path), "/var/packages/") {
+		return nil, &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: bi("群晖套件中心托管的项目受只读保护", "This project is managed by Synology Package Center and is read-only"),
+		}
+	}
 	beforeYAML := detail.Content
 	origSvcRunning := make(map[string]bool, len(detail.Containers))
 	for _, dc := range detail.Containers {
@@ -411,12 +461,30 @@ func (a *Adapter) updateProjectService(
 		wantSvcRunning = *req.StartAfter
 	}
 	oldImageID := ""
+	oldImgRef := strings.TrimSpace(req.OldImageRef)
 	if c := findProjectServiceContainer(detail, req.ServiceName); c != nil {
+		if c.Config.Labels["dkstore.self"] == "true" {
+			return nil, &platform.UpdateError{
+				Code:    "vendor_managed_readonly",
+				Message: bi("DKStore 自身容器受保护，不支持直接更新", "DKStore self container is protected and cannot be updated directly"),
+			}
+		}
 		oldImageID = c.Image
+		if oldImgRef == "" {
+			oldImgRef = strings.TrimSpace(c.Config.Image)
+		}
+		if req.ExpectedImageID != "" && c.Image != "" && !sameImageID(c.Image, req.ExpectedImageID) {
+			return nil, &platform.UpdateError{
+				Code:    "external_conflict",
+				Message: bi("容器镜像已被外部修改，已中止更新", "Container image was modified externally; update aborted"),
+			}
+		}
 	}
 	if oldImageID == "" {
 		oldImageID = req.ExpectedImageID
 	}
+	oldRepo, oldTag := splitDSMRepoTag(oldImgRef)
+	sameRepoTag := oldImgRef != "" && normalizeRepo(oldRepo) == normalizeRepo(repo) && oldTag == tag
 	var existingEnvPath, existingEnvStr string
 	if strings.TrimSpace(detail.Path) != "" && strings.Contains(beforeYAML, "$") {
 		var envReadErr error
@@ -490,7 +558,7 @@ func (a *Adapter) updateProjectService(
 		}
 		buildErr = a.dsmCli.buildProjectWithStream(ctx, projectID, streamChunk)
 	}
-	if buildErr != nil && authUser != "" && isRegistryAuthStreamErr(buildErr) {
+	if buildErr != nil && !req.LocalImageOnly && authUser != "" && isRegistryAuthStreamErr(buildErr) {
 		regURL, _ := splitDSMRegistryAndRepo(repo)
 		a.dsmCli.ensureRegistryRegistered(ctx, regURL)
 		if pErr := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); pErr == nil {
@@ -514,6 +582,7 @@ func (a *Adapter) updateProjectService(
 			restoreNote, rebuiltOK = a.restoreProjectYAMLWithStatus(ctx, projectID, beforeYAML)
 			if rebuiltOK {
 				needRestartStopped = false
+				a.enforceDSMProjectRunningServices(ctx, projectID, origSvcRunning)
 			}
 		}
 		if needRestartStopped {
@@ -551,7 +620,9 @@ func (a *Adapter) updateProjectService(
 	}
 
 	expectedID := ""
-	if imgs, err := a.dsmCli.ListImages(ctx); err == nil {
+	if req.LocalImageOnly && req.LocalImageID != "" {
+		expectedID = req.LocalImageID
+	} else if imgs, err := a.dsmCli.ListImages(ctx); err == nil {
 		expectedID = findImageID(imgs, repo, tag)
 	}
 
@@ -573,7 +644,7 @@ func (a *Adapter) updateProjectService(
 			lastReason = biErr(err)
 		} else if c := findProjectServiceContainer(afterDetail, req.ServiceName); c == nil {
 			lastReason = bi("未读到服务 "+req.ServiceName+" 的容器", "No container found for service "+req.ServiceName)
-		} else if !imageSwitched(c.Image, expectedID, oldImageID) {
+		} else if !imageSwitched(c.Image, expectedID, oldImageID) || (sameRepoTag && !req.LocalImageOnly && oldImageID != "" && sameImageID(c.Image, oldImageID)) {
 			lastReason = bi(
 				fmt.Sprintf("容器镜像未切换为新拉取的镜像（当前 %s，期望 %s）", shortID(c.Image), shortID(expectedID)),
 				fmt.Sprintf("container image did not switch to the newly pulled image (current %s, expected %s)", shortID(c.Image), shortID(expectedID)),
@@ -603,7 +674,10 @@ func (a *Adapter) updateProjectService(
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		a.rollbackDSMProjectEnv(rctx, envBackup)
 		cancel()
-		restoreNote := a.restoreProjectYAML(ctx, projectID, beforeYAML)
+		restoreNote, rebuiltOK := a.restoreProjectYAMLWithStatus(ctx, projectID, beforeYAML)
+		if rebuiltOK {
+			a.enforceDSMProjectRunningServices(ctx, projectID, origSvcRunning)
+		}
 		return nil, &platform.UpdateError{Code: "verify_failed", Message: lastReason + restoreNote}
 	}
 
@@ -619,7 +693,7 @@ func (a *Adapter) updateProjectService(
 	if health == "" {
 		health = "none"
 	}
-	sum := sha256.Sum256(afterBytes)
+	sum := sha256.Sum256([]byte(beforeYAML))
 	composePath := strings.TrimRight(detail.Path, "/") + "/compose.yaml"
 	emit(platform.PullProgress{Phase: "done", StatusText: "Update completed", Percent: 100})
 	return &platform.UpdateResult{
@@ -654,6 +728,33 @@ func (a *Adapter) restoreProjectYAMLWithStatus(ctx context.Context, projectID, b
 			"original YAML restored, but rebuilding with it failed; please build it manually in Container Manager"), false
 	}
 	return " | " + bi("已写回原 YAML", "original YAML restored"), true
+}
+
+// enforceDSMProjectRunningServices 在回滚 buildProject 之后按更新前的服务运行态收敛，防止原本停止的项目/服务被强行拉起。
+func (a *Adapter) enforceDSMProjectRunningServices(ctx context.Context, projectID string, beforeRunning map[string]bool) {
+	if a.dsmCli == nil || projectID == "" {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	if len(beforeRunning) == 0 {
+		_ = a.dsmCli.StopProject(rctx, projectID)
+		return
+	}
+	curDet, err := a.dsmCli.GetProject(rctx, projectID)
+	if err != nil || curDet == nil {
+		return
+	}
+	for _, dc := range curDet.Containers {
+		sn := strings.TrimSpace(dc.Config.Labels["com.docker.compose.service"])
+		cName := strings.TrimPrefix(strings.TrimSpace(dc.Name), "/")
+		if cName == "" {
+			continue
+		}
+		if dsmDetailedIsRunning(dc) && !beforeRunning[sn] {
+			_ = a.dsmCli.StopContainer(rctx, cName)
+		}
+	}
 }
 
 func isInvalidVolumeMountPathErr(err error) bool {
@@ -929,7 +1030,11 @@ func (a *Adapter) recreateStandalone(
 		} else {
 			checkExtraHosts = extractDSMDetStringSlice(origDet.HostConfig, "ExtraHosts")
 		}
-		if vErr := validateDSMStandaloneSupported(shares, needShares, checkVols, checkDevs, checkUser, checkCaps, checkHostname, checkExtraHosts); vErr != nil {
+		checkNet := extractDSMStandaloneNetworkMode(origProfile, origDet.HostConfig)
+		if fullReq.NetworkMode != nil {
+			checkNet = strings.TrimSpace(*fullReq.NetworkMode)
+		}
+		if vErr := validateDSMStandaloneSupported(shares, needShares, checkVols, checkDevs, checkUser, checkCaps, checkHostname, checkExtraHosts, checkNet); vErr != nil {
 			return nil, vErr
 		}
 	} else {
@@ -937,7 +1042,8 @@ func (a *Adapter) recreateStandalone(
 		existingCaps := extractDSMDetNonDefaultCapAdd(origDet.HostConfig)
 		existingHostname := extractDSMDetCustomHostname(origDet)
 		existingExtraHosts := extractDSMDetStringSlice(origDet.HostConfig, "ExtraHosts")
-		if vErr := validateDSMStandaloneSupported(shares, needShares, existingVols, existingDevs, "", existingCaps, existingHostname, existingExtraHosts); vErr != nil {
+		existingNet := extractDSMStandaloneNetworkMode(origProfile, origDet.HostConfig)
+		if vErr := validateDSMStandaloneSupported(shares, needShares, existingVols, existingDevs, "", existingCaps, existingHostname, existingExtraHosts, existingNet); vErr != nil {
 			return nil, vErr
 		}
 	}
@@ -962,13 +1068,11 @@ func (a *Adapter) recreateStandalone(
 
 	expectedID := ""
 	if req.LocalImageOnly {
-		if req.LocalImageID != "" && !a.HasLocalImage(ctx, req.LocalImageID) {
-			return nil, &platform.UpdateError{
-				Code:    "pull_failed",
-				Message: bi("本地未找到目标回退镜像 "+shortID(req.LocalImageID), "Local rollback image not found: "+shortID(req.LocalImageID)),
-			}
+		matchedID, lErr := a.verifyLocalRollbackImage(ctx, repo, tag, req.LocalImageID)
+		if lErr != nil {
+			return nil, lErr
 		}
-		expectedID = req.LocalImageID
+		expectedID = matchedID
 	} else {
 		if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
 			return nil, &platform.UpdateError{
@@ -984,6 +1088,15 @@ func (a *Adapter) recreateStandalone(
 	newProfile := cloneProfile(origProfile)
 	newProfile["image"] = req.TargetImageRef
 	isConfigOverride := overrideEnv != nil || overridePorts != nil || fullReq != nil
+	oldImgRef := strings.TrimSpace(req.OldImageRef)
+	if oldImgRef == "" && before != nil {
+		oldImgRef = strings.TrimSpace(containerImageRef(*before))
+	}
+	if oldImgRef == "" {
+		oldImgRef = strings.TrimSpace(anyString(origProfile["image"]))
+	}
+	oldRepo, oldTag := splitDSMRepoTag(oldImgRef)
+	sameRepoTag := oldImgRef != "" && normalizeRepo(oldRepo) == normalizeRepo(repo) && oldTag == tag
 	if overrideEnv != nil {
 		applyDSMEnvToProfile(newProfile, *overrideEnv)
 	}
@@ -1002,7 +1115,7 @@ func (a *Adapter) recreateStandalone(
 		}
 		applyDSMRuntimeFieldsToProfile(newProfile, fullReq.NetworkMode, fullReq.RestartPolicy, fullReq.Privileged)
 		if fullReq.Cmd != nil {
-			newProfile["cmd"] = strings.Join(*fullReq.Cmd, " ")
+			newProfile["cmd"] = joinDSMShellArgs(*fullReq.Cmd)
 		}
 	} else if hasExtraMounts && len(existingVols) > 0 {
 		applyDSMVolumesToProfileWithShares(shares, newProfile, existingVols)
@@ -1065,7 +1178,7 @@ func (a *Adapter) recreateStandalone(
 			lastReason = biErr(err)
 		} else if c := findStandaloneContainer(containers, req); c == nil {
 			lastReason = bi("重建后未找到容器 "+cName, "Container not found after recreate: "+cName)
-		} else if !imageSwitched(c.ImageID, expectedID, oldImageID) && !(isConfigOverride && expectedID == "" && c.ID != "" && c.ID != beforeID) {
+		} else if (!imageSwitched(c.ImageID, expectedID, oldImageID) && !(isConfigOverride && expectedID == "" && c.ID != "" && c.ID != beforeID)) || (!isConfigOverride && sameRepoTag && !req.LocalImageOnly && oldImageID != "" && sameImageID(c.ImageID, oldImageID)) {
 			lastReason = bi(
 				fmt.Sprintf("容器镜像 ID 未切换为新镜像（当前 %s，原 %s，期望 %s）", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
 				fmt.Sprintf("container image ID did not switch to the new image (current %s, old %s, expected %s)", shortID(c.ImageID), shortID(oldImageID), shortID(expectedID)),
@@ -1157,24 +1270,21 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 			Volumes:  []platform.VolumeBinding{},
 		}, nil
 	}
-	dsmNet := strings.TrimSpace(anyString(prof["network_mode"]))
-	if dsmNet == "" || dsmNet == "default" {
-		if b, _ := prof["is_host_network"].(bool); b {
-			dsmNet = "host"
-		} else {
-			dsmNet = "bridge"
-		}
-	}
-	dsmRestart := ""
-	if b, _ := prof["enable_restart_policy"].(bool); b {
-		dsmRestart = "always"
-	}
-	dsmPriv, _ := prof["is_privilege"].(bool)
+	dsmNet := extractDSMStandaloneNetworkMode(prof, det.HostConfig)
+	dsmRestart := extractDSMStandaloneRestartPolicy(prof, det.HostConfig)
+	dsmPriv := anyBool(prof["is_privilege"]) || (det.HostConfig != nil && anyBool(det.HostConfig["Privileged"]))
 	var dsmCmd []string
 	if rawCmd := strings.TrimSpace(anyString(prof["cmd"])); rawCmd != "" {
-		dsmCmd = strings.Fields(rawCmd)
+		dsmCmd = splitDSMShellArgs(rawCmd)
 	}
-	shares, _ := a.dsmCli.listSharedFolders(ctx)
+	shares, shErr := a.dsmCli.listSharedFolders(ctx)
+	if shErr != nil {
+		return nil, shErr
+	}
+	ports := extractDSMPorts(prof)
+	if len(ports) == 0 && det.HostConfig != nil {
+		ports = extractDSMDetPortBindings(det.HostConfig)
+	}
 	return &platform.StandaloneConfig{
 		Editable:      true,
 		ContainerName: cName,
@@ -1187,10 +1297,205 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 		ExtraHosts:    extractDSMDetStringSlice(det.HostConfig, "ExtraHosts"),
 		Cmd:           dsmCmd,
 		Env:           extractDSMEnv(prof),
-		Ports:         extractDSMPorts(prof),
+		Ports:         ports,
 		Volumes:       mergeDSMStandaloneVolumes(shares, prof, det),
 		Devices:       extractDSMDetDevices(det.HostConfig),
 	}, nil
+}
+
+func extractDSMStandaloneNetworkMode(prof map[string]any, hostCfg map[string]any) string {
+	// 优先读取底层 Docker Engine 的权威 HostConfig.NetworkMode，避免 DSM profile 默认写入 bridge 掩盖 container:* 等模式
+	if hostCfg != nil {
+		if nm := strings.TrimSpace(anyString(hostCfg["NetworkMode"])); nm != "" && !strings.EqualFold(nm, "default") {
+			return nm
+		}
+	}
+	if prof != nil {
+		if nm := strings.TrimSpace(anyString(prof["network_mode"])); nm != "" && !strings.EqualFold(nm, "default") {
+			return nm
+		}
+		if anyBool(prof["is_host_network"]) || anyBool(prof["use_host_network"]) {
+			return "host"
+		}
+		if netList, ok := prof["network"].([]any); ok && len(netList) > 0 {
+			for _, item := range netList {
+				if m, ok := item.(map[string]any); ok {
+					if name := strings.TrimSpace(anyString(m["name"])); name != "" && !strings.EqualFold(name, "default") {
+						return name
+					}
+					if drv := strings.TrimSpace(anyString(m["driver"])); strings.EqualFold(drv, "host") {
+						return "host"
+					}
+				}
+			}
+		}
+	}
+	return "bridge"
+}
+
+func extractDSMStandaloneRestartPolicy(prof map[string]any, hostCfg map[string]any) string {
+	if hostCfg != nil {
+		if rp, ok := hostCfg["RestartPolicy"].(map[string]any); ok {
+			if name := strings.TrimSpace(anyString(rp["Name"])); name != "" && !strings.EqualFold(name, "no") {
+				return name
+			}
+		}
+	}
+	if prof != nil && anyBool(prof["enable_restart_policy"]) {
+		return "always"
+	}
+	return ""
+}
+
+func extractDSMDetPortBindings(hostCfg map[string]any) []platform.PortBinding {
+	out := []platform.PortBinding{}
+	if hostCfg == nil {
+		return out
+	}
+	pb, ok := hostCfg["PortBindings"].(map[string]any)
+	if !ok {
+		return out
+	}
+	keys := make([]string, 0, len(pb))
+	for k := range pb {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		cPort, proto, hasProto := strings.Cut(strings.TrimSpace(k), "/")
+		if cPort == "" {
+			continue
+		}
+		if !hasProto || proto == "" {
+			proto = "tcp"
+		}
+		arr, ok := pb[k].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = append(out, platform.PortBinding{
+				HostIP:        strings.TrimSpace(anyString(m["HostIp"])),
+				HostPort:      strings.TrimSpace(anyString(m["HostPort"])),
+				ContainerPort: cPort,
+				Protocol:      strings.ToLower(proto),
+			})
+		}
+	}
+	return out
+}
+
+// splitDSMShellArgs 按 POSIX shell 引号/转义规则切分 DSM profile["cmd"] 字符串，保留带空格或引号的参数。
+func splitDSMShellArgs(raw string) []string {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if escaped {
+			cur.WriteByte(ch)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+			inToken = true
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				inDouble = false
+			} else if ch == '\\' && i+1 < len(raw) {
+				next := raw[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					cur.WriteByte(next)
+					i++
+				} else {
+					cur.WriteByte(ch)
+				}
+			} else {
+				cur.WriteByte(ch)
+			}
+			inToken = true
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+			inToken = true
+		case '\'':
+			inSingle = true
+			inToken = true
+		case '"':
+			inDouble = true
+			inToken = true
+		case ' ', '\t', '\r', '\n':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteByte(ch)
+			inToken = true
+		}
+	}
+	if escaped {
+		cur.WriteByte('\\')
+		inToken = true
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
+// joinDSMShellArgs 将命令参数数组安全拼回 DSM profile["cmd"] 字符串，对含空白、引号或元字符的参数加引号保护。
+func joinDSMShellArgs(args []string) string {
+	parts := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "" {
+			parts = append(parts, `""`)
+			continue
+		}
+		needsQuote := false
+		for i := 0; i < len(a); i++ {
+			ch := a[i]
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '"' || ch == '\'' || ch == '\\' || ch == '$' || ch == '`' {
+				needsQuote = true
+				break
+			}
+		}
+		if !needsQuote {
+			parts = append(parts, a)
+			continue
+		}
+		var sb strings.Builder
+		sb.WriteByte('"')
+		for i := 0; i < len(a); i++ {
+			ch := a[i]
+			if ch == '"' || ch == '\\' || ch == '$' || ch == '`' {
+				sb.WriteByte('\\')
+			}
+			sb.WriteByte(ch)
+		}
+		sb.WriteByte('"')
+		parts = append(parts, sb.String())
+	}
+	return strings.Join(parts, " ")
 }
 
 func hasDSMExtraEngineBindMount(prof map[string]any, det dsmContainerDetailed) bool {
@@ -1418,6 +1723,18 @@ func (a *Adapter) UpdateStandaloneConfig(
 		return nil, &platform.UpdateError{
 			Code:    "recreate_failed",
 			Message: bi("未在群晖容器列表中找到目标容器 "+req.AppName, "Target container not found in DSM container list: "+req.AppName),
+		}
+	}
+	if standalone.IsPackage || standalone.Label("dkstore.self") == "true" {
+		return nil, &platform.UpdateError{
+			Code:    "vendor_managed_readonly",
+			Message: bi("群晖套件中心托管或受保护的容器不可直接修改配置", "This container is managed by Synology Package Center or protected and cannot be modified directly"),
+		}
+	}
+	if req.ExpectedImageID != "" && standalone.ImageID != "" && !sameImageID(standalone.ImageID, req.ExpectedImageID) {
+		return nil, &platform.UpdateError{
+			Code:    "external_conflict",
+			Message: bi("容器镜像已被外部修改，已中止更新", "Container image was modified externally; update aborted"),
 		}
 	}
 	if strings.TrimSpace(standalone.Label("com.docker.compose.project")) != "" {
@@ -2156,10 +2473,14 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 
 	var removedImages []string
 	var removalPreview *platform.DeleteAppPreview
+	preRemovedContainers := make(map[string]bool)
 	seenRemovedImg := make(map[string]bool)
 	addRemovedImg := func(ref string) {
 		ref = strings.TrimSpace(ref)
-		if ref != "" && !seenRemovedImg[ref] {
+		if ref == "" || strings.Contains(ref, "$") || strings.HasSuffix(ref, ":") || strings.HasSuffix(ref, "@") {
+			return
+		}
+		if !seenRemovedImg[ref] {
 			seenRemovedImg[ref] = true
 			removedImages = append(removedImages, ref)
 		}
@@ -2168,9 +2489,19 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		for _, c := range detail.Containers {
 			if removedSet[strings.TrimSpace(c.Config.Labels["com.docker.compose.service"])] {
 				addRemovedImg(c.Config.Image)
+				if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+					preRemovedContainers[n] = dsmDetailedIsRunning(c)
+				}
 			}
 		}
-		for svc, img := range parseServicesFromComposeYAML(beforeYAML) {
+		var beforeEnv map[string]string
+		if strings.TrimSpace(detail.Path) != "" && strings.Contains(beforeYAML, "$") {
+			_, beforeEnvStr := a.resolveDSMProjectEnvFileAndContent(ctx, detail.Path)
+			if beforeEnvStr != "" {
+				beforeEnv = docker.ParseDotEnv([]byte(beforeEnvStr))
+			}
+		}
+		for svc, img := range parseServicesFromComposeYAMLWithEnv(beforeYAML, beforeEnv) {
 			if removedSet[svc] {
 				addRemovedImg(img)
 			}
@@ -2286,6 +2617,9 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		rebuiltOK := false
 		if !errors.As(buildErr, &pbe) || pbe.YAMLWritten {
 			restoreNote, rebuiltOK = a.restoreProjectYAMLWithStatus(ctx, project.DSMProjectID, beforeYAML)
+			if rebuiltOK {
+				a.enforceDSMProjectRunningServices(ctx, project.DSMProjectID, beforeRunningSvcs)
+			}
 		}
 		if !rebuiltOK && len(stoppedContainers) > 0 {
 			startCtx, startCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -2324,7 +2658,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		if projName == "" {
 			projName = strings.TrimSpace(appName)
 		}
-		a.cleanupRemovedDSMProjectContainers(ctx, project.DSMProjectID, projName, removedSet)
+		a.cleanupRemovedDSMProjectContainers(ctx, project.DSMProjectID, projName, removedSet, preRemovedContainers)
 		if removalPreview != nil && len(opts.DeleteRemovedFileIDs) > 0 {
 			spWork, realWork, ok := a.dsmCli.resolveDSMSharePath(ctx, detail.Path)
 			if !ok {
@@ -2349,25 +2683,31 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	return nil
 }
 
-func (a *Adapter) cleanupRemovedDSMProjectContainers(ctx context.Context, projectID, projName string, removedSet map[string]bool) {
+func (a *Adapter) cleanupRemovedDSMProjectContainers(ctx context.Context, projectID, projName string, removedSet map[string]bool, preCollected map[string]bool) {
 	if a.dsmCli == nil || len(removedSet) == 0 {
 		return
 	}
-	targetNames := make(map[string]bool)
+	targetNames := make(map[string]bool, len(preCollected))
+	for k, v := range preCollected {
+		if k != "" {
+			targetNames[k] = v
+		}
+	}
 	if afterDetail, err := a.dsmCli.GetProject(ctx, projectID); err == nil && afterDetail != nil {
 		for _, c := range afterDetail.Containers {
 			if removedSet[strings.TrimSpace(c.Config.Labels["com.docker.compose.service"])] {
-				if n := strings.TrimPrefix(c.Name, "/"); n != "" {
+				if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
 					targetNames[n] = c.State.Running || strings.EqualFold(c.State.Status, "running")
 				}
 			}
 		}
 	}
+	normProj := docker.NormalizeComposeProjectPrefix(projName)
 	if list, err := a.dsmCli.ListContainers(ctx); err == nil {
 		for _, c := range list {
-			if projName != "" && strings.EqualFold(strings.TrimSpace(c.Label("com.docker.compose.project")), projName) &&
+			if matchesDSMLifecycleProject(strings.TrimSpace(c.Label("com.docker.compose.project")), projName, normProj) &&
 				removedSet[strings.TrimSpace(c.Label("com.docker.compose.service"))] {
-				if n := strings.TrimPrefix(c.Name, "/"); n != "" {
+				if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
 					running := c.IsRunning()
 					if prev, exists := targetNames[n]; !exists || running {
 						targetNames[n] = prev || running
@@ -2380,18 +2720,32 @@ func (a *Adapter) cleanupRemovedDSMProjectContainers(ctx context.Context, projec
 		if running {
 			_ = a.dsmCli.StopContainer(ctx, cName)
 		}
-		_ = a.dsmCli.DeleteContainer(ctx, cName)
+		if err := a.dsmCli.DeleteContainer(ctx, cName); err != nil {
+			_ = a.dsmCli.DeleteContainerForce(ctx, cName)
+		}
 	}
 }
 
-// findImageID 在 DSM 镜像列表中查找 repo:tag 对应的镜像 ID（兼容带域名前缀与剥离域名前缀两种仓库记录格式）。
+// findImageID 在 DSM 镜像列表中查找 repo:tag 对应的镜像 ID（两趟匹配：先严格匹配完整域名，未命中再回退剥离前缀，避免同名 Docker Hub 镜像串号）。
 func findImageID(imgs []dsmImageListItem, repo, tag string) string {
 	want := normalizeRepo(repo)
+	for _, img := range imgs {
+		if normalizeRepo(img.Repository) != want {
+			continue
+		}
+		for _, t := range img.Tags {
+			if t == tag {
+				return img.ID
+			}
+		}
+	}
 	_, stripped := splitDSMRegistryAndRepo(repo)
 	wantStripped := normalizeRepo(stripped)
+	if wantStripped == "" || wantStripped == want {
+		return ""
+	}
 	for _, img := range imgs {
-		normImg := normalizeRepo(img.Repository)
-		if normImg != want && (wantStripped == "" || normImg != wantStripped) {
+		if normalizeRepo(img.Repository) != wantStripped {
 			continue
 		}
 		for _, t := range img.Tags {
@@ -2456,7 +2810,11 @@ func (a *Adapter) Probe(ctx context.Context) (*platform.HostInfo, error) {
 			}
 		}
 		if _, err := a.dsmCli.ListProjects(ctx); err != nil {
-			return nil, i18n.NewHostError("dsm.no_container_mgr", err)
+			var de *DSMError
+			if errors.As(err, &de) {
+				return nil, i18n.NewHostError("dsm.no_container_mgr", err)
+			}
+			return nil, err
 		}
 		dkVer := a.dsmCli.GetDockerVersion(ctx)
 		if dkVer == "" {
@@ -2533,7 +2891,7 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 		return nil, err
 	}
 
-	projs, _ := a.listDSMProjects(ctx)
+	projs, _ := a.listDSMProjectsCached(ctx)
 	byPath, byName := indexDSMProjects(projs)
 
 	for i := range apps {
@@ -2654,15 +3012,62 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 	}
 
 	claimedContainers := make(map[string]bool)
+	markClaimed := func(id, rawName string) {
+		if id = strings.TrimSpace(id); id != "" {
+			claimedContainers[id] = true
+			if sid := shortID(id); sid != "-" {
+				claimedContainers[sid] = true
+			}
+		}
+		if n := strings.TrimPrefix(strings.TrimSpace(rawName), "/"); n != "" {
+			claimedContainers["name:"+strings.ToLower(n)] = true
+			if stripped := stripTwelveHexRebuildPrefix(n); stripped != "" {
+				claimedContainers["name:"+strings.ToLower(stripped)] = true
+			}
+		}
+	}
+	isClaimed := func(c dsmContainerListItem) bool {
+		if c.ID != "" && (claimedContainers[c.ID] || claimedContainers[shortID(c.ID)]) {
+			return true
+		}
+		if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+			if claimedContainers["name:"+strings.ToLower(n)] {
+				return true
+			}
+			if stripped := stripTwelveHexRebuildPrefix(n); stripped != "" && claimedContainers["name:"+strings.ToLower(stripped)] {
+				return true
+			}
+		}
+		return false
+	}
+	listByID := make(map[string]dsmContainerListItem, len(containers)*2)
+	listByName := make(map[string]dsmContainerListItem, len(containers)*2)
+	for _, c := range containers {
+		if c.ID != "" {
+			listByID[c.ID] = c
+			if sid := shortID(c.ID); sid != "-" {
+				listByID[sid] = c
+			}
+		}
+		if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+			listByName[strings.ToLower(n)] = c
+			if stripped := stripTwelveHexRebuildPrefix(n); stripped != "" {
+				if _, exists := listByName[strings.ToLower(stripped)]; !exists {
+					listByName[strings.ToLower(stripped)] = c
+				}
+			}
+		}
+	}
 	var apps []platform.App
 
 	for _, p := range projs {
 		detail, err := a.dsmCli.GetProject(ctx, p.ID)
 		if err != nil {
-			continue
+			// 单项目详情失败直接中止，避免未认领的容器降级为重复独立容器覆写库存
+			return nil, err
 		}
 		for _, cid := range detail.ContainerIDs {
-			claimedContainers[cid] = true
+			markClaimed(cid, "")
 		}
 
 		src := platform.SourceDSMProject
@@ -2678,7 +3083,7 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 		var svcOrder []string
 		isSelfProject := false
 		for _, c := range detail.Containers {
-			claimedContainers[c.ID] = true
+			markClaimed(c.ID, c.Name)
 			if c.Config.Labels["dkstore.self"] == "true" {
 				isSelfProject = true
 			}
@@ -2691,7 +3096,20 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 				imgRef = c.Image
 			}
 			svc, exists := svcMap[svcName]
-			cPorts := extractDSMDetailedWebPorts(c, nil)
+			var listPtr *dsmContainerListItem
+			if li, ok := listByID[c.ID]; ok {
+				listPtr = &li
+			} else if li, ok := listByID[shortID(c.ID)]; ok {
+				listPtr = &li
+			} else if n := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); n != "" {
+				if li, ok := listByName[strings.ToLower(n)]; ok {
+					listPtr = &li
+				}
+			}
+			cPorts := extractDSMDetailedWebPorts(c, listPtr)
+			if len(cPorts) == 0 && listPtr != nil {
+				cPorts = a.lookupContainerPorts(*listPtr)
+			}
 			if !exists {
 				digests := lookupDigests(imgRef, c.Image)
 				svc = &platform.Service{
@@ -2722,12 +3140,12 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 				}
 				stoppedEnv, _, _ = a.inspectDSMProjectEnvFiles(ctx, realDir)
 			}
-			parsedSvcs := parseServicesFromComposeYAML(detail.Content)
+			parsedSvcs := parseServicesFromComposeYAMLWithEnv(detail.Content, stoppedEnv)
 			if validImgs, vErr := docker.ValidateComposeYAML(detail.Content); vErr == nil && len(validImgs) > 0 {
 				parsedSvcs = make(map[string]string, len(validImgs))
 				for sName, rawImg := range validImgs {
 					expanded := strings.TrimSpace(docker.ExpandEnv(rawImg, stoppedEnv))
-					if expanded != "" && !strings.Contains(expanded, "$") {
+					if expanded != "" && !strings.Contains(expanded, "$") && !strings.HasSuffix(expanded, ":") && !strings.HasSuffix(expanded, "@") {
 						parsedSvcs[sName] = expanded
 					} else {
 						parsedSvcs[sName] = strings.TrimSpace(rawImg)
@@ -2773,10 +3191,10 @@ func (a *Adapter) listAppsViaDSMAPI(ctx context.Context) ([]platform.App, error)
 	cliComposeApps := make(map[string]*platform.App)
 	var cliComposeOrder []string
 	for _, c := range containers {
-		if claimedContainers[c.ID] {
+		if isClaimed(c) {
 			continue
 		}
-		if c.Label("dkstore.self") == "true" {
+		if c.Label("dkstore.self") == "true" || isDSMBackupContainerName(c.Name) {
 			continue
 		}
 		name := a.lookupContainerRealName(c)
@@ -2962,8 +3380,20 @@ func (a *Adapter) listDSMProjectsCached(ctx context.Context) ([]dsmProject, erro
 		a.cachedProjs = append([]dsmProject(nil), list...)
 		a.cachedProjsAt = time.Now()
 		a.projMu.Unlock()
+		return list, nil
 	}
-	return list, err
+	a.projMu.Lock()
+	if a.cachedProjs != nil {
+		cp := append([]dsmProject(nil), a.cachedProjs...)
+		a.projMu.Unlock()
+		return cp, nil
+	}
+	a.projMu.Unlock()
+	return nil, err
+}
+
+func isDSMBackupContainerName(name string) bool {
+	return strings.Contains(strings.TrimPrefix(strings.TrimSpace(name), "/"), "-dkstore-bak-")
 }
 
 // ListRuntimeApps 采集群晖主机上全部容器与项目的树状实时运行状态与资源占用。
@@ -3471,11 +3901,12 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 
 	composeGroups := make(map[string]*platform.AppRuntimeTree)
 	for _, c := range containers {
-		rawName := strings.TrimPrefix(c.Name, "/")
-		if claimed[c.ID] || claimed[shortID(c.ID)] || (rawName != "" && claimed[rawName]) {
+		rawName := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+		strippedName := stripTwelveHexRebuildPrefix(rawName)
+		if claimed[c.ID] || claimed[shortID(c.ID)] || (rawName != "" && claimed[rawName]) || (strippedName != "" && claimed[strippedName]) {
 			continue
 		}
-		if c.Label("dkstore.self") == "true" {
+		if c.Label("dkstore.self") == "true" || isDSMBackupContainerName(rawName) {
 			continue
 		}
 		cStat, state, cpu, memU := buildStatFromListItem(c)
@@ -3562,6 +3993,10 @@ func (a *Adapter) listRuntimeAppsViaDSMAPI(ctx context.Context, withStats bool) 
 }
 
 func parseServicesFromComposeYAML(raw string) map[string]string {
+	return parseServicesFromComposeYAMLWithEnv(raw, nil)
+}
+
+func parseServicesFromComposeYAMLWithEnv(raw string, env map[string]string) map[string]string {
 	out := make(map[string]string)
 	lines := strings.Split(raw, "\n")
 	inServices := false
@@ -3608,8 +4043,10 @@ func parseServicesFromComposeYAML(raw string) map[string]string {
 				img = strings.TrimSpace(img[:idx])
 			}
 			img = strings.Trim(img, `"'`)
-			img = strings.TrimSpace(docker.ExpandEnv(img, nil))
-			if img != "" && !strings.Contains(img, "$") {
+			img = strings.TrimSpace(docker.ExpandEnv(img, env))
+			if img != "" && !strings.Contains(img, "$") &&
+				!strings.HasPrefix(img, ":") && !strings.HasPrefix(img, "@") &&
+				!strings.HasSuffix(img, ":") && !strings.HasSuffix(img, "@") {
 				out[curSvc] = img
 			}
 		}
