@@ -27,7 +27,7 @@ func LoadOrCreate(dataDir string) (*Box, error) {
 		if _, err := rand.Read(key); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(path, key, 0o600); err != nil {
+		if err := writeKeyAtomic(path, key); err != nil {
 			return nil, fmt.Errorf("写入主密钥失败: %w", err)
 		}
 	} else if err != nil {
@@ -59,4 +59,41 @@ func (b *Box) Seal(plain []byte) (nonce, sealed []byte, err error) {
 // Open 解密。
 func (b *Box) Open(nonce, sealed []byte) ([]byte, error) {
 	return b.aead.Open(nil, nonce, sealed, nil)
+}
+
+func writeKeyAtomic(dst string, key []byte) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".secret.key.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(key); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }

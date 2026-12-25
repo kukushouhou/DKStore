@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -66,11 +67,14 @@ type Service struct {
 	st             *store.Store
 	host           HostVerifier
 	mu             sync.RWMutex
+	persistMu      sync.Mutex // 序列化会话落盘，不持 s.mu 做 DB I/O，同时杜绝并发乱序覆盖
 	sessions       map[string]time.Time
 	deviceTickets  map[string]time.Time
 	deviceSessions map[string]time.Time
+	hashLoaded     bool
+	cachedHash     string
 
-	// getHash/setHash 可在测试中替换；默认读写 setting 表。
+	// getHash/setHash 可在测试中替换；默认读写 setting 表（带内存缓存与错误区分）。
 	getHash func(ctx context.Context) string
 	setHash func(ctx context.Context, hash string, onlyIfAbsent bool) (bool, error)
 }
@@ -97,15 +101,61 @@ func New(st *store.Store, host HostVerifier) *Service {
 		deviceTickets:  make(map[string]time.Time),
 		deviceSessions: make(map[string]time.Time),
 	}
-	s.getHash = s.dbGetHash
 	s.setHash = s.dbSetHash
 	s.loadPersistedSessions()
+	if st != nil && st.DB != nil {
+		_, _ = s.readHash(context.Background())
+	}
 	return s
 }
 
-// PasswordSet 返回是否已设置 DKStore 自有密码。
+func (s *Service) readHash(ctx context.Context) (string, error) {
+	if s.getHash != nil {
+		return s.getHash(ctx), nil
+	}
+	s.mu.RLock()
+	if s.hashLoaded {
+		h := s.cachedHash
+		s.mu.RUnlock()
+		return h, nil
+	}
+	s.mu.RUnlock()
+
+	if s.st == nil || s.st.DB == nil {
+		return "", nil
+	}
+	var h string
+	err := s.st.DB.QueryRowContext(ctx, `SELECT v FROM setting WHERE k=?`, passwordSetKey).Scan(&h)
+	if errors.Is(err, sql.ErrNoRows) {
+		s.mu.Lock()
+		if !s.hashLoaded {
+			s.cachedHash = ""
+			s.hashLoaded = true
+		}
+		res := s.cachedHash
+		s.mu.Unlock()
+		return res, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	if !s.hashLoaded {
+		s.cachedHash = h
+		s.hashLoaded = true
+	}
+	res := s.cachedHash
+	s.mu.Unlock()
+	return res, nil
+}
+
+// PasswordSet 返回是否已设置 DKStore 自有密码（DB 异常时返回 true 以失败关闭，防止把已初始化实例误判为 setup_required）。
 func (s *Service) PasswordSet(ctx context.Context) bool {
-	return s.getHash(ctx) != ""
+	h, err := s.readHash(ctx)
+	if err != nil {
+		return true
+	}
+	return h != ""
 }
 
 // Status 计算当前请求的访问模式与认证状态。
@@ -170,8 +220,8 @@ func (s *Service) ConsumeDeviceTicket(w http.ResponseWriter, ticket string) bool
 		}
 	}
 	s.deviceSessions[hashSessionToken(sessTok)] = sessExp
-	s.persistDeviceSessionsLocked()
 	s.mu.Unlock()
+	s.persistDeviceSessions()
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     deviceCookieName,
@@ -197,9 +247,6 @@ func (s *Service) hasDeviceSession(r *http.Request) bool {
 		}
 		digest := hashSessionToken(c.Value)
 		if exp, ok := s.deviceSessions[digest]; ok && now.Before(exp) {
-			return true
-		}
-		if exp, ok := s.deviceSessions[c.Value]; ok && now.Before(exp) {
 			return true
 		}
 	}
@@ -312,16 +359,16 @@ func (s *Service) hasSession(r *http.Request) bool {
 		if exp, ok := s.sessions[digest]; ok && now.Before(exp) {
 			return true
 		}
-		if exp, ok := s.sessions[c.Value]; ok && now.Before(exp) {
-			return true
-		}
 	}
 	return false
 }
 
 // Login 验证密码并下发 HttpOnly Cookie。未设置密码时返回 ErrSetupRequired。
 func (s *Service) Login(ctx context.Context, w http.ResponseWriter, password string) error {
-	hash := s.getHash(ctx)
+	hash, err := s.readHash(ctx)
+	if err != nil {
+		return err
+	}
 	if hash == "" {
 		return ErrSetupRequired
 	}
@@ -337,16 +384,25 @@ func (s *Service) Setup(ctx context.Context, w http.ResponseWriter, password str
 	if err := checkPassword(password); err != nil {
 		return err
 	}
-	if s.PasswordSet(ctx) {
+	curHash, err := s.readHash(ctx)
+	if err != nil {
+		return err
+	}
+	if curHash != "" {
 		return ErrPasswordSet
 	}
-	ok, err := s.setHash(ctx, hashPassword(password), true)
+	newHash := hashPassword(password)
+	ok, err := s.setHash(ctx, newHash, true)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return ErrPasswordSet
 	}
+	s.mu.Lock()
+	s.cachedHash = newHash
+	s.hashLoaded = true
+	s.mu.Unlock()
 	s.issueCookie(w)
 	return nil
 }
@@ -355,7 +411,10 @@ func (s *Service) Setup(ctx context.Context, w http.ResponseWriter, password str
 // 修改成功后清除所有已有会话并为当前请求重新签发会话。
 // 未设置密码时返回 ErrSetupRequired（首次设置统一走 Setup）。
 func (s *Service) SetPassword(ctx context.Context, w http.ResponseWriter, oldPassword, newPassword string) error {
-	curHash := s.getHash(ctx)
+	curHash, err := s.readHash(ctx)
+	if err != nil {
+		return err
+	}
 	if curHash == "" {
 		return ErrSetupRequired
 	}
@@ -365,16 +424,19 @@ func (s *Service) SetPassword(ctx context.Context, w http.ResponseWriter, oldPas
 	if err := checkPassword(newPassword); err != nil {
 		return err
 	}
-	if _, err := s.setHash(ctx, hashPassword(newPassword), false); err != nil {
+	newHash := hashPassword(newPassword)
+	if _, err := s.setHash(ctx, newHash, false); err != nil {
 		return err
 	}
 	s.mu.Lock()
+	s.cachedHash = newHash
+	s.hashLoaded = true
 	s.sessions = make(map[string]time.Time)
 	s.deviceSessions = make(map[string]time.Time)
 	s.deviceTickets = make(map[string]time.Time)
-	s.persistSessionsLocked()
-	s.persistDeviceSessionsLocked()
 	s.mu.Unlock()
+	s.persistSessions()
+	s.persistDeviceSessions()
 	s.issueCookie(w)
 	return nil
 }
@@ -398,21 +460,19 @@ func (s *Service) Logout(w http.ResponseWriter, r *http.Request) {
 			}
 			if c.Name == cookieName {
 				delete(s.sessions, hashSessionToken(c.Value))
-				delete(s.sessions, c.Value)
 				changedSess = true
 			} else if c.Name == deviceCookieName {
 				delete(s.deviceSessions, hashSessionToken(c.Value))
-				delete(s.deviceSessions, c.Value)
 				changedDev = true
 			}
 		}
+		s.mu.Unlock()
 		if changedSess {
-			s.persistSessionsLocked()
+			s.persistSessions()
 		}
 		if changedDev {
-			s.persistDeviceSessionsLocked()
+			s.persistDeviceSessions()
 		}
-		s.mu.Unlock()
 	}
 	for _, name := range []string{cookieName, deviceCookieName} {
 		http.SetCookie(w, &http.Cookie{
@@ -439,8 +499,8 @@ func (s *Service) issueCookie(w http.ResponseWriter) {
 		}
 	}
 	s.sessions[hashSessionToken(tok)] = exp
-	s.persistSessionsLocked()
 	s.mu.Unlock()
+	s.persistSessions()
 	http.SetCookie(w, &http.Cookie{
 		Name:     cookieName,
 		Value:    tok,
@@ -483,10 +543,31 @@ func (s *Service) loadPersistedSessions() {
 	}
 }
 
-func (s *Service) persistDeviceSessionsLocked() {
+func (s *Service) persistDeviceSessions() {
 	if s.st == nil || s.st.DB == nil {
 		return
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.RLock()
+	payload := s.snapshotDeviceSessionsLocked()
+	s.mu.RUnlock()
+	s.writeSettingJSON(deviceSessionsStoreKey, payload)
+}
+
+func (s *Service) persistSessions() {
+	if s.st == nil || s.st.DB == nil {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.RLock()
+	payload := s.snapshotSessionsLocked()
+	s.mu.RUnlock()
+	s.writeSettingJSON(sessionsStoreKey, payload)
+}
+
+func (s *Service) snapshotDeviceSessionsLocked() []byte {
 	now := time.Now()
 	out := make(map[string]int64, len(s.deviceSessions))
 	for k, exp := range s.deviceSessions {
@@ -494,19 +575,11 @@ func (s *Service) persistDeviceSessionsLocked() {
 			out[k] = exp.Unix()
 		}
 	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return
-	}
-	_, _ = s.st.DB.ExecContext(context.Background(),
-		`INSERT INTO setting(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-		deviceSessionsStoreKey, string(b))
+	b, _ := json.Marshal(out)
+	return b
 }
 
-func (s *Service) persistSessionsLocked() {
-	if s.st == nil || s.st.DB == nil {
-		return
-	}
+func (s *Service) snapshotSessionsLocked() []byte {
 	now := time.Now()
 	out := make(map[string]int64, len(s.sessions))
 	for k, exp := range s.sessions {
@@ -514,19 +587,17 @@ func (s *Service) persistSessionsLocked() {
 			out[k] = exp.Unix()
 		}
 	}
-	b, err := json.Marshal(out)
-	if err != nil {
+	b, _ := json.Marshal(out)
+	return b
+}
+
+func (s *Service) writeSettingJSON(key string, payload []byte) {
+	if s.st == nil || s.st.DB == nil || len(payload) == 0 {
 		return
 	}
 	_, _ = s.st.DB.ExecContext(context.Background(),
 		`INSERT INTO setting(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-		sessionsStoreKey, string(b))
-}
-
-func (s *Service) dbGetHash(ctx context.Context) string {
-	var h string
-	_ = s.st.DB.QueryRowContext(ctx, `SELECT v FROM setting WHERE k=?`, passwordSetKey).Scan(&h)
-	return h
+		key, string(payload))
 }
 
 func (s *Service) dbSetHash(ctx context.Context, hash string, onlyIfAbsent bool) (bool, error) {

@@ -113,8 +113,7 @@ func run() error {
 		hosts, _ := hostReg.List(ctx)
 		if len(hosts) > 0 {
 			var count int
-			_ = st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM check_run`).Scan(&count)
-			if count == 0 {
+			if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM check_run`).Scan(&count); err == nil && count == 0 {
 				chkSvc.Trigger("startup", "", false)
 			}
 		}
@@ -210,11 +209,14 @@ func run() error {
 		_, _ = hostReg.ListRuntimeContainers(wCtx, "", false)
 	}()
 
-	var reloadBin string
+	var (
+		reloadBin string
+		listenErr error
+	)
 	select {
 	case err, ok := <-errCh:
 		if ok && err != nil {
-			return err
+			listenErr = err
 		}
 	case reloadBin = <-reloadCh:
 		log.Info("收到自更新热切换信号，正在优雅释放端口与数据库后切换新版本…", "target", reloadBin)
@@ -237,7 +239,7 @@ func run() error {
 			_ = os.Remove(cfg.UnixSocket)
 		}()
 	}
-	if cfg.Listen != "" {
+	if cfg.Listen != "" && listenErr == nil {
 		sdWg.Add(1)
 		go func() {
 			defer sdWg.Done()
@@ -245,6 +247,9 @@ func run() error {
 		}()
 	}
 	sdWg.Wait()
+	if listenErr != nil {
+		return listenErr
+	}
 	if reloadBin != "" {
 		hostReg.Close()
 		_ = st.Close()

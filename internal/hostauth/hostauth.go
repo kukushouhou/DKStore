@@ -269,7 +269,7 @@ func (v *Verifier) verifyFnOS(ctx context.Context, r *http.Request) Result {
 	return Result{OK: true, User: user}
 }
 
-func (v *Verifier) cached(key string, fn func() Result) Result {
+func (v *Verifier) cached(ctx context.Context, key string, fn func() Result) Result {
 	now := v.now()
 	v.mu.Lock()
 	if e, ok := v.cache[key]; ok && now.Before(e.exp) {
@@ -279,6 +279,10 @@ func (v *Verifier) cached(key string, fn func() Result) Result {
 	v.mu.Unlock()
 
 	res := fn()
+	// 并发请求被浏览器取消（如页面切换卸载图标请求）导致的失败绝不能写入负缓存，避免 10 秒内把管理员踢下线
+	if !res.OK && ctx != nil && ctx.Err() != nil {
+		return res
+	}
 
 	ttl := cacheFailTTL
 	if res.OK {
@@ -321,6 +325,14 @@ func cookieValues(r *http.Request, name string) []string {
 	return out
 }
 
+func stripIPZone(raw string) string {
+	s := strings.Trim(strings.TrimSpace(raw), "[]")
+	if idx := strings.IndexByte(s, '%'); idx >= 0 {
+		s = s[:idx]
+	}
+	return s
+}
+
 func rawRemoteHost(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -328,9 +340,9 @@ func rawRemoteHost(r *http.Request) string {
 	addr := strings.TrimSpace(r.RemoteAddr)
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return addr
+		return stripIPZone(addr)
 	}
-	return host
+	return stripIPZone(host)
 }
 
 func isLocalProxyPeer(ctx context.Context, r *http.Request) bool {
@@ -352,14 +364,14 @@ func EffectiveClientIP(ctx context.Context, r *http.Request) string {
 	}
 	rawHost := rawRemoteHost(r)
 	if isLocalProxyPeer(ctx, r) {
-		if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xrip) != nil {
+		if xrip := stripIPZone(r.Header.Get("X-Real-IP")); net.ParseIP(xrip) != nil {
 			return xrip
 		}
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
 			var fallbackIP string
 			for i := len(parts) - 1; i >= 0; i-- {
-				cand := strings.TrimSpace(parts[i])
+				cand := stripIPZone(parts[i])
 				parsed := net.ParseIP(cand)
 				if parsed == nil {
 					continue
@@ -415,7 +427,7 @@ func (v *Verifier) verifySynology(ctx context.Context, r *http.Request) Result {
 			continue
 		}
 		key := "syno|" + id + "|" + token + "|" + ip + "|" + srvPort
-		res := v.cached(key, func() Result { return v.checkSynology(ctx, id, token, ip, srvPort, isHTTPS) })
+		res := v.cached(ctx, key, func() Result { return v.checkSynology(ctx, id, token, ip, srvPort, isHTTPS) })
 		if res.OK {
 			return res
 		}
@@ -743,7 +755,7 @@ func (v *Verifier) verifyOpenWrt(ctx context.Context, r *http.Request) Result {
 		if !ValidToken(sid) {
 			continue
 		}
-		res := v.cached("owrt|"+sid, func() Result { return v.checkOpenWrt(ctx, sid) })
+		res := v.cached(ctx, "owrt|"+sid, func() Result { return v.checkOpenWrt(ctx, sid) })
 		if res.OK {
 			return res
 		}

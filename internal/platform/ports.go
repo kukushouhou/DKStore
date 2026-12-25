@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,7 +18,7 @@ func ContainerMetaKey(appKey, serviceName, containerName string) string {
 		return appKey
 	}
 	svc := strings.TrimSpace(serviceName)
-	if svc != "" && svc != "main" {
+	if svc != "" {
 		return appKey + "/svc/" + svc
 	}
 	cname := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
@@ -47,7 +48,14 @@ var preferredWebPortSet = map[int]bool{
 
 func isLoopbackIP(ip string) bool {
 	s := strings.Trim(strings.TrimSpace(ip), "[]")
-	return s == "127.0.0.1" || s == "::1" || strings.EqualFold(s, "localhost")
+	if idx := strings.IndexByte(s, '%'); idx >= 0 {
+		s = s[:idx]
+	}
+	if strings.EqualFold(s, "localhost") {
+		return true
+	}
+	parsed := net.ParseIP(s)
+	return parsed != nil && parsed.IsLoopback()
 }
 
 func normalizeBindHostIP(ip string) string {

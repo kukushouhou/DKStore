@@ -122,19 +122,27 @@ func (s *Service) saveHostInventory(ctx context.Context, hostID string, info *pl
 		gone       bool
 	}
 	prevSvcs := make(map[string]prevSvcSnapshot)
-	if pRows, pErr := tx.QueryContext(ctx, `
+	pRows, pErr := tx.QueryContext(ctx, `
 		SELECT s.key, COALESCE(s.image_ref,''), COALESCE(s.image_id,''), COALESCE(s.repo_digest,''), s.gone_at IS NOT NULL
 		FROM service s JOIN app a ON s.app_key=a.key
-		WHERE a.host_id=?`, hostID); pErr == nil {
-		for pRows.Next() {
-			var k, ir, iid, rd string
-			var gone bool
-			if pRows.Scan(&k, &ir, &iid, &rd, &gone) == nil {
-				prevSvcs[k] = prevSvcSnapshot{imageRef: ir, imageID: iid, repoDigest: rd, gone: gone}
-			}
-		}
-		pRows.Close()
+		WHERE a.host_id=?`, hostID)
+	if pErr != nil {
+		return pErr
 	}
+	for pRows.Next() {
+		var k, ir, iid, rd string
+		var gone bool
+		if err := pRows.Scan(&k, &ir, &iid, &rd, &gone); err != nil {
+			pRows.Close()
+			return err
+		}
+		prevSvcs[k] = prevSvcSnapshot{imageRef: ir, imageID: iid, repoDigest: rd, gone: gone}
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return err
+	}
+	pRows.Close()
 
 	seenApps := make(map[string]bool, len(apps))
 	seenSvcs := make(map[string]bool)
@@ -215,12 +223,17 @@ func (s *Service) saveHostInventory(ctx context.Context, hostID string, info *pl
 					(prev.imageID != "" && svc.ImageID != "" && prev.imageID != svc.ImageID) ||
 					(prev.repoDigest != "" && repoDigest != "" && prev.repoDigest != repoDigest)
 				if imageChanged {
-					_, _ = tx.ExecContext(ctx, `
+					if _, err := tx.ExecContext(ctx, `
 						UPDATE finding
-						SET kind='none', target_version='', target_resolved_tag='', target_ref='', target_digest='', checked_at=?
-						WHERE service_key=? AND kind <> 'none'`,
+						SET kind='none', category='', reason='',
+						    current_version='', current_resolved_tag='',
+						    target_version='', target_resolved_tag='', target_ref='', target_digest='',
+						    target_tags_json=NULL, hint='', error_kind='', error_msg='', checked_at=?
+						WHERE service_key=?`,
 						now, svc.Key,
-					)
+					); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -228,35 +241,59 @@ func (s *Service) saveHostInventory(ctx context.Context, hostID string, info *pl
 
 	// 将本次未出现的 app / service 标记为 gone_at（保留忽略规则，30 天后清理）
 	rows, err := tx.QueryContext(ctx, `SELECT key FROM app WHERE host_id=? AND gone_at IS NULL`, hostID)
-	if err == nil {
-		var staleApps []string
-		for rows.Next() {
-			var k string
-			if rows.Scan(&k) == nil && !seenApps[k] {
-				staleApps = append(staleApps, k)
-			}
+	if err != nil {
+		return err
+	}
+	var staleApps []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			rows.Close()
+			return err
 		}
+		if !seenApps[k] {
+			staleApps = append(staleApps, k)
+		}
+	}
+	if err := rows.Err(); err != nil {
 		rows.Close()
-		for _, k := range staleApps {
-			_, _ = tx.ExecContext(ctx, `UPDATE app SET gone_at=? WHERE key=?`, now, k)
-			_, _ = tx.ExecContext(ctx, `UPDATE service SET gone_at=? WHERE app_key=? AND gone_at IS NULL`, now, k)
+		return err
+	}
+	rows.Close()
+	for _, k := range staleApps {
+		if _, err := tx.ExecContext(ctx, `UPDATE app SET gone_at=? WHERE key=?`, now, k); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE service SET gone_at=? WHERE app_key=? AND gone_at IS NULL`, now, k); err != nil {
+			return err
 		}
 	}
 
 	sRows, err := tx.QueryContext(ctx, `
 		SELECT s.key FROM service s JOIN app a ON s.app_key=a.key
 		WHERE a.host_id=? AND s.gone_at IS NULL`, hostID)
-	if err == nil {
-		var staleSvcs []string
-		for sRows.Next() {
-			var k string
-			if sRows.Scan(&k) == nil && !seenSvcs[k] {
-				staleSvcs = append(staleSvcs, k)
-			}
+	if err != nil {
+		return err
+	}
+	var staleSvcs []string
+	for sRows.Next() {
+		var k string
+		if err := sRows.Scan(&k); err != nil {
+			sRows.Close()
+			return err
 		}
+		if !seenSvcs[k] {
+			staleSvcs = append(staleSvcs, k)
+		}
+	}
+	if err := sRows.Err(); err != nil {
 		sRows.Close()
-		for _, k := range staleSvcs {
-			_, _ = tx.ExecContext(ctx, `UPDATE service SET gone_at=? WHERE key=?`, now, k)
+		return err
+	}
+	sRows.Close()
+	for _, k := range staleSvcs {
+		if _, err := tx.ExecContext(ctx, `UPDATE service SET gone_at=? WHERE key=?`, now, k); err != nil {
+			return err
 		}
 	}
 

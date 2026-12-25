@@ -7,6 +7,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,7 +32,7 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	}
 	_ = os.Chmod(dataDir, 0o700)
 	path := filepath.Join(dataDir, "dkstore.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", filepath.ToSlash(path))
+	dsn := buildSQLiteDSN(path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库失败: %w", err)
@@ -53,6 +54,40 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 
 // Close 关闭数据库。
 func (s *Store) Close() error { return s.DB.Close() }
+
+func buildSQLiteDSN(dbPath string) string {
+	slash := filepath.ToSlash(dbPath)
+	const query = "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	u := &url.URL{
+		Scheme:   "file",
+		RawQuery: query,
+	}
+	switch {
+	case strings.HasPrefix(slash, "//"):
+		// Windows UNC 路径：//server/share/dir/dkstore.db -> file://server/share/dir/dkstore.db
+		trimmed := strings.TrimPrefix(slash, "//")
+		host, rest, ok := strings.Cut(trimmed, "/")
+		if ok && host != "" {
+			u.Host = host
+			u.Path = "/" + rest
+			return u.String()
+		}
+		u.Path = slash
+		return u.String()
+	case len(slash) >= 2 && slash[1] == ':' && ((slash[0] >= 'a' && slash[0] <= 'z') || (slash[0] >= 'A' && slash[0] <= 'Z')):
+		// Windows 盘符路径：C:/dir/dkstore.db -> file:///C:/dir/dkstore.db
+		u.Path = "/" + slash
+		return u.String()
+	case strings.HasPrefix(slash, "/"):
+		// POSIX 绝对路径：/var/lib/dkstore/dkstore.db -> file:///var/lib/dkstore/dkstore.db
+		u.Path = slash
+		return u.String()
+	default:
+		// 相对路径：仅转义 SQLite URI 特殊字符
+		esc := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slash)
+		return "file:" + esc + "?" + query
+	}
+}
 
 // SchemaVersion 返回当前已应用的最高迁移版本。
 func (s *Store) SchemaVersion(ctx context.Context) (int, error) {

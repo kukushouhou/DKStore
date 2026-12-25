@@ -119,18 +119,23 @@ func readOpenWrtUCIConfig(path string) (enabled bool, port int, sockPath string)
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(line, "option ") {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 3 {
+		if len(fields) < 3 || fields[0] != "option" {
 			continue
 		}
 		key := fields[1]
 		val := strings.Trim(fields[2], `"'`)
 		switch key {
 		case "enabled":
-			enabled = val != "0" && !strings.EqualFold(val, "false")
+			switch strings.ToLower(val) {
+			case "0", "no", "off", "false", "disabled":
+				enabled = false
+			case "1", "yes", "on", "true", "enabled":
+				enabled = true
+			}
 		case "port":
 			if n, err := strconv.Atoi(val); err == nil && n > 0 && n <= 65535 {
 				port = n

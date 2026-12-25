@@ -2626,8 +2626,10 @@ func (s *Service) finalizeSucceededServiceJob(j *Job, tracker *jobProgressTracke
 	)
 	_, _ = s.st.DB.ExecContext(fCtx, `
 		UPDATE finding
-		SET kind='none', current_version=?, current_resolved_tag=?,
-		    target_version='', target_resolved_tag='', target_ref='', target_digest='', checked_at=?
+		SET kind='none', category='', reason='',
+		    current_version=?, current_resolved_tag=?,
+		    target_version='', target_resolved_tag='', target_ref='', target_digest='',
+		    target_tags_json=NULL, hint='', error_kind='', error_msg='', checked_at=?
 		WHERE service_key=?`,
 		newDisplayVer, newResolvedTag, finished, j.ServiceKey,
 	)
