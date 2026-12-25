@@ -142,7 +142,7 @@ func (a *Adapter) collectDSMExternalMountRefs(
 	skipProjectName string,
 	skipContainers map[string]bool,
 ) []docker.ExternalMountRef {
-	refs, _ := a.collectDSMExternalMountRefsStrict(ctx, shares, skipProjectID, skipProjectName, skipContainers)
+	refs, _ := a.collectDSMExternalMountRefsStrict(ctx, shares, skipProjectID, skipProjectName, len(skipContainers) == 0 && (skipProjectID != "" || skipProjectName != ""), skipContainers)
 	return refs
 }
 
@@ -151,6 +151,7 @@ func (a *Adapter) collectDSMExternalMountRefsStrict(
 	shares []dsmShareEntry,
 	skipProjectID string,
 	skipProjectName string,
+	skipWholeProject bool,
 	skipContainers map[string]bool,
 ) ([]docker.ExternalMountRef, error) {
 	if a.dsmCli == nil {
@@ -166,6 +167,7 @@ func (a *Adapter) collectDSMExternalMountRefsStrict(
 		snap,
 		skipProjectID,
 		skipProjectName,
+		skipWholeProject,
 		skipContainers,
 	), nil
 }
@@ -176,6 +178,7 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 	snap dsmWorkloadSnapshot,
 	skipProjectID string,
 	skipProjectName string,
+	skipWholeProject bool,
 	skipContainers map[string]bool,
 ) []docker.ExternalMountRef {
 	if a.dsmCli == nil {
@@ -230,21 +233,36 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 		return hostPaths, volumes
 	}
 
+	isSkippedContainer := func(cName string) bool {
+		if cName == "" || len(skipContainers) == 0 {
+			return false
+		}
+		if skipContainers[cName] {
+			return true
+		}
+		if stripped := stripTwelveHexRebuildPrefix(cName); stripped != "" && skipContainers[stripped] {
+			return true
+		}
+		return false
+	}
+
 	for _, pr := range snap.projects {
 		p := pr.summary
 		det := pr.detail
 		if det == nil {
 			continue
 		}
-		isSkippedProj := (skipProjectID != "" && p.ID == skipProjectID) ||
-			(skipProjectName != "" && len(skipContainers) == 0 && strings.EqualFold(strings.TrimSpace(p.Name), skipProjectName))
+		matchesTargetProj := (skipProjectID != "" && p.ID == skipProjectID) ||
+			(skipProjectName != "" && strings.EqualFold(strings.TrimSpace(p.Name), skipProjectName))
+		isSkippedProj := skipWholeProject && matchesTargetProj
+		isUpdatingProj := !skipWholeProject && matchesTargetProj
 		projLabel := strings.TrimSpace(det.Name)
 		if projLabel == "" {
 			projLabel = strings.TrimSpace(p.Name)
 		}
 		for _, c := range det.Containers {
 			cName := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
-			if isSkippedProj || (cName != "" && skipContainers[cName]) {
+			if isSkippedProj || isSkippedContainer(cName) {
 				continue
 			}
 			ps, vs := extractDetailedMounts(c, nil)
@@ -256,7 +274,7 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 				})
 			}
 		}
-		if isSkippedProj {
+		if isSkippedProj || isUpdatingProj {
 			continue
 		}
 		// 保护其他 DSM 项目（含当前已停止项目）的项目专属目录及 YAML 中声明的挂载与数据卷
@@ -265,7 +283,7 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 		if normProjDir != "" && !projDirProtected {
 			declPaths = append(declPaths, normProjDir)
 		}
-		if strings.TrimSpace(det.Content) != "" && len(skipContainers) == 0 {
+		if strings.TrimSpace(det.Content) != "" {
 			var envMap map[string]string
 			if strings.Contains(det.Content, "${") || strings.Contains(det.Content, "dkstore-env-source:") {
 				var extEnv string
@@ -300,11 +318,11 @@ func (a *Adapter) collectDSMExternalMountRefsFromSnapshot(
 	for _, sc := range snap.standalone {
 		c := sc.summary
 		cName := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
-		if cName == "" || skipContainers[cName] || !sc.hasDet {
+		if cName == "" || isSkippedContainer(cName) || !sc.hasDet {
 			continue
 		}
 		cProj := strings.TrimSpace(firstNonEmpty(c.Label("com.docker.compose.project"), sc.details.Config.Labels["com.docker.compose.project"]))
-		if skipProjectName != "" && len(skipContainers) == 0 && strings.EqualFold(cProj, skipProjectName) {
+		if skipWholeProject && skipProjectName != "" && strings.EqualFold(cProj, skipProjectName) {
 			continue
 		}
 		ps, vs := extractDetailedMounts(sc.details, sc.profile)
@@ -462,9 +480,23 @@ func (a *Adapter) inspectDSMDeletePlan(
 		if normWorkDir != "" {
 			if !workProtected {
 				targetDesc := "compose.yaml"
-				addCfg(normWorkDir + "/compose.yaml")
+				foundCompose := false
+				if spWork != "" && spWork != "/" {
+					for _, fn := range []string{"compose.yaml", "docker-compose.yml", "docker-compose.yaml", "compose.yml"} {
+						if ex, isDir, sErr := a.dsmCli.statDSMPath(ctx, path.Join(spWork, fn)); sErr == nil && ex && !isDir {
+							addCfg(normWorkDir + "/" + fn)
+							if !foundCompose {
+								targetDesc = fn
+								foundCompose = true
+							}
+						}
+					}
+				}
+				if !foundCompose {
+					addCfg(normWorkDir + "/compose.yaml")
+				}
 				if hasDefaultEnv {
-					targetDesc = "compose.yaml / .env"
+					targetDesc = targetDesc + " / .env"
 					addCfg(normWorkDir + "/.env")
 				}
 				putFile(platform.DeleteFileItem{
@@ -645,7 +677,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 		for _, id := range fileOrder {
 			files = append(files, fileMap[id])
 		}
-		refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, detail.ID, projName, skipContainers)
+		refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, detail.ID, projName, true, skipContainers)
 		if refErr != nil {
 			return nil, refErr
 		}
@@ -737,12 +769,35 @@ func (a *Adapter) inspectDSMDeletePlan(
 		var resolvedCfgFiles []string
 		if normWorkDir != "" {
 			if !workProtected {
-				resolvedCfgFiles = append(resolvedCfgFiles, normWorkDir+"/compose.yaml", normWorkDir+"/.env")
+				targetDesc := "compose.yaml"
+				foundCompose := false
+				if spWork != "" && spWork != "/" {
+					for _, fn := range []string{"compose.yaml", "docker-compose.yml", "docker-compose.yaml", "compose.yml"} {
+						if ex, isDir, sErr := a.dsmCli.statDSMPath(ctx, path.Join(spWork, fn)); sErr == nil && ex && !isDir {
+							resolvedCfgFiles = append(resolvedCfgFiles, normWorkDir+"/"+fn)
+							if !foundCompose {
+								targetDesc = fn
+								foundCompose = true
+							}
+						}
+					}
+					if ex, isDir, sErr := a.dsmCli.statDSMPath(ctx, path.Join(spWork, ".env")); sErr == nil && ex && !isDir {
+						resolvedCfgFiles = append(resolvedCfgFiles, normWorkDir+"/.env")
+						targetDesc = targetDesc + " / .env"
+					}
+				}
+				if !foundCompose {
+					resolvedCfgFiles = append(resolvedCfgFiles, normWorkDir+"/compose.yaml")
+					if spWork == "" || spWork == "/" {
+						resolvedCfgFiles = append(resolvedCfgFiles, normWorkDir+"/.env")
+						targetDesc = "compose.yaml / .env"
+					}
+				}
 				putFile(platform.DeleteFileItem{
 					ID:            "project_dir:" + normWorkDir,
 					Kind:          platform.DeleteFileProjectDir,
 					Path:          normWorkDir,
-					Target:        "compose.yaml / .env",
+					Target:        targetDesc,
 					DefaultSelect: true,
 					Protected:     false,
 				})
@@ -765,7 +820,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 		for _, id := range fileOrder {
 			files = append(files, fileMap[id])
 		}
-		refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", projName, skipContainers)
+		refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", projName, true, skipContainers)
 		if refErr != nil {
 			return nil, refErr
 		}
@@ -839,7 +894,7 @@ func (a *Adapter) inspectDSMDeletePlan(
 	for _, id := range fileOrder {
 		files = append(files, fileMap[id])
 	}
-	refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", map[string]bool{cName: true})
+	refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", false, map[string]bool{cName: true})
 	if refErr != nil {
 		return nil, refErr
 	}
@@ -957,12 +1012,18 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 	putFile := func(item platform.DeleteFileItem) {
 		putDSMDeleteFileItem(fileMap, &fileOrder, item)
 	}
-	putBind := func(rawSrc, dst string, rw bool) {
+	putBind := func(rawSrc, dst string, rw bool, fromEngine bool) {
 		trimmed := strings.TrimSpace(rawSrc)
 		if trimmed == "" || trimmed == "/etc/localtime" || trimmed == "/etc/timezone" {
 			return
 		}
-		_, normSrc, prot, reason := normalizeAndClassifyDSMPath(shares, trimmed)
+		var normSrc, reason string
+		var prot bool
+		if fromEngine {
+			_, normSrc, prot, reason = normalizeAndClassifyDSMRealHostPath(shares, trimmed)
+		} else {
+			_, normSrc, prot, reason = normalizeAndClassifyDSMPath(shares, trimmed)
+		}
 		if normSrc == "" || normSrc == "/etc/localtime" || normSrc == "/etc/timezone" {
 			return
 		}
@@ -1044,7 +1105,7 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 				}
 			}
 			if hitRemoved {
-				putBind(db.HostPath, db.Target, !db.ReadOnly)
+				putBind(db.HostPath, db.Target, !db.ReadOnly, false)
 			}
 		}
 	}
@@ -1074,7 +1135,7 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 						Protected:     false,
 					})
 				} else if strings.TrimSpace(m.Source) != "" {
-					putBind(m.Source, m.Destination, rw)
+					putBind(m.Source, m.Destination, rw, true)
 				}
 			}
 		} else if cName != "" {
@@ -1091,11 +1152,11 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 							Protected:     false,
 						})
 					} else if strings.TrimSpace(m.Source) != "" {
-						putBind(m.Source, m.Destination, rw)
+						putBind(m.Source, m.Destination, rw, true)
 					}
 				}
 				for _, v := range extractDSMVolumes(prof) {
-					putBind(v.HostPath, v.ContainerPath, !strings.EqualFold(v.Mode, "ro"))
+					putBind(v.HostPath, v.ContainerPath, !strings.EqualFold(v.Mode, "ro"), false)
 				}
 			}
 		}
@@ -1138,7 +1199,7 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 			}
 		}
 	}
-	extRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", projName, skipContainers)
+	extRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, detail.ID, projName, false, skipContainers)
 	if refErr != nil {
 		return nil, refErr
 	}
@@ -1177,10 +1238,14 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 			return nil, err
 		}
 		if req.Project != nil && strings.TrimSpace(req.Project.DSMProjectID) != "" {
-			if a.dsmCli != nil {
+			deletedViaSyno := false
+			if delExec, ok := a.tr.(synoWebAPIProjectDeleter); ok {
+				if err := delExec.ExecSynoWebAPIProjectDelete(ctx, req.Project.DSMProjectID); err == nil {
+					deletedViaSyno = true
+				}
+			}
+			if !deletedViaSyno && a.dsmCli != nil {
 				_ = a.dsmCli.CleanAndDeleteProject(ctx, req.Project.DSMProjectID)
-			} else if delExec, ok := a.tr.(synoWebAPIProjectDeleter); ok {
-				_ = delExec.ExecSynoWebAPIProjectDelete(ctx, req.Project.DSMProjectID)
 			}
 		}
 		a.invalidateProjectCache()
@@ -1255,7 +1320,25 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 			}
 			if hasUncheckedChild {
 				for _, cf := range plan.resolvedCfgFiles {
-					addPendingPath("project_file:"+cf, platform.DeleteFileProjectDir, cf)
+					if !platform.IsSubPathOrSame(item.Path, cf) {
+						continue
+					}
+					skipCfg := false
+					for _, other := range prev.Files {
+						if other.Protected && (other.Kind == platform.DeleteFileBindMount || other.Kind == platform.DeleteFileProjectDir) &&
+							platform.PathsOverlap(cf, other.Path) {
+							skipCfg = true
+							break
+						}
+						if other.Kind == platform.DeleteFileBindMount && !selectedSet[other.ID] &&
+							platform.IsSubPathOrSame(other.Path, cf) {
+							skipCfg = true
+							break
+						}
+					}
+					if !skipCfg {
+						addPendingPath("project_file:"+cf, platform.DeleteFileProjectDir, cf)
+					}
 				}
 			} else {
 				addPendingPath(item.ID, platform.DeleteFileProjectDir, item.Path)
@@ -1291,16 +1374,35 @@ func (a *Adapter) DeleteApp(ctx context.Context, req platform.DeleteAppRequest) 
 			if plan.dsmDetail != nil {
 				origContent = []byte(plan.dsmDetail.Content)
 			}
+			// 判断用户是否打算保留项目目录（不删除项目目录本身时，严禁通过 updateProjectContent 覆写磁盘上的原 compose.yaml）
+			deletingProjectDir := false
+			for _, pp := range pendingPaths {
+				if pp.kind == platform.DeleteFileProjectDir && !strings.HasPrefix(pp.id, "project_file:") {
+					deletingProjectDir = true
+					break
+				}
+			}
 			patchedYAML, needsPatch := docker.BuildSelectiveProjectCleanYAML(origContent, plan.projectName, plan.envMap, selectedVolNames)
 			canDirectCleanVols := true
+			patchedOnDisk := false
 			if needsPatch {
-				if uErr := a.dsmCli.updateProjectContent(ctx, plan.dsmProjectID, string(patchedYAML)); uErr != nil {
+				if !deletingProjectDir {
+					// 保留项目目录且仅清部分卷：不改动原 compose.yaml，走隔离临时清卷
 					canDirectCleanVols = false
+				} else if uErr := a.dsmCli.updateProjectContent(ctx, plan.dsmProjectID, string(patchedYAML)); uErr != nil {
+					canDirectCleanVols = false
+				} else {
+					patchedOnDisk = true
 				}
 			}
 			if canDirectCleanVols {
 				cleanErr := a.dsmCli.cleanProject(ctx, plan.dsmProjectID, true)
 				if delErr := a.dsmCli.deleteProject(ctx, plan.dsmProjectID); delErr != nil {
+					if patchedOnDisk {
+						rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+						_ = a.dsmCli.updateProjectContent(rctx, plan.dsmProjectID, string(origContent))
+						cancel()
+					}
 					return nil, delErr
 				}
 				if cleanErr == nil {
@@ -1447,7 +1549,7 @@ func (a *Adapter) executeDSMServiceRemovalCleanup(
 		return
 	}
 	files := append([]platform.DeleteFileItem(nil), removalPreview.Files...)
-	liveRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", nil)
+	liveRefs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", false, nil)
 	if refErr != nil {
 		return
 	}

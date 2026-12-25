@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -266,49 +267,51 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 	var selfExemptList []string
 	seenSelfExempt := make(map[string]bool)
 
-	if containers, err := a.dsmCli.ListContainers(ctx); err == nil {
-		a.ensureContainerPortsCached(ctx, containers)
-		for _, c := range containers {
-			cProj := strings.ToLower(strings.TrimSpace(c.Label("com.docker.compose.project")))
-			isExempt := exemptIDSet[c.ID] ||
-				exemptIDSet[shortID(c.ID)] ||
-				(cProj != "" && exemptSet[cProj]) ||
-				docker.MatchesExemptContainerName(c.Name, exemptSet)
-			isRunning := c.IsRunning()
+	containers, listErr := a.dsmCli.ListContainers(ctx)
+	if listErr != nil {
+		return nil, listErr
+	}
+	a.ensureContainerPortsCached(ctx, containers)
+	for _, c := range containers {
+		cProj := strings.ToLower(strings.TrimSpace(c.Label("com.docker.compose.project")))
+		isExempt := exemptIDSet[c.ID] ||
+			exemptIDSet[shortID(c.ID)] ||
+			(cProj != "" && exemptSet[cProj]) ||
+			docker.MatchesExemptContainerName(c.Name, exemptSet)
+		isRunning := c.IsRunning()
 
-			var allPts []platform.PortBinding
-			allPts = append(allPts, extractDSMPortItems(c.Ports)...)
-			allPts = append(allPts, extractDSMPortItems(c.PortBindings)...)
-			allPts = append(allPts, extractDSMPortItems(c.DockerPorts)...)
-			allPts = append(allPts, a.lookupContainerAllPorts(c)...)
-			for _, pt := range dedupRawPortBindings(allPts) {
-				hp, pErr := strconv.Atoi(strings.TrimSpace(pt.HostPort))
-				if pErr != nil || hp <= 0 || hp > 65535 {
-					continue
-				}
-				proto := strings.ToLower(strings.TrimSpace(pt.Protocol))
-				if proto == "" {
-					proto = "tcp"
-				}
-				if isExempt {
-					if isRunning {
-						if proto == "udp" {
-							runningExemptUDP[hp] = true
-						} else {
-							runningExemptTCP[hp] = true
-						}
-						k := fmt.Sprintf("%d/%s", hp, proto)
-						if !seenSelfExempt[k] {
-							seenSelfExempt[k] = true
-							selfExemptList = append(selfExemptList, k)
-						}
-					}
-				} else {
+		var allPts []platform.PortBinding
+		allPts = append(allPts, extractDSMPortItems(c.Ports)...)
+		allPts = append(allPts, extractDSMPortItems(c.PortBindings)...)
+		allPts = append(allPts, extractDSMPortItems(c.DockerPorts)...)
+		allPts = append(allPts, a.lookupContainerAllPorts(c)...)
+		for _, pt := range dedupRawPortBindings(allPts) {
+			hp, pErr := strconv.Atoi(strings.TrimSpace(pt.HostPort))
+			if pErr != nil || hp <= 0 || hp > 65535 {
+				continue
+			}
+			proto := strings.ToLower(strings.TrimSpace(pt.Protocol))
+			if proto == "" {
+				proto = "tcp"
+			}
+			if isExempt {
+				if isRunning {
 					if proto == "udp" {
-						otherUDPUsed[hp] = true
+						runningExemptUDP[hp] = true
 					} else {
-						otherTCPUsed[hp] = true
+						runningExemptTCP[hp] = true
 					}
+					k := fmt.Sprintf("%d/%s", hp, proto)
+					if !seenSelfExempt[k] {
+						seenSelfExempt[k] = true
+						selfExemptList = append(selfExemptList, k)
+					}
+				}
+			} else {
+				if proto == "udp" {
+					otherUDPUsed[hp] = true
+				} else {
+					otherTCPUsed[hp] = true
 				}
 			}
 		}
@@ -316,7 +319,14 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 
 	// 对候选 TCP 端口补充一次快速并发连通探测，捕获宿主机非容器进程（如 DSM 5000/5001/80/443/22）占用
 	hostAddr := ""
-	if u, err := url.Parse(strings.TrimSpace(a.dsm.URL)); err == nil {
+	rawDSMURL := strings.TrimSpace(a.dsmCli.cfg.URL)
+	if rawDSMURL == "" {
+		rawDSMURL = strings.TrimSpace(a.dsm.URL)
+	}
+	if rawDSMURL != "" && !strings.Contains(rawDSMURL, "://") {
+		rawDSMURL = "http://" + rawDSMURL
+	}
+	if u, err := url.Parse(rawDSMURL); err == nil {
 		hostAddr = u.Hostname()
 	}
 	if hostAddr != "" {
@@ -411,7 +421,7 @@ func (a *Adapter) CheckHostDirs(ctx context.Context, paths []string) ([]platform
 	}
 	shares, shErr := a.dsmCli.listSharedFolders(ctx)
 	if shErr != nil {
-		return []platform.DirCheckItem{}, nil
+		return nil, shErr
 	}
 	out := make([]platform.DirCheckItem, 0, len(paths))
 	for _, raw := range paths {
@@ -530,14 +540,29 @@ func (a *Adapter) fetchDSMWorkloadSnapshotStrict(ctx context.Context) (dsmWorklo
 			}
 		}
 		snap.projects = results
+		markHandled := func(id, rawName string) {
+			if id = strings.TrimSpace(id); id != "" {
+				handledContainers["id:"+id] = true
+				if sid := shortID(id); sid != "-" {
+					handledContainers["id:"+sid] = true
+				}
+			}
+			if cn := strings.TrimPrefix(strings.TrimSpace(rawName), "/"); cn != "" {
+				handledContainers["name:"+strings.ToLower(cn)] = true
+				if stripped := stripTwelveHexRebuildPrefix(cn); stripped != "" {
+					handledContainers["name:"+strings.ToLower(stripped)] = true
+				}
+			}
+		}
 		for _, r := range results {
 			if r.detail == nil {
 				continue
 			}
+			for _, cid := range r.detail.ContainerIDs {
+				markHandled(cid, "")
+			}
 			for _, c := range r.detail.Containers {
-				if cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); cn != "" {
-					handledContainers[cn] = true
-				}
+				markHandled(c.ID, c.Name)
 			}
 		}
 	}
@@ -550,7 +575,14 @@ func (a *Adapter) fetchDSMWorkloadSnapshotStrict(ctx context.Context) (dsmWorklo
 		var pending []dsmContainerListItem
 		for _, c := range list {
 			cn := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
-			if cn == "" || handledContainers[cn] {
+			if cn == "" {
+				continue
+			}
+			if (c.ID != "" && (handledContainers["id:"+c.ID] || handledContainers["id:"+shortID(c.ID)])) ||
+				handledContainers["name:"+strings.ToLower(cn)] {
+				continue
+			}
+			if stripped := stripTwelveHexRebuildPrefix(cn); stripped != "" && handledContainers["name:"+strings.ToLower(stripped)] {
 				continue
 			}
 			pending = append(pending, c)
@@ -651,10 +683,10 @@ func (a *Adapter) collectDSMDirOccupants(ctx context.Context, shares []dsmShareE
 	if a.dsmCli == nil {
 		return nil
 	}
-	return a.collectDSMDirOccupantsFromSnapshot(shares, a.fetchDSMWorkloadSnapshot(ctx))
+	return a.collectDSMDirOccupantsFromSnapshot(ctx, shares, a.fetchDSMWorkloadSnapshot(ctx))
 }
 
-func (a *Adapter) collectDSMDirOccupantsFromSnapshot(shares []dsmShareEntry, snap dsmWorkloadSnapshot) []dsmDirOccupant {
+func (a *Adapter) collectDSMDirOccupantsFromSnapshot(ctx context.Context, shares []dsmShareEntry, snap dsmWorkloadSnapshot) []dsmDirOccupant {
 	var out []dsmDirOccupant
 	for _, pr := range snap.projects {
 		p := pr.summary
@@ -677,14 +709,18 @@ func (a *Adapter) collectDSMDirOccupantsFromSnapshot(shares []dsmShareEntry, sna
 				}
 				for _, m := range c.Mounts {
 					if strings.EqualFold(strings.TrimSpace(m.Type), "bind") || m.Type == "" {
-						if _, nm, _, _ := normalizeAndClassifyDSMPath(shares, m.Source); nm != "" && nm != "/etc/localtime" && nm != "/etc/timezone" {
+						if _, nm, _, _ := normalizeAndClassifyDSMRealHostPath(shares, m.Source); nm != "" && nm != "/etc/localtime" && nm != "/etc/timezone" {
 							mounts = append(mounts, nm)
 						}
 					}
 				}
 			}
 			if strings.TrimSpace(det.Content) != "" {
-				_, dBinds, _ := docker.ParseComposeDeclaredResources([]byte(det.Content), normWork, pName, nil)
+				var envMap map[string]string
+				if normWork != "" && (strings.Contains(det.Content, "$") || strings.Contains(det.Content, "dkstore-env-source:")) {
+					envMap, _, _ = a.inspectDSMProjectEnvFiles(ctx, normWork)
+				}
+				_, dBinds, _ := docker.ParseComposeDeclaredResources([]byte(det.Content), normWork, pName, envMap)
 				for _, db := range dBinds {
 					if _, nm, _, _ := normalizeAndClassifyDSMPath(shares, db.HostPath); nm != "" {
 						mounts = append(mounts, nm)
@@ -731,7 +767,7 @@ func (a *Adapter) collectDSMDirOccupantsFromSnapshot(shares []dsmShareEntry, sna
 			}
 			for _, m := range sc.details.Mounts {
 				if strings.EqualFold(strings.TrimSpace(m.Type), "bind") || m.Type == "" {
-					if _, nm, _, _ := normalizeAndClassifyDSMPath(shares, m.Source); nm != "" && nm != "/etc/localtime" && nm != "/etc/timezone" {
+					if _, nm, _, _ := normalizeAndClassifyDSMRealHostPath(shares, m.Source); nm != "" && nm != "/etc/localtime" && nm != "/etc/timezone" {
 						mounts = append(mounts, nm)
 					}
 				}
@@ -887,7 +923,7 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 		snap, snapErr := a.fetchDSMWorkloadSnapshotStrict(ctx)
 		var occupants []dsmDirOccupant
 		if snapErr == nil {
-			occupants = a.collectDSMDirOccupantsFromSnapshot(shares, snap)
+			occupants = a.collectDSMDirOccupantsFromSnapshot(ctx, shares, snap)
 		}
 		entries = make([]platform.ComposeDirEntry, len(dirs))
 		var probeSharePaths []string
@@ -1001,7 +1037,7 @@ func (a *Adapter) checkDSMComposeSaveDirViaFileStation(
 	if snapErr != nil {
 		return nil, snapErr
 	}
-	occupants := a.collectDSMDirOccupantsFromSnapshot(shares, snap)
+	occupants := a.collectDSMDirOccupantsFromSnapshot(ctx, shares, snap)
 	owner, state := matchDSMDirOccupant(rp, occupants, func(oc dsmDirOccupant) bool {
 		if project == nil {
 			return false
@@ -1112,7 +1148,7 @@ func (a *Adapter) checkDSMComposeSaveDirViaFileStation(
 	}
 
 	if len(orphanVolumes) > 0 {
-		refs := a.collectDSMExternalMountRefsFromSnapshot(ctx, shares, snap, "", "", nil)
+		refs := a.collectDSMExternalMountRefsFromSnapshot(ctx, shares, snap, "", "", false, nil)
 		docker.ApplyMountReferenceProtection(orphanVolumes, refs)
 		docker.SortDeleteFileItems(orphanVolumes)
 	}
@@ -1153,14 +1189,14 @@ func (a *Adapter) CleanHostResidualDir(ctx context.Context, dirPath string, volu
 	if snapErr != nil {
 		return nil, snapErr
 	}
-	occupants := a.collectDSMDirOccupantsFromSnapshot(shares, snap)
+	occupants := a.collectDSMDirOccupantsFromSnapshot(ctx, shares, snap)
 	if owner, _ := matchDSMDirOccupant(normDir, occupants, nil); owner != "" {
 		return nil, i18n.NewEngineError(i18n.MsgCleanDirInUse, owner)
 	}
 
 	res := &platform.DeleteAppResult{}
 	if len(volumeNames) > 0 {
-		refs := a.collectDSMExternalMountRefsFromSnapshot(ctx, shares, snap, "", "", nil)
+		refs := a.collectDSMExternalMountRefsFromSnapshot(ctx, shares, snap, "", "", false, nil)
 		volItems := make([]platform.DeleteFileItem, 0, len(volumeNames))
 		seenV := make(map[string]bool, len(volumeNames))
 		for _, rawV := range volumeNames {
@@ -1264,12 +1300,19 @@ func (a *Adapter) CreateComposeProject(
 	if lErr != nil {
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(lErr)}
 	}
+	normProjName := docker.NormalizeComposeProjectPrefix(projName)
 	for _, p := range projs {
-		if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
-			return nil, &platform.UpdateError{
-				Code:    "external_conflict",
-				Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
-			}
+		if matchesDSMLifecycleProject(strings.TrimSpace(p.Name), projName, normProjName) {
+			return nil, i18n.NewEngineError(i18n.MsgCreateNameExists, projName)
+		}
+	}
+	liveContainers, cListErr := a.dsmCli.ListContainers(ctx)
+	if cListErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(cListErr)}
+	}
+	for _, c := range liveContainers {
+		if matchesDSMLifecycleProject(strings.TrimSpace(c.Label("com.docker.compose.project")), projName, normProjName) {
+			return nil, i18n.NewEngineError(i18n.MsgCreateNameExists, projName)
 		}
 	}
 	chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, "", nil, realPath, "")
@@ -1277,10 +1320,7 @@ func (a *Adapter) CreateComposeProject(
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(cErr)}
 	}
 	if chk != nil && (chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
-		return nil, &platform.UpdateError{
-			Code:    "external_conflict",
-			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
-		}
+		return nil, i18n.NewEngineError(i18n.MsgComposeTargetInUse, chk.Owner)
 	}
 
 	emit := func(p platform.PullProgress) {
@@ -1307,7 +1347,7 @@ func (a *Adapter) CreateComposeProject(
 			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
 		}
 		if len(req.CleanVolumeNames) > 0 {
-			refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", nil)
+			refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", false, nil)
 			if refErr != nil {
 				return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(refErr)}
 			}
@@ -1349,7 +1389,9 @@ func (a *Adapter) CreateComposeProject(
 		}
 	}
 
-	_ = a.EnsureHostDir(ctx, realPath)
+	if err := a.EnsureHostDir(ctx, realPath); err != nil {
+		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
+	}
 	if req.CleanResiduals {
 		var preEnv map[string]string
 		if req.EnvContent != nil {
@@ -1363,6 +1405,27 @@ func (a *Adapter) CreateComposeProject(
 		}
 	}
 
+	// 若保留旧目录且已有 compose.yaml，先备份以便创建失败时还原，避免残留被覆盖的半成品配置
+	composeSharePath := path.Join(sharePath, "compose.yaml")
+	var origComposeBackup []byte
+	hadOrigCompose := false
+	if !req.CleanResiduals {
+		b, rErr := a.dsmCli.downloadDSMFile(ctx, composeSharePath)
+		if rErr == nil {
+			origComposeBackup = b
+			hadOrigCompose = true
+		} else if !errors.Is(rErr, os.ErrNotExist) && !transport.IsNotExistError(rErr) {
+			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(rErr)}
+		}
+	}
+	restoreComposeFile := func(rctx context.Context) {
+		if hadOrigCompose {
+			_ = a.dsmCli.uploadDSMFile(rctx, sharePath, "compose.yaml", origComposeBackup)
+		} else if !isDSMSharedFolderRoot(composeSharePath) {
+			_ = a.dsmCli.deleteDSMSharePathRecursive(rctx, composeSharePath)
+		}
+	}
+
 	envBackup, envErr := a.writeDSMProjectEnvWithBackup(ctx, realPath, req.EnvPath, req.EnvContent)
 	if envErr != nil {
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(envErr)}
@@ -1370,6 +1433,11 @@ func (a *Adapter) CreateComposeProject(
 	var envBytes []byte
 	if req.EnvContent != nil {
 		envBytes = []byte(*req.EnvContent)
+	} else {
+		_, existingEnvStr := a.resolveDSMProjectEnvFileAndContent(ctx, realPath)
+		if existingEnvStr != "" {
+			envBytes = []byte(existingEnvStr)
+		}
 	}
 	if len(req.RegistryAuths) > 0 {
 		if pErr := a.prePullDSMProjectAuthenticatedImages(ctx, req.Content, envBytes, req.RegistryAuths, onProgress); pErr != nil {
@@ -1390,6 +1458,7 @@ func (a *Adapter) CreateComposeProject(
 		"service_portal_enable": "false",
 	}, &crData); err != nil {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		restoreComposeFile(rctx)
 		a.rollbackDSMProjectEnv(rctx, envBackup)
 		cancel()
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
@@ -1408,6 +1477,7 @@ func (a *Adapter) CreateComposeProject(
 	}
 	if projectID == "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		restoreComposeFile(rctx)
 		a.rollbackDSMProjectEnv(rctx, envBackup)
 		cancel()
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: "DSM Project created without ID"}
@@ -1425,6 +1495,7 @@ func (a *Adapter) CreateComposeProject(
 	}); err != nil {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		_ = a.dsmCli.CleanAndDeleteProject(rctx, projectID)
+		restoreComposeFile(rctx)
 		a.rollbackDSMProjectEnv(rctx, envBackup)
 		cancel()
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
@@ -1439,6 +1510,7 @@ func (a *Adapter) CreateComposeProject(
 	if gErr != nil || det == nil || len(det.Containers) == 0 {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		_ = a.dsmCli.CleanAndDeleteProject(rctx, projectID)
+		restoreComposeFile(rctx)
 		a.rollbackDSMProjectEnv(rctx, envBackup)
 		cancel()
 		a.invalidateProjectCache()
@@ -1534,25 +1606,36 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	if lErr != nil {
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(lErr)}
 	}
+	normProjName := docker.NormalizeComposeProjectPrefix(projName)
 	for _, p := range projs {
-		if strings.EqualFold(strings.TrimSpace(p.Name), projName) {
-			return nil, &platform.UpdateError{
-				Code:    "external_conflict",
-				Message: i18n.EngineDetail(i18n.MsgCreateNameExists, projName),
-			}
+		if matchesDSMLifecycleProject(strings.TrimSpace(p.Name), projName, normProjName) {
+			return nil, i18n.NewEngineError(i18n.MsgCreateNameExists, projName)
 		}
 	}
 
-	cName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
-	chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, cName, &platform.ProjectInfo{Name: cName, MigratingStandalone: true}, realPath, "")
+	origAppName := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
+	cName := origAppName
+	liveContainers, cListErr := a.dsmCli.ListContainers(ctx)
+	if cListErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(cListErr)}
+	}
+	for _, c := range liveContainers {
+		if matchesDSMLifecycleProject(strings.TrimSpace(c.Label("com.docker.compose.project")), projName, normProjName) {
+			return nil, i18n.NewEngineError(i18n.MsgCreateNameExists, projName)
+		}
+		// 兼容 <12hex>_ 重建前缀，解析原独立容器在 DSM 中的真实名称
+		if strings.TrimSpace(c.Label("com.docker.compose.project")) == "" && matchesDSMLifecycleContainerName(c.Name, cName) {
+			if realCN := strings.TrimPrefix(strings.TrimSpace(c.Name), "/"); realCN != "" {
+				cName = realCN
+			}
+		}
+	}
+	chk, cErr := a.checkDSMComposeSaveDirViaFileStation(ctx, origAppName, &platform.ProjectInfo{Name: origAppName, MigratingStandalone: true}, realPath, "")
 	if cErr != nil {
 		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(cErr)}
 	}
 	if chk != nil && chk.ExistKind == "other_running" {
-		return nil, &platform.UpdateError{
-			Code:    "external_conflict",
-			Message: i18n.EngineDetail(i18n.MsgComposeTargetInUse, chk.Owner),
-		}
+		return nil, i18n.NewEngineError(i18n.MsgComposeTargetInUse, chk.Owner)
 	}
 
 	origProfile, origDet, err := a.dsmCli.GetContainerDetails(ctx, cName)
@@ -1567,7 +1650,11 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	if hasDSMExtraEngineBindMount(origProfile, origDet) {
 		var shareSupportedVols []platform.VolumeBinding
 		for _, v := range mergeDSMStandaloneVolumes(shares, origProfile, origDet) {
-			if sp, _, vOk := resolveDSMSharePathWithShares(shares, strings.TrimSpace(v.HostPath)); vOk && sp != "" && sp != "/" {
+			hp := strings.TrimSpace(v.HostPath)
+			if !strings.HasPrefix(hp, "/") {
+				continue
+			}
+			if sp, _, vOk := resolveDSMSharePathWithShares(shares, hp); vOk && sp != "" && sp != "/" {
 				shareSupportedVols = append(shareSupportedVols, v)
 			}
 		}
@@ -1813,15 +1900,14 @@ func (a *Adapter) CreateStandaloneContainer(
 		return nil, err
 	}
 
-	if containers, err := a.dsmCli.ListContainers(ctx); err == nil {
-		for _, c := range containers {
-			raw := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
-			if strings.EqualFold(raw, cName) || strings.EqualFold(stripComposeRecreateHashPrefix(raw), cName) {
-				return nil, &platform.UpdateError{
-					Code:    "external_conflict",
-					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, cName),
-				}
-			}
+	containers, listErr := a.dsmCli.ListContainers(ctx)
+	if listErr != nil {
+		return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(listErr)}
+	}
+	for _, c := range containers {
+		raw := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+		if strings.EqualFold(raw, cName) || strings.EqualFold(stripTwelveHexRebuildPrefix(raw), cName) {
+			return nil, i18n.NewEngineError(i18n.MsgCreateNameExists, cName)
 		}
 	}
 
@@ -1863,6 +1949,11 @@ func (a *Adapter) CreateStandaloneContainer(
 	}
 
 	if err := a.dsmCli.CreateContainer(ctx, prof, req.StartAfter); err != nil {
+		if req.StartAfter {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = a.dsmCli.DeleteContainer(cleanCtx, cName)
+			cancel()
+		}
 		return nil, &platform.UpdateError{
 			Code:    "recreate_failed",
 			Message: biErr(err),
