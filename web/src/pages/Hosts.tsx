@@ -28,6 +28,7 @@ import {
   DesktopOutlined,
   HddOutlined,
   KeyOutlined,
+  MinusCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
   SyncOutlined,
@@ -159,6 +160,10 @@ export default function HostsPage() {
   }
 
   const openAdd = () => {
+    modalSessionRef.current += 1
+    testSeqRef.current += 1
+    setTesting(false)
+    setSaving(false)
     setEditing(null)
     setTestResult(null)
     setGeneratedPubKey('')
@@ -178,6 +183,10 @@ export default function HostsPage() {
 
   useEffect(() => {
     if (searchParams.get('connectLocal') === '1' && authQuery.data && hostsQuery.data) {
+      modalSessionRef.current += 1
+      testSeqRef.current += 1
+      setTesting(false)
+      setSaving(false)
       setEditing(null)
       setTestResult(null)
       setGeneratedPubKey('')
@@ -264,6 +273,10 @@ export default function HostsPage() {
   ])
 
   const openEdit = (h: HostItem) => {
+    modalSessionRef.current += 1
+    testSeqRef.current += 1
+    setTesting(false)
+    setSaving(false)
     setEditing(h)
     setTestResult(null)
     setGeneratedPubKey('')
@@ -331,9 +344,20 @@ export default function HostsPage() {
     return out
   }
 
+  const closeModal = () => {
+    modalSessionRef.current += 1
+    testSeqRef.current += 1
+    setTesting(false)
+    setSaving(false)
+    setOtpModalOpen(false)
+    setModalOpen(false)
+  }
+
   const testSeqRef = useRef(0)
+  const modalSessionRef = useRef(0)
   const runTest = async (extraOtp?: string) => {
     const seq = ++testSeqRef.current
+    const session = modalSessionRef.current
     const vals = sanitizeHostPayload(form.getFieldsValue(true) as HostInput)
     if (extraOtp?.trim()) {
       vals.dsmOtpCode = extraOtp.trim()
@@ -342,7 +366,7 @@ export default function HostsPage() {
     setTestResult(null)
     try {
       const res = await api.testHost(editing ? { ...vals, hostId: editing.id } : vals)
-      if (seq !== testSeqRef.current) return
+      if (seq !== testSeqRef.current || session !== modalSessionRef.current) return
       setTestResult(res)
       if (res.needOtp) {
         setOtpTrigger('test')
@@ -352,7 +376,7 @@ export default function HostsPage() {
         setOtpModalOpen(false)
       }
     } catch (e) {
-      if (seq !== testSeqRef.current) return
+      if (seq !== testSeqRef.current || session !== modalSessionRef.current) return
       if (e instanceof ApiError && (e.code === 'need_otp' || e.testResult?.needOtp)) {
         if (e.testResult) setTestResult(e.testResult)
         setOtpTrigger('test')
@@ -362,7 +386,7 @@ export default function HostsPage() {
       }
       showApiError(e)
     } finally {
-      if (seq === testSeqRef.current) {
+      if (seq === testSeqRef.current && session === modalSessionRef.current) {
         setTesting(false)
       }
     }
@@ -384,6 +408,7 @@ export default function HostsPage() {
     } catch {
       return
     }
+    const session = modalSessionRef.current
     const vals = sanitizeHostPayload(form.getFieldsValue(true) as HostInput)
     if (extraOtp?.trim()) {
       vals.dsmOtpCode = extraOtp.trim()
@@ -399,10 +424,6 @@ export default function HostsPage() {
       } else {
         await api.createHost(vals)
       }
-      setOtpModalOpen(false)
-      setOtpCode('')
-      message.success(t.hosts.saved)
-      setModalOpen(false)
       qc.invalidateQueries({ queryKey: ['authStatus'] })
       qc.invalidateQueries({ queryKey: ['hosts'] })
       qc.invalidateQueries({ queryKey: ['host-metrics'] })
@@ -411,7 +432,13 @@ export default function HostsPage() {
       qc.invalidateQueries({ queryKey: ['containers'] })
       qc.invalidateQueries({ queryKey: ['containers-fast'] })
       qc.invalidateQueries({ queryKey: ['containers-cached'] })
+      if (session !== modalSessionRef.current) return
+      setOtpModalOpen(false)
+      setOtpCode('')
+      message.success(t.hosts.saved)
+      setModalOpen(false)
     } catch (e) {
+      if (session !== modalSessionRef.current) return
       if (e instanceof ApiError && e.testResult) {
         setTestResult(e.testResult)
       }
@@ -423,7 +450,9 @@ export default function HostsPage() {
       }
       showApiError(e)
     } finally {
-      setSaving(false)
+      if (session === modalSessionRef.current) {
+        setSaving(false)
+      }
     }
   }
 
@@ -620,10 +649,10 @@ export default function HostsPage() {
           )
         }
         width={620}
-        onCancel={() => setModalOpen(false)}
+        onCancel={closeModal}
         footer={
           <Flex justify="flex-end" gap={8}>
-            <Button onClick={() => setModalOpen(false)}>{t.ignoreModal.cancel}</Button>
+            <Button onClick={closeModal}>{t.ignoreModal.cancel}</Button>
             <Button
               icon={<SyncOutlined spin={testing} />}
               loading={testing}
@@ -983,8 +1012,15 @@ export default function HostsPage() {
                 <Timeline
                   style={{ marginTop: 8, marginBottom: 0 }}
                   items={testResult.steps.map((s) => ({
-                    color: s.status === 'ok' ? 'green' : 'red',
-                    dot: s.status === 'ok' ? <CheckCircleOutlined /> : <CloseCircleOutlined />,
+                    color: s.status === 'ok' ? 'green' : s.status === 'skipped' ? 'gray' : 'red',
+                    dot:
+                      s.status === 'ok' ? (
+                        <CheckCircleOutlined />
+                      ) : s.status === 'skipped' ? (
+                        <MinusCircleOutlined />
+                      ) : (
+                        <CloseCircleOutlined />
+                      ),
                     children: (
                       <div>
                         <Typography.Text strong>{s.step}</Typography.Text>

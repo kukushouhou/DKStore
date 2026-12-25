@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   Badge,
@@ -79,6 +79,7 @@ export default function HomePage() {
   const [hubModalOpen, setHubModalOpen] = useState(false)
   const [hubForm] = Form.useForm<{ username: string; secret: string }>()
   const [hubSubmitting, setHubSubmitting] = useState(false)
+  const hubSubmittingRef = useRef(false)
 
   // 私有仓库凭据原位设置弹窗状态
   const [regCredModalOpen, setRegCredModalOpen] = useState(false)
@@ -90,9 +91,22 @@ export default function HomePage() {
     enabled: regCredModalOpen,
   })
 
+  const hostsQuery = useQuery({
+    queryKey: ['hosts', locale],
+    queryFn: api.listHosts,
+    staleTime: 30000,
+  })
+
+  const effectiveHostFilter = useMemo(() => {
+    if (!hostFilter) return ''
+    const list = hostsQuery.data?.items
+    if (!list) return hostFilter
+    return list.some((h) => h.id === hostFilter) ? hostFilter : ''
+  }, [hostFilter, hostsQuery.data?.items])
+
   const overview = useQuery({
-    queryKey: ['overview', hostFilter, locale],
-    queryFn: () => api.overview(hostFilter || undefined),
+    queryKey: ['overview', effectiveHostFilter, locale],
+    queryFn: () => api.overview(effectiveHostFilter || undefined),
   })
 
   const progress = liveProgress ?? overview.data?.progress
@@ -144,6 +158,9 @@ export default function HomePage() {
 
   useEffect(() => {
     document.title = updateCount > 0 ? `(${updateCount}) DKStore` : 'DKStore'
+    return () => {
+      document.title = 'DKStore'
+    }
   }, [updateCount])
 
   useEffect(() => {
@@ -168,6 +185,7 @@ export default function HomePage() {
 
   const isCardChecking = (item: AppCardItem): boolean => {
     if (!isRunning) return false
+    if (progress?.hostId && item.hostId !== progress.hostId) return false
     if (progress?.phase === 'discovering') return true
     if (progress?.phase === 'checking') {
       if (Array.isArray(progress.completedServiceKeys) || !progress.currentServiceKey) {
@@ -185,7 +203,7 @@ export default function HomePage() {
   const handleCheck = async () => {
     if (isRunning) return
     try {
-      const p = await api.triggerCheck(hostFilter || undefined, true)
+      const p = await api.triggerCheck(effectiveHostFilter || undefined, true)
       setLiveProgress(p)
     } catch (e) {
       showApiError(e)
@@ -193,6 +211,7 @@ export default function HomePage() {
   }
 
   const handleSaveHubAndRecheck = async () => {
+    if (hubSubmittingRef.current) return
     const raw = hubForm.getFieldsValue()
     const username = (raw.username || '').trim()
     const secret = (raw.secret || '').trim()
@@ -200,6 +219,7 @@ export default function HomePage() {
       message.warning(t.home.hubRequiredMsg)
       return
     }
+    hubSubmittingRef.current = true
     setHubSubmitting(true)
     try {
       await api.saveRegCred({ registry: 'docker.io', username, secret })
@@ -207,11 +227,12 @@ export default function HomePage() {
       setHubModalOpen(false)
       hubForm.setFieldValue('secret', '')
       message.success(t.home.hubSavedRechecking)
-      const p = await api.triggerCheck(hostFilter || undefined, true)
+      const p = await api.triggerCheck(effectiveHostFilter || undefined, true)
       setLiveProgress(p)
     } catch (e) {
       showApiError(e)
     } finally {
+      hubSubmittingRef.current = false
       setHubSubmitting(false)
     }
   }
@@ -300,15 +321,24 @@ export default function HomePage() {
     t.home.discoveringHost,
   ])
 
-  const hosts = useMemo(() => overview.data?.hosts ?? [], [overview.data?.hosts])
+  const hosts = useMemo(
+    () => overview.data?.hosts ?? hostsQuery.data?.items ?? [],
+    [hostsQuery.data?.items, overview.data?.hosts],
+  )
   const rawFailed = overview.data?.failed
 
+  const isDockerHubRateLimited = (f: FailedItem): boolean => {
+    if (f.errorKind !== 'rate_limited') return false
+    const reg = extractRegistryDomain(f)
+    return !reg || reg === 'docker.io'
+  }
+
   const rateLimitedItems = useMemo(
-    () => (rawFailed ?? []).filter((f) => f.errorKind === 'rate_limited'),
+    () => (rawFailed ?? []).filter(isDockerHubRateLimited),
     [rawFailed],
   )
   const otherFailedItems = useMemo(
-    () => (rawFailed ?? []).filter((f) => f.errorKind !== 'rate_limited'),
+    () => (rawFailed ?? []).filter((f) => !isDockerHubRateLimited(f)),
     [rawFailed],
   )
 
@@ -354,6 +384,9 @@ export default function HomePage() {
       await api.setIgnore({ serviceKeys: [serviceKey], mode: 'forever' })
       message.success(t.home.failedIgnoreSaved)
       void qc.invalidateQueries({ queryKey: ['overview'] })
+      void qc.invalidateQueries({ queryKey: ['containers'] })
+      void qc.invalidateQueries({ queryKey: ['containers-fast'] })
+      void qc.invalidateQueries({ queryKey: ['containers-cached'] })
     } catch (e) {
       showApiError(e)
     }
@@ -362,9 +395,9 @@ export default function HomePage() {
   const offlineHosts = useMemo(
     () =>
       hosts.filter(
-        (h) => (!hostFilter || h.id === hostFilter) && h.status === 'offline',
+        (h) => (!effectiveHostFilter || h.id === effectiveHostFilter) && h.status === 'offline',
       ),
-    [hostFilter, hosts],
+    [effectiveHostFilter, hosts],
   )
 
   const networkFailedHostIds = useMemo(() => {
@@ -492,7 +525,8 @@ export default function HomePage() {
     const rows: StatusNoticeRow[] = otherFailedItems.map((f) => {
       const reg = extractRegistryDomain(f)
       if (f.errorKind === 'auth_required') {
-        const needRowCredLink = !allAuth || authRequiredRegistries.length > 1
+        const needRowCredLink =
+          !allAuth || authRequiredImages.length > 1 || authRequiredRegistries.length > 1
         return {
           key: f.serviceKey,
           name: displayFailedServiceName(f),
@@ -816,7 +850,7 @@ export default function HomePage() {
         <Space wrap size={12}>
           {hosts.length > 1 && (
             <Segmented
-              value={hostFilter}
+              value={effectiveHostFilter}
               onChange={(v) => setHostFilter(String(v))}
               options={[
                 { label: t.home.allHosts, value: '' },
@@ -949,7 +983,7 @@ export default function HomePage() {
           setRegCredModalOpen(false)
           void qc.invalidateQueries({ queryKey: ['regCreds'] })
           message.success(t.home.regCredSavedRechecking)
-          void api.triggerCheck(hostFilter || undefined, true).then(setLiveProgress).catch(showApiError)
+          void api.triggerCheck(effectiveHostFilter || undefined, true).then(setLiveProgress).catch(showApiError)
         }}
       />
     </Flex>

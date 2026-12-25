@@ -93,9 +93,15 @@ function mergeFastWithCachedStats(
     }
     let cpuSum = 0
     let memSum = 0
+    let allRunningHadStats = true
     const mergedContainers = fApp.containers.map((fc) => {
       const prevC = cMap.get(fc.id || fc.name)
-      if (!prevC || fc.state !== 'running') return fc
+      if (fc.state !== 'running') return fc
+      // 仅复用之前本身处于运行态的采样值，避免刚启动的容器把停止态的 0.0% / 0 MB 当作已就绪数据展示
+      if (!prevC || prevC.state !== 'running') {
+        allRunningHadStats = false
+        return fc
+      }
       cpuSum += prevC.cpuPercent
       memSum += prevC.memUsage
       return {
@@ -109,10 +115,15 @@ function mergeFastWithCachedStats(
       ...fApp,
       cpuPercent: Math.round(cpuSum * 100) / 100,
       memUsage: memSum,
-      statsReady: true,
+      statsReady: allRunningHadStats,
       containers: mergedContainers,
     }
   })
+}
+
+function isContainerStoppableState(state?: string): boolean {
+  const s = (state || '').trim().toLowerCase()
+  return s === 'running' || s === 'restarting' || s === 'paused'
 }
 
 export default function ContainersPage() {
@@ -130,7 +141,7 @@ export default function ContainersPage() {
   const [keyword, setKeyword] = useState('')
   const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({})
   const [deletingApp, setDeletingApp] = useState<AppRuntimeTree | null>(null)
-  const [actingSlot, setActingSlot] = useState<string>('')
+  const [actingSlots, setActingSlots] = useState<Record<string, LifecycleAction>>({})
   const [loadingConfigKey, setLoadingConfigKey] = useState<string>('')
   const [configProjectApp, setConfigProjectApp] = useState<AppCardItem | null>(null)
   const [configSingleTarget, setConfigSingleTarget] = useState<{
@@ -153,24 +164,31 @@ export default function ContainersPage() {
     queryFn: api.listHosts,
   })
 
+  const effectiveHostFilter = useMemo(() => {
+    if (!hostFilter) return ''
+    const list = hostsQuery.data?.items
+    if (!list) return hostFilter
+    return list.some((h) => h.id === hostFilter) ? hostFilter : ''
+  }, [hostFilter, hostsQuery.data?.items])
+
   // 本地已收录快照（纯 SQLite 读取，零远程连接等待，首次进入毫秒级直出）
   const cachedQuery = useQuery({
-    queryKey: ['containers-cached', hostFilter],
-    queryFn: () => api.listContainers(hostFilter || undefined, { cached: true }),
+    queryKey: ['containers-cached', effectiveHostFilter],
+    queryFn: () => api.listContainers(effectiveHostFilter || undefined, { cached: true }),
     staleTime: 30000,
   })
 
   // 实时快速列表（跳过慢速 stats 采样，更新最新启停状态）
   const fastQuery = useQuery({
-    queryKey: ['containers-fast', hostFilter],
-    queryFn: () => api.listContainers(hostFilter || undefined, { withStats: false }),
+    queryKey: ['containers-fast', effectiveHostFilter],
+    queryFn: () => api.listContainers(effectiveHostFilter || undefined, { withStats: false }),
     staleTime: 10000,
   })
 
   // 完整实时资源占用轮询（异步补齐 CPU / 内存并在后台定时刷新，同时写回本地快照）
   const statsQuery = useQuery({
-    queryKey: ['containers', hostFilter],
-    queryFn: () => api.listContainers(hostFilter || undefined, { withStats: true }),
+    queryKey: ['containers', effectiveHostFilter],
+    queryFn: () => api.listContainers(effectiveHostFilter || undefined, { withStats: true }),
     refetchInterval: 10000,
   })
 
@@ -201,7 +219,7 @@ export default function ContainersPage() {
 
   const offlineHostNotice = useMemo(() => {
     const offline = hosts.filter(
-      (h) => (!hostFilter || h.id === hostFilter) && h.status === 'offline',
+      (h) => (!effectiveHostFilter || h.id === effectiveHostFilter) && h.status === 'offline',
     )
     if (offline.length === 0) return null
     const title =
@@ -229,7 +247,7 @@ export default function ContainersPage() {
     }))
     return { title, summary, rows }
   }, [
-    hostFilter,
+    effectiveHostFilter,
     hosts,
     navigate,
     t.home.hostOfflineDefaultReason,
@@ -277,7 +295,15 @@ export default function ContainersPage() {
   }, [hosts, rawTrees])
 
   // 当存在多台设备且处于「全部设备」视图时，独立展示「所属设备」列；单设备或已筛选具体设备时自动收起冗余列
-  const showHostCol = distinctHostCount > 1 && !hostFilter
+  const showHostCol = distinctHostCount > 1 && !effectiveHostFilter
+
+  const origAppByKey = useMemo(() => {
+    const map = new Map<string, AppRuntimeTree>()
+    for (const app of rawTrees) {
+      map.set(app.key, app)
+    }
+    return map
+  }, [rawTrees])
 
   const tableMinWidth = showHostCol ? 1000 : 840
   const gridTemplateColumns = showHostCol
@@ -335,7 +361,7 @@ export default function ContainersPage() {
     for (const app of rawTrees) {
       for (const c of app.containers) {
         all++
-        if (c.state === 'running') running++
+        if (isContainerStoppableState(c.state)) running++
         else stopped++
       }
     }
@@ -366,9 +392,9 @@ export default function ContainersPage() {
       const appHasActiveTag = effectiveTagFilter ? appTags.includes(effectiveTagFilter) : true
 
       const matchedContainers = app.containers.filter((c) => {
-        const isRunning = c.state === 'running'
-        if (stateFilter === 'running' && !isRunning) return false
-        if (stateFilter === 'stopped' && isRunning) return false
+        const isActive = isContainerStoppableState(c.state)
+        if (stateFilter === 'running' && !isActive) return false
+        if (stateFilter === 'stopped' && isActive) return false
         if (effectiveTagFilter && !appHasActiveTag && !c.meta?.tags?.includes(effectiveTagFilter)) {
           return false
         }
@@ -429,7 +455,7 @@ export default function ContainersPage() {
     rawTrees.length === 0 && fastQuery.isPending && statsQuery.isPending
 
   const formatUptime = (c: ContainerRuntimeStat): string => {
-    if (c.state !== 'running') {
+    if (!isContainerStoppableState(c.state)) {
       return t.containers.stateStopped
     }
     if (c.uptime) {
@@ -473,7 +499,7 @@ export default function ContainersPage() {
   }
 
   const formatProjectUptime = (app: AppRuntimeTree): string => {
-    const runningList = app.containers.filter((c) => c.state === 'running')
+    const runningList = app.containers.filter((c) => isContainerStoppableState(c.state))
     if (runningList.length === 0) return t.containers.stateStopped
     const withStarted = runningList.filter((c) => c.startedAt && c.startedAt > 0)
     if (withStarted.length > 0) {
@@ -829,6 +855,16 @@ export default function ContainersPage() {
     )
   }
 
+  const isAppOrSlotBusy = (slotPrefix: string, appKey: string): boolean => {
+    if (actingSlots[slotPrefix]) return true
+    if (actingSlots[`proj::${appKey}`] || actingSlots[`single::${appKey}`]) return true
+    if (slotPrefix === `proj::${appKey}`) {
+      const childPrefix = `child::${appKey}::`
+      return Object.keys(actingSlots).some((k) => k.startsWith(childPrefix))
+    }
+    return false
+  }
+
   const executeLifecycle = async (
     slotPrefix: string,
     action: LifecycleAction,
@@ -837,8 +873,8 @@ export default function ContainersPage() {
     isProjectTarget: boolean,
     container?: ContainerRuntimeStat,
   ) => {
-    const slot = `${slotPrefix}::${action}`
-    setActingSlot(slot)
+    if (isAppOrSlotBusy(slotPrefix, appKey)) return
+    setActingSlots((prev) => ({ ...prev, [slotPrefix]: action }))
     try {
       await api.controlAppLifecycle({
         appKey,
@@ -864,7 +900,11 @@ export default function ContainersPage() {
     } catch (e) {
       showApiError(e)
     } finally {
-      setActingSlot('')
+      setActingSlots((prev) => {
+        const copy = { ...prev }
+        delete copy[slotPrefix]
+        return copy
+      })
     }
   }
 
@@ -876,7 +916,8 @@ export default function ContainersPage() {
     running: boolean,
     container?: ContainerRuntimeStat,
   ) => {
-    const targetBusy = actingSlot.startsWith(`${slotPrefix}::`)
+    const activeAction = actingSlots[slotPrefix]
+    const targetBusy = isAppOrSlotBusy(slotPrefix, appKey)
     if (!running) {
       const tip = isProjectTarget ? t.lifecycle.startProject : t.lifecycle.startContainer
       const confirmText = (
@@ -908,8 +949,8 @@ export default function ContainersPage() {
                 type="text"
                 size="small"
                 aria-label={tip}
-                loading={actingSlot === `${slotPrefix}::start`}
-                disabled={targetBusy && actingSlot !== `${slotPrefix}::start`}
+                loading={activeAction === 'start'}
+                disabled={targetBusy && activeAction !== 'start'}
                 icon={<CaretRightOutlined />}
                 onClick={(e) => e.stopPropagation()}
                 style={{ color: token.colorSuccess }}
@@ -955,8 +996,8 @@ export default function ContainersPage() {
               type="text"
               size="small"
               aria-label={restartTip}
-              loading={actingSlot === `${slotPrefix}::restart`}
-              disabled={targetBusy && actingSlot !== `${slotPrefix}::restart`}
+              loading={activeAction === 'restart'}
+              disabled={targetBusy && activeAction !== 'restart'}
               icon={<ReloadOutlined />}
               onClick={(e) => e.stopPropagation()}
               style={{ color: token.colorTextSecondary }}
@@ -989,8 +1030,8 @@ export default function ContainersPage() {
               type="text"
               size="small"
               aria-label={stopTip}
-              loading={actingSlot === `${slotPrefix}::stop`}
-              disabled={targetBusy && actingSlot !== `${slotPrefix}::stop`}
+              loading={activeAction === 'stop'}
+              disabled={targetBusy && activeAction !== 'stop'}
               icon={<PoweroffOutlined />}
               onClick={(e) => e.stopPropagation()}
               style={{ color: token.colorWarning }}
@@ -1045,7 +1086,7 @@ export default function ContainersPage() {
           <Button
             type="primary"
             icon={<PlusOutlined />}
-            onClick={() => openCreateModal(hostFilter || undefined)}
+            onClick={() => openCreateModal(effectiveHostFilter || undefined)}
           >
             {t.containers.createBtn}
           </Button>
@@ -1057,7 +1098,7 @@ export default function ContainersPage() {
         <Space wrap size={12}>
           {hosts.length > 1 && (
             <Segmented
-              value={hostFilter}
+              value={effectiveHostFilter}
               onChange={(v) => setHostFilter(String(v))}
               options={[
                 { label: t.containers.allHosts, value: '' },
@@ -1131,7 +1172,8 @@ export default function ContainersPage() {
       ) : isMobile ? (
         <Flex vertical gap={10}>
           {filteredTrees.map((app) => {
-            const totalProjectCount = app.totalCount || app.containers.length
+            const origApp = origAppByKey.get(app.key) ?? app
+            const totalProjectCount = origApp.totalCount || origApp.containers.length
             const isProject = totalProjectCount > 1
             const isNarrowedByFilter =
               isProject &&
@@ -1147,11 +1189,13 @@ export default function ContainersPage() {
             const appAlias = (app.meta?.alias || '').trim()
             const appTitle = appAlias || app.name
             const hasAppAlias = Boolean(appAlias && appAlias !== app.name)
-            const appUrl = resolveTreeAccessUrl(app)
+            const appUrl = resolveTreeAccessUrl(origApp)
 
             if (!isProject && app.containers.length === 1) {
               const c = app.containers[0]
               const isRunning = c.state === 'running'
+              const isStoppable = isContainerStoppableState(c.state)
+              const isSingleProject = app.source === 'compose' || app.source === 'dsm_project'
               const canDelete = app.source !== 'vendor_managed'
               return (
                 <Card key={app.key} size="small" styles={{ body: { padding: 12 } }}>
@@ -1213,9 +1257,9 @@ export default function ContainersPage() {
                           `single::${app.key}`,
                           app.key,
                           appTitle,
-                          false,
-                          isRunning,
-                          c,
+                          isSingleProject,
+                          isStoppable,
+                          isSingleProject ? undefined : c,
                         )}
                       {renderOpenIconBtn(appUrl)}
                       {canDelete && renderEditConfigBtn(app)}
@@ -1310,7 +1354,8 @@ export default function ContainersPage() {
                           app.key,
                           appTitle,
                           true,
-                          app.runningCount > 0,
+                          app.runningCount > 0 ||
+                            origApp.containers.some((c) => isContainerStoppableState(c.state)),
                         )}
                       {renderOpenIconBtn(appUrl)}
                       {canDeleteProject && renderEditConfigBtn(app)}
@@ -1362,7 +1407,7 @@ export default function ContainersPage() {
                     />
                     {renderProjectUnhealthyTag(app.key)}
                     {showHostCol && <span style={{ whiteSpace: 'nowrap' }}>· {app.hostName}</span>}
-                    <span style={{ whiteSpace: 'nowrap' }}>· {formatProjectUptime(app)}</span>
+                    <span style={{ whiteSpace: 'nowrap' }}>· {formatProjectUptime(origApp)}</span>
                     {app.runningCount > 0 && (
                       <span style={{ whiteSpace: 'nowrap', fontFamily: token.fontFamilyCode }}>
                         · {statsReady ? `${app.cpuPercent.toFixed(1)}% / ${formatMem(app.memUsage)}` : t.containers.statsLoading}
@@ -1376,9 +1421,11 @@ export default function ContainersPage() {
                     {app.containers.map((c, idx) => {
                       const isLastChild = idx === app.containers.length - 1
                       const isRunning = c.state === 'running'
+                      const isStoppable = isContainerStoppableState(c.state)
                       const cAlias = (c.meta?.alias || '').trim()
                       const cTitle = cAlias || c.name
-                      const cUrl = resolveTreeChildContainerUrl(app, c)
+                      const hasCAlias = Boolean(cAlias && cAlias !== c.name)
+                      const cUrl = resolveTreeChildContainerUrl(origApp, c)
                       const cMetaKey = c.metaKey || `${app.key}/ctr/${c.name}`
                       return (
                         <div
@@ -1420,12 +1467,33 @@ export default function ContainersPage() {
                                   app.key,
                                   cTitle,
                                   false,
-                                  isRunning,
+                                  isStoppable,
                                   c,
                                 )}
                               {renderOpenIconBtn(cUrl)}
                             </Space>
                           </Flex>
+                          {(hasCAlias || (c.meta?.tags?.length ?? 0) > 0) && (
+                            <Flex
+                              wrap="wrap"
+                              align="center"
+                              gap={6}
+                              style={{ marginTop: 3, paddingLeft: 22 }}
+                            >
+                              {hasCAlias && (
+                                <Typography.Text
+                                  type="secondary"
+                                  style={{
+                                    fontSize: token.fontSizeSM,
+                                    fontFamily: token.fontFamilyCode,
+                                  }}
+                                >
+                                  {c.name}
+                                </Typography.Text>
+                              )}
+                              {renderUserTags(c.meta?.tags)}
+                            </Flex>
+                          )}
                           <Flex
                             wrap="wrap"
                             align="center"
@@ -1499,7 +1567,8 @@ export default function ContainersPage() {
 
               {/* 树状双行列表 */}
               {filteredTrees.map((app, appIdx) => {
-                const totalProjectCount = app.totalCount || app.containers.length
+                const origApp = origAppByKey.get(app.key) ?? app
+                const totalProjectCount = origApp.totalCount || origApp.containers.length
                 const isProject = totalProjectCount > 1
                 const isNarrowedByFilter =
                   isProject &&
@@ -1516,12 +1585,14 @@ export default function ContainersPage() {
                 const appAlias = (app.meta?.alias || '').trim()
                 const appTitle = appAlias || app.name
                 const hasAppAlias = Boolean(appAlias && appAlias !== app.name)
-                const appUrl = resolveTreeAccessUrl(app)
+                const appUrl = resolveTreeAccessUrl(origApp)
 
                 // 单容器项目行（标准双行：左侧 38px 真实图标撑满两行 + 双行名称标签 + 双行 CPU/内存）
                 if (!isProject && app.containers.length === 1) {
                   const c = app.containers[0]
                   const isRunning = c.state === 'running'
+                  const isStoppable = isContainerStoppableState(c.state)
+                  const isSingleProject = app.source === 'compose' || app.source === 'dsm_project'
                   const canDelete = app.source !== 'vendor_managed'
                   return (
                     <div
@@ -1638,9 +1709,9 @@ export default function ContainersPage() {
                               `single::${app.key}`,
                               app.key,
                               appTitle,
-                              false,
-                              isRunning,
-                              c,
+                              isSingleProject,
+                              isStoppable,
+                              isSingleProject ? undefined : c,
                             )}
                             <Space size={2}>
                               {renderOpenIconBtn(appUrl)}
@@ -1792,7 +1863,7 @@ export default function ContainersPage() {
                       </div>
                       <div style={{ minWidth: 0, whiteSpace: 'nowrap' }}>
                         <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
-                          {formatProjectUptime(app)}
+                          {formatProjectUptime(origApp)}
                         </Typography.Text>
                       </div>
                       <div style={{ minWidth: 0 }}>
@@ -1874,7 +1945,8 @@ export default function ContainersPage() {
                               app.key,
                               appTitle,
                               true,
-                              app.runningCount > 0,
+                              app.runningCount > 0 ||
+                                origApp.containers.some((c) => isContainerStoppableState(c.state)),
                             )}
                             <Space size={2}>
                               {renderOpenIconBtn(appUrl)}
@@ -1900,10 +1972,11 @@ export default function ContainersPage() {
                       app.containers.map((c, idx) => {
                         const isLastChild = idx === app.containers.length - 1
                         const isRunning = c.state === 'running'
+                        const isStoppable = isContainerStoppableState(c.state)
                         const cAlias = (c.meta?.alias || '').trim()
                         const cTitle = cAlias || c.name
                         const hasCAlias = Boolean(cAlias && cAlias !== c.name)
-                        const cUrl = resolveTreeChildContainerUrl(app, c)
+                        const cUrl = resolveTreeChildContainerUrl(origApp, c)
                         const cMetaKey = c.metaKey || `${app.key}/ctr/${c.name}`
                         const hasSubLine =
                           hasCAlias ||
@@ -2025,7 +2098,7 @@ export default function ContainersPage() {
                                     app.key,
                                     cTitle,
                                     false,
-                                    isRunning,
+                                    isStoppable,
                                     c,
                                   )}
                                   <Space size={2}>{renderOpenIconBtn(cUrl)}</Space>
@@ -2036,7 +2109,7 @@ export default function ContainersPage() {
                                   app.key,
                                   cTitle,
                                   false,
-                                  isRunning,
+                                  isStoppable,
                                   c,
                                 )
                               )}

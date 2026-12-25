@@ -895,13 +895,14 @@ func TestFlushPendingNotifications_SeparatesQuietHoursFromBackoffAndResetsOnTarg
 		INSERT INTO finding(service_key, kind, category, reason, current_version, target_version, target_ref, target_digest, checked_at, notified_at)
 		VALUES ('h1/standalone/nginx/main', 'version_update', 'normal', '', '1.26.0', '1.27.0', 'nginx:1.27.0', 'sha256:22', ?, NULL)`, now)
 
-	// 1. 免打扰时段暂缓：不发起 HTTP 请求，且不计入失败退避
+	// 1. 免打扰时段暂缓：不发起 HTTP 请求，且不计入失败退避（动态包裹当前分钟，避免 23:59 边界偶发抖动）
+	wallNow := time.Now()
 	_ = chk.ntf.SaveConfig(ctx, notify.Config{
 		Locale:          "zh-CN",
 		Channel:         "webhook",
 		WebhookURL:      whSrv.URL,
-		QuietHoursStart: "00:00",
-		QuietHoursEnd:   "23:59",
+		QuietHoursStart: wallNow.Add(-1 * time.Hour).Format("15:04"),
+		QuietHoursEnd:   wallNow.Add(1 * time.Hour).Format("15:04"),
 	})
 	chk.FlushPendingNotifications(ctx)
 	if hits.Load() != 0 {

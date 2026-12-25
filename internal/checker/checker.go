@@ -27,6 +27,7 @@ type Progress struct {
 	Running              bool     `json:"running"`
 	RunID                int64    `json:"runId,omitempty"`
 	Phase                string   `json:"phase,omitempty"` // idle | discovering | checking | done
+	HostID               string   `json:"hostId,omitempty"`
 	HostName             string   `json:"hostName,omitempty"`
 	CurrentServiceKey    string   `json:"currentServiceKey,omitempty"`
 	CurrentAppName       string   `json:"currentAppName,omitempty"`
@@ -250,6 +251,7 @@ func (s *Service) Trigger(trigger, hostID string, bypassCache bool) Progress {
 	s.progress = Progress{
 		Running:   true,
 		Phase:     "discovering",
+		HostID:    hostID,
 		StartedAt: now,
 	}
 	p := s.progress
@@ -372,6 +374,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 			Running:   true,
 			RunID:     runID,
 			Phase:     "discovering",
+			HostID:    hostIDFilter,
 			HostName:  h.Name,
 			StartedAt: started,
 		})
@@ -383,6 +386,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 			Running:   true,
 			RunID:     runID,
 			Phase:     "discovering",
+			HostID:    hostIDFilter,
 			HostName:  targetHosts[0].Name,
 			StartedAt: started,
 		})
@@ -451,6 +455,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 		Running:              true,
 		RunID:                runID,
 		Phase:                "checking",
+		HostID:               hostIDFilter,
 		CompletedServiceKeys: doneKeys,
 		Completed:            0,
 		Total:                total,
@@ -556,6 +561,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 					Running:              true,
 					RunID:                runID,
 					Phase:                "checking",
+					HostID:               hostIDFilter,
 					HostName:             task.svc.HostName,
 					CurrentServiceKey:    task.svc.Key,
 					CurrentAppName:       task.svc.AppName,
@@ -773,6 +779,7 @@ func (s *Service) finishRunWithProgress(doneProg *Progress) {
 	s.progress = Progress{
 		Running:   true,
 		Phase:     "discovering",
+		HostID:    next.hostID,
 		StartedAt: s.now().Unix(),
 	}
 	snap := s.progress

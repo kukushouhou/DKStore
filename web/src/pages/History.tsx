@@ -46,6 +46,7 @@ export default function HistoryPage() {
   const { locale, t } = useI18n()
   const { token } = theme.useToken()
   const qc = useQueryClient()
+  const [modal, modalContextHolder] = Modal.useModal()
   const [tab, setTab] = useState<'updates' | 'scans'>('updates')
   const [verifyingId, setVerifyingId] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
@@ -79,7 +80,7 @@ export default function HistoryPage() {
     })
     const liveExtras: UpdateJobItem[] = []
     for (const live of Object.values(updateQueueJobs)) {
-      if (!seen.has(live.id) && (live.status === 'queued' || live.status === 'running')) {
+      if (!seen.has(live.id)) {
         liveExtras.push(live)
       }
     }
@@ -185,7 +186,7 @@ export default function HistoryPage() {
       const res = await api.verifyRollback(job.id)
       qc.invalidateQueries({ queryKey: ['updates'] })
       if (!res.eligible) {
-        Modal.warning({
+        modal.warning({
           title: t.history.rollbackUnavailable,
           content: res.reasonText || job.rollbackReasonText || t.history.rollbackUnavailable,
         })
@@ -283,6 +284,7 @@ export default function HistoryPage() {
 
   return (
     <Space orientation="vertical" size="large" style={{ width: '100%' }}>
+      {modalContextHolder}
       <Flex justify="space-between" align="center" wrap gap={12}>
         <Typography.Title level={3} style={{ margin: 0 }}>
           {t.history.title}
@@ -521,9 +523,11 @@ export default function HistoryPage() {
                           <Space orientation="vertical" size="small" style={{ width: '100%' }}>
                             <Descriptions column={1} size="small">
                               <Descriptions.Item label={t.history.imageAddrLabel}>
-                                {!job.targetImageRef || job.oldImageRef === job.targetImageRef ? (
+                                {!job.oldImageRef ||
+                                !job.targetImageRef ||
+                                job.oldImageRef === job.targetImageRef ? (
                                   <Typography.Text code>
-                                    {job.oldImageRef || job.targetImageRef}
+                                    {job.targetImageRef || job.oldImageRef}
                                   </Typography.Text>
                                 ) : (
                                   <>
@@ -543,13 +547,13 @@ export default function HistoryPage() {
                                   </Typography.Text>
                                 </Descriptions.Item>
                               )}
-                              {job.targetRepoDigest && (
+                              {(job.targetRepoDigest || job.newRepoDigest) && (
                                 <Descriptions.Item label={t.history.targetDigestLabel}>
                                   <Typography.Text
                                     code
                                     style={{ fontSize: token.fontSizeSM, wordBreak: 'break-all' }}
                                   >
-                                    {job.targetRepoDigest}
+                                    {job.targetRepoDigest || job.newRepoDigest}
                                   </Typography.Text>
                                 </Descriptions.Item>
                               )}
@@ -606,6 +610,10 @@ export default function HistoryPage() {
                       {new Date(r.startedAt * 1000).toLocaleString(locale)}
                     </Typography.Text>
                     <Tag>{triggerLabel(r.trigger)}</Tag>
+                    {r.status === 'running' && (
+                      <Tag color="processing">{t.history.statusRunning}</Tag>
+                    )}
+                    {r.status === 'failed' && <Tag color="error">{t.history.statusFailed}</Tag>}
                     <Typography.Text type="secondary" style={{ fontSize: token.fontSizeSM }}>
                       {t.history.summary
                         .replace('{total}', String(r.summary?.total ?? 0))

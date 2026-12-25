@@ -451,6 +451,7 @@ export interface CheckProgress {
   running: boolean
   runId?: number
   phase?: 'idle' | 'discovering' | 'checking' | 'done'
+  hostId?: string
   hostName?: string
   currentServiceKey?: string
   currentAppName?: string
