@@ -253,7 +253,8 @@ func Evaluate(in Input) Output {
 		out.Links = resolveLinks(ruleSet, in.Ref, dbRule, in.Labels, "")
 		out.CurrentVersion = shortDigest(in.Ref.Digest)
 		if in.RemoteManifest != nil && in.Ref.Tag != "" &&
-			in.RemoteManifest.RepoDigest != "" && in.RemoteManifest.RepoDigest != in.Ref.Digest {
+			in.RemoteManifest.RepoDigest != "" && in.RemoteManifest.RepoDigest != in.Ref.Digest &&
+			(in.RemoteManifest.PlatformDigest == "" || in.RemoteManifest.PlatformDigest != in.Ref.Digest) {
 			out.Kind = KindDigestUpdate
 			out.Category = CategoryCaution
 			out.Reason = "pinned_digest"
@@ -493,10 +494,76 @@ func Evaluate(in Input) Output {
 			return out
 		}
 		if digestChanged {
+			remoteBest, remoteResolvedTag := resolveRemoteBest()
+			lockedPref := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(in.LockedPrefix), "v"), "V")
+			scopePrefix := ""
+			if curTag.Scheme != version.SchemeUnknown && (curTag.Precision == 1 || curTag.Precision == 2) {
+				scopePrefix = curTag.CoreVersion()
+			}
+			remoteSuppressed := false
+			if remoteBest != "" {
+				if !strings.EqualFold(remoteBest, curDisplay) && isCandIgnored(remoteBest) {
+					remoteSuppressed = true
+				} else if lockedPref != "" {
+					if pRem := version.ParseTag(remoteBest); pRem.Scheme != version.SchemeUnknown && !version.MatchesPrefix(pRem, lockedPref) {
+						remoteSuppressed = true
+					}
+				}
+			}
+			if remoteSuppressed {
+				if out.CurrentResolvedTag != "" {
+					pBase := version.ParseTag(out.CurrentResolvedTag)
+					if pBase.Scheme != version.SchemeUnknown {
+						var bestCand *version.ParsedTag
+						var bestEntry *registry.TagDigestEntry
+						for i := range in.CandidateTags {
+							rn := in.CandidateTags[i].Name
+							if isCandIgnored(rn) {
+								continue
+							}
+							cand := version.ParseTag(rn)
+							if !version.CompatibleCandidate(pBase, cand) || !version.SameSeries(pBase, cand, seriesMode) {
+								continue
+							}
+							if scopePrefix != "" && !version.MatchesPrefix(cand, scopePrefix) {
+								continue
+							}
+							if lockedPref != "" && !version.MatchesPrefix(cand, lockedPref) {
+								continue
+							}
+							if version.Compare(cand, pBase) <= 0 {
+								continue
+							}
+							if bestCand == nil || version.Compare(cand, *bestCand) > 0 {
+								cCopy := cand
+								bestCand = &cCopy
+								bestEntry = &in.CandidateTags[i]
+							}
+						}
+						if bestCand != nil {
+							out.Kind = KindVersionUpdate
+							out.Category = CategoryCaution
+							out.Reason = dbReason
+							out.TargetVersion = bestCand.Raw
+							out.TargetResolvedTag = bestCand.Raw
+							out.TargetRef = in.Ref.WithTag(bestCand.Raw)
+							if bestEntry != nil {
+								out.TargetDigest = bestEntry.RepoDigest
+							}
+							out.TargetTags = []string{bestCand.Raw}
+							out.ReasonText = i18n.FormatReasonWithRole(lang, out.Reason, out.DatabaseName, out.RoleKind, out.CurrentVersion, out.TargetVersion)
+							out.Links = resolveLinks(ruleSet, in.Ref, dbRule, in.Labels, out.TargetVersion)
+							return out
+						}
+					}
+				}
+				out.Links = resolveLinks(ruleSet, in.Ref, dbRule, in.Labels, "")
+				return out
+			}
+
 			out.Kind = KindDigestUpdate
 			out.Category = CategoryCaution
 			out.Reason = dbReason
-			remoteBest, remoteResolvedTag := resolveRemoteBest()
 			applyDigestVersions(remoteBest, remoteResolvedTag)
 			out.TargetRef = in.Ref.WithTag(in.Ref.Tag)
 			out.TargetDigest = firstNonEmpty(remoteRepoDigest, remoteConfigDigest)
@@ -558,6 +625,10 @@ func Evaluate(in Input) Output {
 			}
 		}
 		if remoteSuppressed {
+			scopePrefix := ""
+			if curTag.Scheme != version.SchemeUnknown && (curTag.Precision == 1 || curTag.Precision == 2) {
+				scopePrefix = curTag.CoreVersion()
+			}
 			if out.CurrentResolvedTag != "" {
 				pBase := version.ParseTag(out.CurrentResolvedTag)
 				if pBase.Scheme != version.SchemeUnknown {
@@ -570,6 +641,9 @@ func Evaluate(in Input) Output {
 						}
 						cand := version.ParseTag(rn)
 						if !version.CompatibleCandidate(pBase, cand) {
+							continue
+						}
+						if scopePrefix != "" && !version.MatchesPrefix(cand, scopePrefix) {
 							continue
 						}
 						if lockedPref != "" && !version.MatchesPrefix(cand, lockedPref) {

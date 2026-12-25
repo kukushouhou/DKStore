@@ -1264,7 +1264,7 @@ export default function AppCard({
                     {t.queue.retryBtn}
                   </Button>
                 )}
-                {!isIgnored &&
+                {effPolicyMode !== 'forever' &&
                   primaryService?.kind === 'check_failed' &&
                   primaryService.errorKind === 'not_found' && (
                     <Button

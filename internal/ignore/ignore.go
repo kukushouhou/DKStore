@@ -343,11 +343,11 @@ func (s *Service) AddIgnoredVersion(ctx context.Context, serviceKeys []string, t
 		}
 
 		nextTags := append([]string(nil), prev.IgnoredTags...)
+		nextDigest := prev.TargetDigest
 		if tTag != "" {
 			nextTags = append(nextTags, tTag)
-		}
-		nextDigest := prev.TargetDigest
-		if tDigest != "" {
+			// 按具体版本标签忽略时不同时写入 TargetDigest，避免取消忽略该标签后旧摘要残留继续屏蔽更新
+		} else if tDigest != "" {
 			nextDigest = tDigest
 		}
 		nextNote := prev.Note
@@ -381,12 +381,20 @@ func (s *Service) RemoveIgnoredVersion(ctx context.Context, serviceKey, tag stri
 		return nil
 	}
 	var kept []string
+	removed := false
 	for _, it := range prev.IgnoredTags {
-		if !SameVersionTag(it, tag) {
-			kept = append(kept, it)
+		if SameVersionTag(it, tag) {
+			removed = true
+			continue
 		}
+		kept = append(kept, it)
 	}
-	if err := saveOrDeleteRuleTx(ctx, tx, sk, prev.PolicyMode(), prev.Prefix, prev.TargetDigest, kept, prev.Note, now); err != nil {
+	nextDigest := prev.TargetDigest
+	if removed && len(kept) == 0 {
+		// 同步清理旧版残留的并发 target_digest，避免取消最后一个已忽略标签后仍被旧摘要屏蔽
+		nextDigest = ""
+	}
+	if err := saveOrDeleteRuleTx(ctx, tx, sk, prev.PolicyMode(), prev.Prefix, nextDigest, kept, prev.Note, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -615,6 +623,20 @@ func cleanAndNormalizeCore(s string) (string, bool) {
 	}
 	if idx := strings.IndexAny(s, "-+_"); idx >= 0 {
 		s = s[:idx]
+	}
+	// 兼容 LinuxServer 等镜像的 .ls123 构建号后缀（如 1.2.3.ls45 -> 1.2.3）
+	if lsIdx := strings.Index(strings.ToLower(s), ".ls"); lsIdx > 0 {
+		rest := s[lsIdx+3:]
+		allDigits := len(rest) > 0
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			s = s[:lsIdx]
+		}
 	}
 	return normalizeNumericPrefix(s)
 }

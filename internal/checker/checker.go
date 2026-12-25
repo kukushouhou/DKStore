@@ -604,6 +604,11 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 		return
 	}
 
+	// 重新拉取最新忽略规则快照，避免检查耗时期间用户修改忽略策略被旧快照覆盖
+	if freshRules, rErr := s.ign.ListAll(ctx); rErr == nil {
+		ignoreRules = freshRules
+	}
+
 	var (
 		newNotifyItems      []i18n.NotifyItem
 		notifiedServiceKeys []string
@@ -636,6 +641,7 @@ func (s *Service) runCheck(ctx context.Context, trigger, hostIDFilter string, by
 					TargetVersion:  out.TargetVersion,
 					Reason:         out.Reason,
 					DatabaseName:   out.DatabaseName,
+					RoleKind:       out.RoleKind,
 				})
 				notifiedServiceKeys = append(notifiedServiceKeys, svc.Key)
 				notifiedFPs = append(notifiedFPs, notifyTargetFingerprint(string(out.Kind), out.TargetVersion, out.TargetDigest))

@@ -378,6 +378,7 @@ type NotifyItem struct {
 	TargetVersion  string
 	Reason         string
 	DatabaseName   string
+	RoleKind       string
 }
 
 // FormatNotification 生成中英双语的更新提醒推送标题与正文（实施文档 §8.2 / §10.4）。
@@ -416,7 +417,7 @@ func FormatNotification(lang Lang, items []NotifyItem) (title, body string) {
 					cur = "current"
 				}
 				tgt := FormatTargetVersion(EnUS, it.TargetVersion)
-				warn := FormatReason(EnUS, it.Reason, it.DatabaseName, cur, tgt)
+				warn := FormatReasonWithRole(EnUS, it.Reason, it.DatabaseName, it.RoleKind, cur, tgt)
 				sb.WriteString(fmt.Sprintf("⚠ %s (%s): %s → %s\n  %s\n", formatAppSvc(it), it.HostName, cur, tgt, warn))
 			}
 		}
@@ -447,7 +448,7 @@ func FormatNotification(lang Lang, items []NotifyItem) (title, body string) {
 				cur = "当前版本"
 			}
 			tgt := FormatTargetVersion(ZhCN, it.TargetVersion)
-			warn := FormatReason(ZhCN, it.Reason, it.DatabaseName, cur, tgt)
+			warn := FormatReasonWithRole(ZhCN, it.Reason, it.DatabaseName, it.RoleKind, cur, tgt)
 			sb.WriteString(fmt.Sprintf("⚠ %s（%s）：%s → %s\n  %s\n", formatAppSvc(it), it.HostName, cur, tgt, warn))
 		}
 	}

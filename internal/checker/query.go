@@ -75,16 +75,22 @@ func (s *Service) saveFinding(
 	)
 
 	isUpdate := out.Kind == classify.KindDigestUpdate || out.Kind == classify.KindVersionUpdate
-	targetChanged := err != nil || prevKind != string(out.Kind) ||
-		prevTargetDigest != out.TargetDigest || prevTargetVer != out.TargetVersion
+	sameTargetAsPrev := err == nil && prevTargetDigest == out.TargetDigest && prevTargetVer == out.TargetVersion
+	targetChanged := err != nil || prevKind != string(out.Kind) || !sameTargetAsPrev
 
-	// 审计 M13：短暂网络抖动（check_failed）不应抹掉已有更新的 notified_at 或写入假 resolved；
-	// 从 check_failed 恢复时，若之前已通知过则保留 notified_at 避免重复推送。
+	// 审计 M13：短暂网络抖动（check_failed）保留旧目标版本/摘要与 notified_at，不写入假 resolved；
+	// 从 check_failed 恢复时，仅当目标版本与摘要与故障前一致才沿用 notified_at，若期间出现新版本则重新触发通知。
+	storedTargetVer := out.TargetVersion
+	storedTargetDigest := out.TargetDigest
 	if out.Kind == classify.KindCheckFailed && err == nil {
 		if firstSeen == 0 {
 			firstSeen = now
 		}
-	} else if prevKind == string(classify.KindCheckFailed) && isUpdate && notifiedAt.Valid {
+		if prevTargetVer != "" || prevTargetDigest != "" {
+			storedTargetVer = prevTargetVer
+			storedTargetDigest = prevTargetDigest
+		}
+	} else if prevKind == string(classify.KindCheckFailed) && isUpdate && notifiedAt.Valid && sameTargetAsPrev {
 		if firstSeen == 0 {
 			firstSeen = now
 		}
@@ -134,15 +140,15 @@ func (s *Service) saveFinding(
 			notified_at=excluded.notified_at`,
 		svc.Key, string(out.Kind), string(out.Category), reasonStored,
 		out.CurrentVersion, out.CurrentResolvedTag,
-		out.TargetVersion, out.TargetResolvedTag,
-		out.TargetRef, out.TargetDigest,
+		storedTargetVer, out.TargetResolvedTag,
+		out.TargetRef, storedTargetDigest,
 		string(targetTagsJSON), out.Hint, errKind, errMsg, string(linksJSON),
 		firstSeen, now, notifiedAt,
 	)
 
-	// 若状态发生变化，记录到 finding_history（排除 check_failed 造成的假 resolved 与已通知过的恢复）
+	// 若状态发生变化，记录到 finding_history（排除 check_failed 造成的假 resolved 与同目标恢复）
 	if runID > 0 && targetChanged && out.Kind != classify.KindCheckFailed &&
-		!(prevKind == string(classify.KindCheckFailed) && notifiedAt.Valid) &&
+		!(prevKind == string(classify.KindCheckFailed) && notifiedAt.Valid && sameTargetAsPrev) &&
 		(isUpdate || prevKind == string(classify.KindDigestUpdate) || prevKind == string(classify.KindVersionUpdate)) {
 		change := "appeared"
 		if !isUpdate {
@@ -307,23 +313,15 @@ func fallbackCurrentVersion(imageRef string, curTags []string, labelsJSON string
 	return imageRef
 }
 
-func fallbackCurrentResolvedTag(imageRef string, curTags []string, labelsJSON string) string {
-	var labels map[string]string
-	if labelsJSON != "" {
-		_ = json.Unmarshal([]byte(labelsJSON), &labels)
-	}
-	labelVer := classify.ExtractVersionLabel(labels)
+func fallbackCurrentResolvedTag(imageRef string, curTags []string, _ string) string {
 	pr, err := version.ParseImageRef(imageRef)
 	if err == nil {
 		if best := version.SelectBestDisplayTag(pr.Tag, curTags); best != "" && version.ParseTag(best).Scheme != version.SchemeUnknown {
 			return best
 		}
-	}
-	if labelVer != "" && version.ParseTag(labelVer).Scheme != version.SchemeUnknown {
-		return labelVer
-	}
-	if err == nil && pr.Tag != "" && version.ParseTag(pr.Tag).Scheme != version.SchemeUnknown {
-		return pr.Tag
+		if pr.Tag != "" && version.ParseTag(pr.Tag).Scheme != version.SchemeUnknown {
+			return pr.Tag
+		}
 	}
 	return ""
 }
@@ -514,9 +512,6 @@ func evaluateServiceIgnoreState(rule ignore.Rule, hasRule bool, fKind, curVer, t
 			}
 			return true, ignore.ModeThisVersion, "", tTag, ignoredCount
 		}
-		if rule.TargetTag == "" && rule.TargetDigest != "" {
-			return true, ignore.ModeThisVersion, "", "", 1
-		}
 	}
 	return false, "", "", "", 0
 }
@@ -565,7 +560,7 @@ func (s *Service) resolveComparisonHashes(
 			cfgDig, seen := mfCfgCache[mfKey]
 			if !seen {
 				var blob []byte
-				if s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=?`, mfKey).Scan(&blob) == nil && len(blob) > 0 {
+				if s.st.DB.QueryRowContext(ctx, `SELECT v FROM registry_cache WHERE k=? AND expires_at > ?`, mfKey, time.Now().Unix()).Scan(&blob) == nil && len(blob) > 0 {
 					var mf registry.ManifestResult
 					if json.Unmarshal(blob, &mf) == nil && mf.ConfigDigest != "" {
 						cfgDig = shortHash12(mf.ConfigDigest)
@@ -797,6 +792,13 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 			svcMeta = metaMap[svcMetaKey]
 		}
 
+		rawTargetVer := ""
+		targetDigest := ""
+		if isUpd {
+			rawTargetVer = tgtVer
+			targetDigest = tgtDigest
+		}
+
 		item := ServiceItem{
 			Key:             svcKey,
 			MetaKey:         svcMetaKey,
@@ -819,9 +821,9 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 			ReasonText:      reasonText,
 			CurrentVersion:  curVer,
 			TargetVersion:   displayTarget,
-			RawTargetVer:    tgtVer,
+			RawTargetVer:    rawTargetVer,
 			TargetRef:       tgtRef,
-			TargetDigest:    tgtDigest,
+			TargetDigest:    targetDigest,
 			TargetTags:      tgtTags,
 			Hint:            hintText,
 			ErrorKind:       errKind,
@@ -838,7 +840,7 @@ func (s *Service) Overview(ctx context.Context, hostIDFilter string, lang i18n.L
 		}
 		card.Services = append(card.Services, item)
 
-		if fKind == string(classify.KindCheckFailed) && !isIgnored {
+		if fKind == string(classify.KindCheckFailed) && rule.PolicyMode() != ignore.ModeForever {
 			var failedReg string
 			if pr, pErr := version.ParseImageRef(imageRef); pErr == nil {
 				failedReg = pr.Registry
@@ -1007,6 +1009,13 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 			svcMeta = metaMap[svcMetaKey]
 		}
 
+		rawTargetVer := ""
+		targetDigest := ""
+		if isUpd {
+			rawTargetVer = tgtVer
+			targetDigest = tgtDigest
+		}
+
 		item := ServiceItem{
 			Key:             svcKey,
 			MetaKey:         svcMetaKey,
@@ -1029,9 +1038,9 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 			ReasonText:      reasonText,
 			CurrentVersion:  curVer,
 			TargetVersion:   displayTarget,
-			RawTargetVer:    tgtVer,
+			RawTargetVer:    rawTargetVer,
 			TargetRef:       tgtRef,
-			TargetDigest:    tgtDigest,
+			TargetDigest:    targetDigest,
 			TargetTags:      tgtTags,
 			Hint:            hintText,
 			ErrorKind:       errKind,
@@ -1082,6 +1091,13 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 		card.DatabaseName = c0.DatabaseName
 		card.RoleKind = c0.RoleKind
 		card.Links = c0.Links
+		card.Ignored = c0.Ignored
+		card.IgnoreMode = c0.IgnoreMode
+		card.IgnorePrefix = c0.IgnorePrefix
+		card.IgnoreTargetTag = c0.IgnoreTargetTag
+		card.PolicyMode = c0.PolicyMode
+		card.IgnoredTags = c0.IgnoredTags
+		card.IgnoredCount = c0.IgnoredCount
 	case len(normalCards) > 0:
 		n0 := normalCards[0]
 		card.Group = "normal"
@@ -1090,6 +1106,13 @@ func (s *Service) GetApp(ctx context.Context, appKey string, lang i18n.Lang) (*A
 		card.SummaryTarget = n0.SummaryTarget
 		card.ReasonText = n0.ReasonText
 		card.Links = n0.Links
+		card.Ignored = n0.Ignored
+		card.IgnoreMode = n0.IgnoreMode
+		card.IgnorePrefix = n0.IgnorePrefix
+		card.IgnoreTargetTag = n0.IgnoreTargetTag
+		card.PolicyMode = n0.PolicyMode
+		card.IgnoredTags = n0.IgnoredTags
+		card.IgnoredCount = n0.IgnoredCount
 	case len(noUpdateCards) > 0:
 		nc := noUpdateCards[0]
 		if len(noUpdateCards) > 1 {
@@ -1326,10 +1349,16 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 	}
 	now := s.now()
 	activePending := make(map[string]struct{})
+	type sentTarget struct {
+		key       string
+		tgtDigest string
+		tgtVer    string
+	}
 	var (
-		items []i18n.NotifyItem
-		keys  []string
-		fps   []string
+		items       []i18n.NotifyItem
+		keys        []string
+		fps         []string
+		sentTargets []sentTarget
 	)
 	for rows.Next() {
 		var (
@@ -1351,7 +1380,7 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 				continue
 			}
 		}
-		reasonCode, dbName, _, _ := resolveServiceRoleAndLinks(svcName, imageRef, labelsJSON, rawReason, rules.RepoLink{})
+		reasonCode, dbName, roleKind, _ := resolveServiceRoleAndLinks(svcName, imageRef, labelsJSON, rawReason, rules.RepoLink{})
 		normCat, normReason, _ := normalizeStoredFindingRisk(true, cat, reasonCode, dbName, "", curVer, tgtVer)
 		items = append(items, i18n.NotifyItem{
 			HostName:       hostName,
@@ -1362,9 +1391,11 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 			TargetVersion:  tgtVer,
 			Reason:         normReason,
 			DatabaseName:   dbName,
+			RoleKind:       roleKind,
 		})
 		keys = append(keys, sk)
 		fps = append(fps, fp)
+		sentTargets = append(sentTargets, sentTarget{key: sk, tgtDigest: tgtDigest, tgtVer: tgtVer})
 	}
 	rows.Close()
 
@@ -1390,8 +1421,13 @@ func (s *Service) FlushPendingNotifications(ctx context.Context) {
 	s.clearNotifyBackoffLocked(keys)
 	nowUnix := now.Unix()
 	fCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
-	for _, sk := range keys {
-		_, _ = s.st.DB.ExecContext(fCtx, `UPDATE finding SET notified_at=? WHERE service_key=? AND notified_at IS NULL`, nowUnix, sk)
+	for _, st := range sentTargets {
+		_, _ = s.st.DB.ExecContext(fCtx, `
+			UPDATE finding SET notified_at=?
+			WHERE service_key=? AND notified_at IS NULL
+			  AND COALESCE(target_digest,'')=? AND COALESCE(target_version,'')=?`,
+			nowUnix, st.key, st.tgtDigest, st.tgtVer,
+		)
 	}
 	cancel()
 }
@@ -1414,7 +1450,9 @@ func (s *Service) StartScheduler(ctx context.Context) {
 					continue
 				}
 				var lastStart int64
-				_ = s.st.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(started_at),0) FROM check_run`).Scan(&lastStart)
+				if err := s.st.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(started_at),0) FROM check_run`).Scan(&lastStart); err != nil {
+					continue
+				}
 				if time.Since(time.Unix(lastStart, 0)) >= time.Duration(cfg.CheckIntervalHours)*time.Hour {
 					s.Trigger("schedule", "", false)
 				}
