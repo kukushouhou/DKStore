@@ -1039,12 +1039,18 @@ func (c *Client) fetchFullTagsForModal(ctx context.Context, ref version.ParsedRe
 	fullCacheKey := fmt.Sprintf("tags_full:%s/%s", effReg, effRepo)
 	recentCacheKey := fmt.Sprintf("tags:%s/%s", effReg, effRepo)
 
-	readCached := func() ([]TagDigestEntry, bool) {
+	readFullCached := func() ([]TagDigestEntry, bool) {
 		if b, ok := c.getCache(ctx, fullCacheKey); ok {
 			var list []TagDigestEntry
 			if json.Unmarshal(b, &list) == nil && len(list) > 0 {
 				return list, true
 			}
+		}
+		return nil, false
+	}
+	readCached := func() ([]TagDigestEntry, bool) {
+		if list, ok := readFullCached(); ok {
+			return list, true
 		}
 		if b, ok := c.getCache(ctx, recentCacheKey); ok {
 			var list []TagDigestEntry
@@ -1056,7 +1062,7 @@ func (c *Client) fetchFullTagsForModal(ctx context.Context, ref version.ParsedRe
 	}
 
 	if !bypassCache {
-		if cached, ok := readCached(); ok {
+		if cached, ok := readFullCached(); ok {
 			return cloneTagEntries(cached), nil
 		}
 	}
@@ -2784,6 +2790,12 @@ func (c *Client) doRegistryRequest(ctx context.Context, reg, repo, method, targe
 				return t, aErr
 			})
 			newTok, _ := val.(string)
+			if authErr != nil {
+				var re *RegistryError
+				if errors.As(authErr, &re) && re.Kind != ErrAuthRequired {
+					return nil, nil, re
+				}
+			}
 			if authErr == nil && newTok != "" {
 				resp, body, err = send(newTok, nil)
 				if err != nil {
@@ -2854,11 +2866,11 @@ func (c *Client) acquireBearerTokenForTarget(ctx context.Context, targetURL, hea
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", 0, err
+		return "", 0, &RegistryError{Kind: ErrNetwork, Message: err.Error()}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("token status %d", resp.StatusCode)
+		return "", 0, classifyHTTPStatus(u.Host, resp.StatusCode)
 	}
 	var payload struct {
 		Token       string `json:"token"`

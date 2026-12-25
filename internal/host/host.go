@@ -167,6 +167,8 @@ type Registry struct {
 	dsmMu   sync.Mutex
 	dsmPool map[string]*pooledDSMSession
 
+	autoLocalMu sync.Mutex
+
 	rtMu          sync.Mutex
 	rtPool        map[string]*pooledRuntimeAdapter
 	rtInflight    map[string]*dialRuntimeCall
@@ -540,6 +542,9 @@ func (r *Registry) EnsureLocalHost(ctx context.Context) error {
 
 // EnsureLocalHostAdded 与 EnsureLocalHost 相同，若本次新创建了本机设备则返回该主机记录（供上层自动触发首次扫描）。
 func (r *Registry) EnsureLocalHostAdded(ctx context.Context) (*Host, error) {
+	r.autoLocalMu.Lock()
+	defer r.autoLocalMu.Unlock()
+
 	var initialized string
 	_ = r.st.DB.QueryRowContext(ctx, `SELECT v FROM setting WHERE k='auto_local_initialized'`).Scan(&initialized)
 	if initialized == "1" {
@@ -878,7 +883,7 @@ func (r *Registry) synthesizeRuntimeFromInventory(ctx context.Context, h Host) [
 		}
 		cName := svcName
 		svcLabel := svcName
-		if srcStr == string(platform.SourceStandalone) || srcStr == string(platform.SourceVendorManaged) {
+		if srcStr == string(platform.SourceStandalone) || strings.Contains(appKey, "/container/") || svcName == "main" {
 			cName = appName
 			svcLabel = ""
 		}

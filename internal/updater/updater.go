@@ -2460,13 +2460,17 @@ func (s *Service) migrateStandaloneMetaAndIgnoreRules(ctx context.Context, hostI
 		return
 	}
 
-	var newSvcKeys []string
-	rows, qErr := s.st.DB.QueryContext(ctx, `SELECT key FROM service WHERE app_key=? AND gone_at IS NULL ORDER BY name ASC`, newAppKey)
+	type newSvcInfo struct {
+		key  string
+		name string
+	}
+	var newSvcs []newSvcInfo
+	rows, qErr := s.st.DB.QueryContext(ctx, `SELECT key, name FROM service WHERE app_key=? AND gone_at IS NULL ORDER BY name ASC`, newAppKey)
 	if qErr == nil {
 		for rows.Next() {
-			var sk string
-			if rows.Scan(&sk) == nil && sk != "" {
-				newSvcKeys = append(newSvcKeys, sk)
+			var info newSvcInfo
+			if rows.Scan(&info.key, &info.name) == nil && info.key != "" {
+				newSvcs = append(newSvcs, info)
 			}
 		}
 		_ = rows.Close()
@@ -2476,24 +2480,33 @@ func (s *Service) migrateStandaloneMetaAndIgnoreRules(ctx context.Context, hostI
 		INSERT OR IGNORE INTO local_meta(target_key, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at)
 		SELECT ?, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at
 		FROM local_meta WHERE target_key=?`, newAppKey, oldAppKey)
-	_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM local_meta WHERE target_key=?`, oldAppKey)
-
-	if oldServiceKey != "" && oldServiceKey != oldAppKey {
-		if len(newSvcKeys) == 1 {
+	if len(newSvcs) == 1 {
+		newContainerMetaKey := platform.ContainerMetaKey(newAppKey, newSvcs[0].name, newSvcs[0].name)
+		if newContainerMetaKey != "" && newContainerMetaKey != newAppKey {
 			_, _ = s.st.DB.ExecContext(ctx, `
 				INSERT OR IGNORE INTO local_meta(target_key, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at)
 				SELECT ?, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at
-				FROM local_meta WHERE target_key=?`, newSvcKeys[0], oldServiceKey)
+				FROM local_meta WHERE target_key=?`, newContainerMetaKey, oldAppKey)
+			if oldServiceKey != "" && oldServiceKey != oldAppKey {
+				_, _ = s.st.DB.ExecContext(ctx, `
+					INSERT OR IGNORE INTO local_meta(target_key, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at)
+					SELECT ?, host_id, alias, tags_json, access_mode, scheme, fixed_port, custom_url, note, updated_at
+					FROM local_meta WHERE target_key=?`, newContainerMetaKey, oldServiceKey)
+			}
 		}
+	}
+	_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM local_meta WHERE target_key=?`, oldAppKey)
+
+	if oldServiceKey != "" && oldServiceKey != oldAppKey {
 		_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM local_meta WHERE target_key=?`, oldServiceKey)
 	}
 
 	if oldServiceKey != "" {
-		if len(newSvcKeys) == 1 && newSvcKeys[0] != oldServiceKey {
+		if len(newSvcs) == 1 && newSvcs[0].key != oldServiceKey {
 			_, _ = s.st.DB.ExecContext(ctx, `
 				INSERT OR IGNORE INTO ignore_rule(service_key, mode, target_digest, target_tag, note, created_at, prefix, ignored_tags_json)
 				SELECT ?, mode, target_digest, target_tag, note, created_at, prefix, ignored_tags_json
-				FROM ignore_rule WHERE service_key=?`, newSvcKeys[0], oldServiceKey)
+				FROM ignore_rule WHERE service_key=?`, newSvcs[0].key, oldServiceKey)
 		}
 		_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM ignore_rule WHERE service_key=?`, oldServiceKey)
 		_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM finding WHERE service_key=?`, oldServiceKey)
@@ -2683,15 +2696,19 @@ func (s *Service) finalizeSucceededServiceJob(j *Job, tracker *jobProgressTracke
 	}
 	s.recordImageRefTags(fCtx, j.TargetImageRef, []string{j.NewImageID, j.NewRepoDigest, j.TargetRepoDigest}, mergedTargetTags, newResolvedTag)
 
+	imageChanged := 0
+	if j.NewImageID != "" && j.NewImageID != j.OldImageID {
+		imageChanged = 1
+	}
 	targetTagsJSON, _ := json.Marshal(mergedTargetTags)
 	_, _ = s.st.DB.ExecContext(fCtx, `UPDATE app SET gone_at=NULL, updated_at=? WHERE key=?`, finished, j.AppKey)
 	_, _ = s.st.DB.ExecContext(fCtx, `
 		UPDATE service
-		SET image_ref=?, image_id=?, repo_digest=CASE WHEN ?<>'' THEN ? ELSE repo_digest END,
+		SET image_ref=?, image_id=?, repo_digest=CASE WHEN ?<>'' THEN ? WHEN ?=1 THEN '' ELSE repo_digest END,
 		    state=CASE WHEN ?<>'' THEN ? ELSE state END,
 		    current_tags_json=?, gone_at=NULL, updated_at=?
 		WHERE key=?`,
-		j.TargetImageRef, j.NewImageID, j.NewRepoDigest, j.NewRepoDigest,
+		j.TargetImageRef, j.NewImageID, j.NewRepoDigest, j.NewRepoDigest, imageChanged,
 		res.ContainerState, res.ContainerState,
 		string(targetTagsJSON), finished, j.ServiceKey,
 	)
