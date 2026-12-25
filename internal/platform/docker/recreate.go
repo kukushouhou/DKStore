@@ -1012,13 +1012,10 @@ func (a *Adapter) verifyUpdatedService(
 		if restartingNow || !strings.EqualFold(strings.TrimSpace(stateStr), "running") {
 			return nil, i18n.NewEngineError(i18n.MsgDockerNotRunning)
 		}
-		if strings.EqualFold(strings.TrimSpace(healthStr), "unhealthy") {
-			return nil, i18n.NewEngineError(i18n.MsgDockerUnhealthy)
-		}
 	}
 
-	// 若容器配置了 Healthcheck 且处于 starting，最多等待 12 秒观察健康状态（立项文档 §7.2）；等待尊重 ctx 取消（审计 L8）
-	if wasRunning && healthStr == "starting" {
+	// 若容器配置了 Healthcheck 且处于 starting（或启动瞬间短暂 unhealthy），最多等待 12 秒观察健康状态；避免低配 NAS 重型应用首检短暂 unhealthy 直接误触发回滚。
+	if wasRunning && (strings.EqualFold(strings.TrimSpace(healthStr), "starting") || strings.EqualFold(strings.TrimSpace(healthStr), "unhealthy")) {
 		deadline := time.NewTimer(12 * time.Second)
 		defer deadline.Stop()
 		tick := time.NewTicker(1500 * time.Millisecond)

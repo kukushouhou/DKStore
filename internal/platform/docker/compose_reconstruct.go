@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -120,9 +121,7 @@ func (a *Adapter) resolveProjectEnvFileAndContent(ctx context.Context, project *
 		if err == nil {
 			return cand, string(b), nil
 		}
-		if !transport.IsNotExistError(err) {
-			return "", "", err
-		}
+		// NOTE: .env 读取遇权限不足或异常时降级为空继续，避免 root:root 0600 .env 导致无法打开编辑器或反推另存。
 	}
 	if len(candidates) > 0 {
 		return candidates[0], "", nil
@@ -141,16 +140,12 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	var access transport.FileAccessState
 	if composePath != "" {
 		if fsTr, ok := a.tr.(transport.HostFSTransport); ok {
-			st, err := fsTr.ProbeFileAccess(ctx, composePath)
-			if err != nil {
-				return nil, err
+			if st, err := fsTr.ProbeFileAccess(ctx, composePath); err == nil {
+				access = st
 			}
-			access = st
 		} else {
 			if _, err := a.tr.ReadFile(ctx, composePath); err == nil {
 				access = transport.FileAccessState{Exists: true, Readable: true, Writable: true}
-			} else if !transport.IsNotExistError(err) {
-				return nil, err
 			}
 		}
 	}
@@ -1030,7 +1025,11 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		cs := picked[svcName]
 		rawInspect := make(map[string]any)
 		if err := a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &rawInspect); err != nil {
-			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+			if ctx.Err() != nil {
+				return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+			}
+			// NOTE: 多服务项目中单个一次性/异常容器 inspect 失败跳过继续反推其余服务。
+			continue
 		}
 		cfgMap, _ := rawInspect["Config"].(map[string]any)
 		hostCfg, _ := rawInspect["HostConfig"].(map[string]any)
@@ -1127,7 +1126,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 		spec.Restart = extractDockerRestartPolicy(hostCfg)
 		if spec.Restart == "on-failure" && hostCfg != nil {
 			if rp, ok := hostCfg["RestartPolicy"].(map[string]any); ok {
-				if maxRetry, err := strconv.Atoi(strings.TrimSpace(anyToString(rp["MaximumRetryCount"]))); err == nil && maxRetry > 0 {
+				if maxRetry, ok := anyToInt64(rp["MaximumRetryCount"]); ok && maxRetry > 0 {
 					spec.Restart = fmt.Sprintf("on-failure:%d", maxRetry)
 				}
 			}
@@ -1153,7 +1152,7 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 			spec.Privileged, _ = hostCfg["Privileged"].(bool)
 			spec.CapAdd = filterNonDefaultCapAdd(toStringSlice(hostCfg["CapAdd"]))
 			spec.ExtraHosts = toStringSlice(hostCfg["ExtraHosts"])
-			if shm, err := strconv.ParseInt(strings.TrimSpace(anyToString(hostCfg["ShmSize"])), 10, 64); err == nil && shm > 0 && shm != 67108864 {
+			if shm, ok := anyToInt64(hostCfg["ShmSize"]); ok && shm > 0 && shm != 67108864 {
 				spec.ShmSize = shm
 			}
 			if tmpfsMap, ok := hostCfg["Tmpfs"].(map[string]any); ok && len(tmpfsMap) > 0 {
@@ -1391,6 +1390,25 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 func anyToString(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func anyToInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		iv, err := n.Int64()
+		return iv, err == nil
+	case string:
+		iv, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		return iv, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func isAnonymousVolumeID(name string) bool {

@@ -139,13 +139,8 @@ func (a *Adapter) UpdateService(
 			full := resolvePath(req.Project.WorkingDir, cf)
 			b, err := a.tr.ReadFile(ctx, full)
 			if err != nil {
-				if transport.IsNotExistError(err) {
-					continue
-				}
-				return nil, &platform.UpdateError{
-					Code:    "recreate_failed",
-					Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, full, err.Error()),
-				}
+				// NOTE: 读阶段遇权限或缺失错误降级跳过，不阻断无需改写文件的 :latest 同标签更新。
+				continue
 			}
 			if len(b) > 0 {
 				if fallbackPath == "" {
@@ -155,23 +150,11 @@ func (a *Adapter) UpdateService(
 				readableList = append(readableList, readableCF{full: full, raw: b})
 			}
 		}
-		var envErr error
-		svcEnvPath, _, envErr = a.resolveProjectEnvFileAndContent(ctx, req.Project, fallbackPath)
-		if envErr != nil {
-			return nil, &platform.UpdateError{
-				Code:    "recreate_failed",
-				Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, svcEnvPath, envErr.Error()),
-			}
-		}
+		svcEnvPath, _, _ = a.resolveProjectEnvFileAndContent(ctx, req.Project, fallbackPath)
 		if svcEnvPath != "" {
 			if eb, eErr := a.tr.ReadFile(ctx, svcEnvPath); eErr == nil {
 				svcOrigEnvBytes = eb
 				svcEnvExisted = true
-			} else if !transport.IsNotExistError(eErr) {
-				return nil, &platform.UpdateError{
-					Code:    "recreate_failed",
-					Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, svcEnvPath, eErr.Error()),
-				}
 			}
 		}
 		envForLookup := ParseDotEnv(svcOrigEnvBytes)
@@ -1829,7 +1812,8 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		}
 	}
 
-	removeOrphans := len(removedSvcs) > 0 && opts.ConfirmRemoveServices
+	wantRemoveServices := len(removedSvcs) > 0 && opts.ConfirmRemoveServices
+	removeOrphans := wantRemoveServices
 	if removeOrphans {
 		var curProjList []containerSummary
 		if err := a.getJSON(ctx, "/containers/json?all=1", &curProjList); err != nil {
@@ -2036,7 +2020,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 	project.EnvFiles = envFiles
 	project.SourceReadable = true
 
-	if removeOrphans {
+	if wantRemoveServices {
 		a.ensureRemovedComposeServicesDeleted(ctx, execTr, projName, removedSvcs)
 		if removalPlan != nil {
 			a.executeComposeRemovalCleanup(ctx, execTr, removalPlan, opts.DeleteRemovedImages, opts.DeleteRemovedFileIDs)

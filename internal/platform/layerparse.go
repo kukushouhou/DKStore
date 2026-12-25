@@ -12,8 +12,8 @@ var (
 	reANSI = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[a-zA-Z]|\][^\x07]*\x07)`)
 	// 匹配 Docker / Docker Compose 输出的 8~16 位十六进制镜像层行（兼容前导勾选符/旋转符或冒号）
 	reComposeLayer = regexp.MustCompile(`^(?:[^\w\n\r]*\s+)?([0-9a-f]{8,16})(?::|\s+)\s*(.+)$`)
-	// 匹配形如 "18.42MB/31.60MB" 或 "512 kB / 1.2 MB" 的字节进度对
-	reBytePair = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B)\s*/\s*(\d+(?:\.\d+)?)\s*([KMGTPE]?i?B)`)
+	// 匹配形如 "18.42MB/31.60MB" 或 "512 kB / 1.2 MB" 的字节进度对（兼容 Docker 输出的小写 kB）
+	reBytePair = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*([kKMGTPE]?i?B)\s*/\s*(\d+(?:\.\d+)?)\s*([kKMGTPE]?i?B)`)
 )
 
 // StripANSI 去除字符串中的 ANSI 转义控制序列（仅用于文本行解析，不影响发给 xterm 的原始流）。
@@ -475,15 +475,12 @@ func (p *ComposeStreamParser) parseLine(rawLine string) {
 			"authentication required",
 			"no basic auth credentials",
 			"access forbidden",
-			": denied",
-			"denied:",
 			"toomanyrequests",
 			"pull rate limit",
 			"429 too many requests",
 			"manifest unknown",
 			"no matching manifest",
 			"unexpected status from head request",
-			"unexpected status code",
 			"failed to solve:",
 			"yaml: ",
 			"additional properties ",

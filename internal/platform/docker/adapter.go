@@ -313,12 +313,11 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 		}
 		var detail containerInspect
 		if err := a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &detail); err != nil {
-			lowErr := strings.ToLower(err.Error())
-			isNotFound := strings.Contains(lowErr, "http 404") || strings.Contains(lowErr, "no such container") || strings.Contains(lowErr, "not found")
-			if ctx.Err() == nil && isNotFound {
-				continue
+			if ctx.Err() != nil {
+				return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
 			}
-			return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+			// NOTE: 单个损坏或瞬间消失的容器 inspect 失败必须跳过，严禁中止整机扫描把正常主机误标离线。
+			continue
 		}
 		labels := detail.Config.Labels
 		if labels == nil {

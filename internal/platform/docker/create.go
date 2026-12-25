@@ -302,17 +302,7 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 		for _, p := range cs.Ports {
 			recordPort(p.PublicPort, p.Type)
 		}
-		// 已停止容器的 /containers/json 不返回 Ports，补充从 inspect HostConfig.PortBindings 提取占用的宿主机端口
-		if !isRunning && !isExempt {
-			var detail containerInspect
-			if a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &detail) == nil && detail.HostConfig != nil {
-				for _, pb := range extractDockerPorts(detail.HostConfig) {
-					if hp, err := strconv.Atoi(pb.HostPort); err == nil && hp > 0 {
-						recordPort(hp, pb.Protocol)
-					}
-				}
-			}
-		}
+		// NOTE: Docker 中已停止容器不占用宿主机监听端口，不计入端口冲突以免阻断“停旧容器冷备、同端口起新容器”的常规用法。
 	}
 
 	for _, procFile := range []struct {
@@ -1075,14 +1065,7 @@ func (a *Adapter) CreateStandaloneContainer(
 		TargetImageRef: imgRef,
 	}, newImageID, newRepoDigest, req.StartAfter)
 	if err != nil {
-		// 核验失败清理本次新建的异常容器，避免残留阻塞用户返回修改重试
-		if newCID != "" {
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
-			if r, e := execTr.RequestDocker(rctx, http.MethodDelete, "/containers/"+url.PathEscape(newCID)+"?force=1", nil, nil); e == nil && r != nil {
-				_ = r.Body.Close()
-			}
-			cancel()
-		}
+		// NOTE: 不在核验失败时自动 force 删除已创建容器，避免误杀正常退出的一次性/短任务容器，并保留日志便于排查配置错误。
 		return nil, &platform.UpdateError{Code: "verify_failed", Message: i18n.DetailOf(err)}
 	}
 	res.Logs = logs

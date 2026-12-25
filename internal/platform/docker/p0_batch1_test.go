@@ -451,7 +451,7 @@ func TestP0_6_InspectProjectComposeEditFailClosedOnProbeOrReadError(t *testing.T
 		t.Fatalf("expected error when ReadFile fails on readable compose.yaml")
 	}
 
-	// 3) .env 遇到非 NotExist 错误时报错，绝不返回空 EnvContent
+	// 3) .env 遇到权限不足时降级返回空 EnvContent，不阻断 compose.yaml 编辑器打开
 	tr3 := &batch1FullTransport{
 		probeFn: func(string) (transport.FileAccessState, error) {
 			return transport.FileAccessState{Exists: true, Readable: true, Writable: true}, nil
@@ -464,7 +464,7 @@ func TestP0_6_InspectProjectComposeEditFailClosedOnProbeOrReadError(t *testing.T
 		},
 	}
 	ad3 := New("h1", tr3)
-	if _, err := ad3.InspectProjectComposeEdit(context.Background(), "myapp", proj); err == nil {
-		t.Fatalf("expected error when .env ReadFile returns non-NotExist error")
+	if ins, err := ad3.InspectProjectComposeEdit(context.Background(), "myapp", proj); err != nil || ins == nil {
+		t.Fatalf("expected graceful degradation when .env ReadFile returns permission denied, got ins=%v err=%v", ins, err)
 	}
 }

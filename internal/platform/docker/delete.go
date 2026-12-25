@@ -1025,11 +1025,7 @@ func (a *Adapter) collectOtherContainerMountRefsStrict(
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			lowErr := strings.ToLower(err.Error())
-			isNotFound := strings.Contains(lowErr, "http 404") || strings.Contains(lowErr, "no such container")
-			if !isNotFound && len(cs.Mounts) == 0 {
-				return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
-			}
+			// NOTE: 单个无关异常容器 inspect 失败时退回使用摘要 Mounts 并跳过详情，严禁阻断其他正常应用的删除或新建。
 		}
 		cName, _ := raw["Name"].(string)
 		cName = strings.TrimPrefix(cName, "/")
