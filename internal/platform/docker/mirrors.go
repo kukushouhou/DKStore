@@ -347,10 +347,13 @@ func (a *Adapter) GetDockerHubMirrors(ctx context.Context) ([]string, error) {
 			}
 		}
 		var info dockerInfoMirrorResp
-		if err := a.getJSON(ctx, "/info", &info); err == nil {
-			return normalizeInfoMirrors(info.RegistryConfig.Mirrors), nil
+		if err := a.getJSON(ctx, "/info", &info); err != nil {
+			if st.Exists || st.DefaultJSONExists || st.HasOpenWrtUCI {
+				return nil, nil
+			}
+			return nil, err
 		}
-		return nil, nil
+		return normalizeInfoMirrors(info.RegistryConfig.Mirrors), nil
 	}
 
 	b, readErr := a.tr.ReadFile(ctx, defaultDaemonJSONPath)
@@ -427,6 +430,9 @@ func (a *Adapter) ApplyMirrorPairs(ctx context.Context, pairs []platform.MirrorP
 		st, err := dcTr.InspectDockerDaemonConfig(ctx)
 		if err != nil {
 			return false, err
+		}
+		if st == nil {
+			return false, fmt.Errorf("empty daemon config inspection result")
 		}
 		prevURLs, prevValid := ExtractMirrorsFromDaemonJSON(st.ConfigBytes)
 		newActiveBytes, hasContainerdInJSON, err := UpdateDaemonJSONMirrors(st.ConfigBytes, dockerHubURLs)
@@ -530,7 +536,9 @@ func (a *Adapter) ApplyMirrorPairs(ctx context.Context, pairs []platform.MirrorP
 }
 
 func isSafeRegistryHostForCertsDir(host string) bool {
-	if host == "" || strings.Contains(host, "/") || strings.Contains(host, "\\") || strings.Contains(host, "..") {
+	if host == "" || host == "." || host == ".." ||
+		strings.ContainsAny(host, "/\\*? \t\r\n") ||
+		strings.Contains(host, "..") {
 		return false
 	}
 	return true

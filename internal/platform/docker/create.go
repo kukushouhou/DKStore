@@ -253,47 +253,62 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 	seenSelfExempt := make(map[string]bool)
 
 	var list []containerSummary
-	if a.getJSON(ctx, "/containers/json?all=1", &list) == nil {
-		for _, cs := range list {
-			isExempt := false
-			if proj := strings.ToLower(strings.TrimSpace(cs.Labels["com.docker.compose.project"])); proj != "" && exemptSet[proj] {
-				isExempt = true
-			}
-			if !isExempt {
-				for _, nm := range cs.Names {
-					if MatchesExemptContainerName(nm, exemptSet) {
-						isExempt = true
-						break
-					}
+	if err := a.getJSON(ctx, "/containers/json?all=1", &list); err != nil {
+		return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
+	}
+	for _, cs := range list {
+		isExempt := false
+		if proj := strings.ToLower(strings.TrimSpace(cs.Labels["com.docker.compose.project"])); proj != "" && exemptSet[proj] {
+			isExempt = true
+		}
+		if !isExempt {
+			for _, nm := range cs.Names {
+				if MatchesExemptContainerName(nm, exemptSet) {
+					isExempt = true
+					break
 				}
 			}
-			isRunning := cs.State == "" || strings.EqualFold(strings.TrimSpace(cs.State), "running")
-			for _, p := range cs.Ports {
-				if p.PublicPort <= 0 {
-					continue
-				}
-				proto := strings.ToLower(strings.TrimSpace(p.Type))
-				if proto == "" {
-					proto = "tcp"
-				}
-				if isExempt {
-					if isRunning {
-						if proto == "udp" {
-							exemptUDP[p.PublicPort] = true
-						} else {
-							exemptTCP[p.PublicPort] = true
-						}
-						key := fmt.Sprintf("%d/%s", p.PublicPort, proto)
-						if !seenSelfExempt[key] {
-							seenSelfExempt[key] = true
-							selfExemptList = append(selfExemptList, key)
-						}
-					}
-				} else {
+		}
+		isRunning := cs.State == "" || strings.EqualFold(strings.TrimSpace(cs.State), "running")
+		recordPort := func(pubPort int, proto string) {
+			if pubPort <= 0 {
+				return
+			}
+			proto = strings.ToLower(strings.TrimSpace(proto))
+			if proto == "" {
+				proto = "tcp"
+			}
+			if isExempt {
+				if isRunning {
 					if proto == "udp" {
-						udpUsed[p.PublicPort] = true
+						exemptUDP[pubPort] = true
 					} else {
-						tcpUsed[p.PublicPort] = true
+						exemptTCP[pubPort] = true
+					}
+					key := fmt.Sprintf("%d/%s", pubPort, proto)
+					if !seenSelfExempt[key] {
+						seenSelfExempt[key] = true
+						selfExemptList = append(selfExemptList, key)
+					}
+				}
+			} else {
+				if proto == "udp" {
+					udpUsed[pubPort] = true
+				} else {
+					tcpUsed[pubPort] = true
+				}
+			}
+		}
+		for _, p := range cs.Ports {
+			recordPort(p.PublicPort, p.Type)
+		}
+		// 已停止容器的 /containers/json 不返回 Ports，补充从 inspect HostConfig.PortBindings 提取占用的宿主机端口
+		if !isRunning && !isExempt {
+			var detail containerInspect
+			if a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &detail) == nil && detail.HostConfig != nil {
+				for _, pb := range extractDockerPorts(detail.HostConfig) {
+					if hp, err := strconv.Atoi(pb.HostPort); err == nil && hp > 0 {
+						recordPort(hp, pb.Protocol)
 					}
 				}
 			}
@@ -676,6 +691,9 @@ func (a *Adapter) CreateComposeProject(
 		}
 	} else if existingEnv, rErr := a.tr.ReadFile(ctx, targetEnvPath); rErr == nil {
 		envBytes = existingEnv
+		if targetEnvPath != defaultEnvPath {
+			envFiles = []string{targetEnvPath}
+		}
 	}
 
 	rollbackEnv := func(rctx context.Context) {
@@ -808,10 +826,9 @@ func (a *Adapter) CreateComposeProject(
 
 	if runErr != nil {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
-		if !fileExistedBefore {
-			if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
-				_, _ = cleanTr.ExecComposeDown(rctx, workDir, cfgFiles, envFiles, composeProjName, false)
-			}
+		// 前置已确认宿主机无同名既有项目容器，失败时无论 compose.yaml 是否原本存在草稿均执行 down 清理本次新建半成品容器与网络
+		if cleanTr, ok := execTr.(transport.CleanupTransport); ok {
+			_, _ = cleanTr.ExecComposeDown(rctx, workDir, cfgFiles, envFiles, composeProjName, false)
 		}
 		rollbackEnv(rctx)
 		if fileExistedBefore {
@@ -910,14 +927,18 @@ func (a *Adapter) CreateStandaloneContainer(
 	})
 
 	var existingList []containerSummary
-	if a.getJSON(ctx, "/containers/json?all=1", &existingList) == nil {
-		for _, cs := range existingList {
-			for _, nm := range cs.Names {
-				if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(nm), "/"), cName) {
-					return nil, &platform.UpdateError{
-						Code:    "external_conflict",
-						Message: i18n.EngineDetail(i18n.MsgCreateNameExists, cName),
-					}
+	if err := a.getJSON(ctx, "/containers/json?all=1", &existingList); err != nil {
+		return nil, &platform.UpdateError{
+			Code:    "precheck_failed",
+			Message: i18n.EngineDetail(i18n.MsgDockerListFailed, i18n.DetailOf(err)),
+		}
+	}
+	for _, cs := range existingList {
+		for _, nm := range cs.Names {
+			if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(nm), "/"), cName) {
+				return nil, &platform.UpdateError{
+					Code:    "external_conflict",
+					Message: i18n.EngineDetail(i18n.MsgCreateNameExists, cName),
 				}
 			}
 		}
@@ -947,7 +968,7 @@ func (a *Adapter) CreateStandaloneContainer(
 		netMode = "bridge"
 	}
 	ports := req.Ports
-	if netMode == "host" || netMode == "none" {
+	if netMode == "host" || netMode == "none" || strings.HasPrefix(netMode, "container:") {
 		ports = nil
 	}
 	envCopy := append([]platform.EnvVar(nil), req.Env...)
@@ -1054,6 +1075,14 @@ func (a *Adapter) CreateStandaloneContainer(
 		TargetImageRef: imgRef,
 	}, newImageID, newRepoDigest, req.StartAfter)
 	if err != nil {
+		// 核验失败清理本次新建的异常容器，避免残留阻塞用户返回修改重试
+		if newCID != "" {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+			if r, e := execTr.RequestDocker(rctx, http.MethodDelete, "/containers/"+url.PathEscape(newCID)+"?force=1", nil, nil); e == nil && r != nil {
+				_ = r.Body.Close()
+			}
+			cancel()
+		}
 		return nil, &platform.UpdateError{Code: "verify_failed", Message: i18n.DetailOf(err)}
 	}
 	res.Logs = logs

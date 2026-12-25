@@ -741,10 +741,20 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 				if epCfg == nil {
 					continue
 				}
-				// 清理旧容器专属的运行时状态字段（EndpointID / Gateway / IPAddress / MacAddress），保留 Aliases 与 IPAMConfig
+				// 清理旧容器专属的运行时状态字段（EndpointID / Gateway / IPAddress / MacAddress），保留 Aliases（剔除旧容器短/全 ID 防无限累加）与 IPAMConfig
 				cleanEP := make(map[string]any)
-				if aliases, ok := epCfg["Aliases"]; ok {
-					cleanEP["Aliases"] = aliases
+				if rawAliases, ok := epCfg["Aliases"]; ok {
+					oldShort := shortID(oldID)
+					var kept []any
+					for _, a := range toStringSlice(rawAliases) {
+						if a == "" || a == oldID || (oldShort != "" && a == oldShort) {
+							continue
+						}
+						kept = append(kept, a)
+					}
+					if len(kept) > 0 {
+						cleanEP["Aliases"] = kept
+					}
 				}
 				if ipam, ok := epCfg["IPAMConfig"]; ok && ipam != nil {
 					cleanEP["IPAMConfig"] = ipam

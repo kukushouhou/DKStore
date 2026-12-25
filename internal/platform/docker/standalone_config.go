@@ -127,7 +127,17 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 	}
 	var capAdd, extraHosts []string
 	if hostCfg != nil {
-		capAdd = filterNonDefaultCapAdd(toStringSlice(hostCfg["CapAdd"]))
+		rawCaps := toStringSlice(hostCfg["CapAdd"])
+		// 仅当未配置 CapDrop 时过滤 14 项默认能力；若设置了 CapDrop（如 ALL），必须完整保留全部 CapAdd 避免启动权限失败
+		if len(toStringSlice(hostCfg["CapDrop"])) > 0 {
+			for _, c := range rawCaps {
+				if clean := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(c)), "CAP_"); clean != "" {
+					capAdd = append(capAdd, clean)
+				}
+			}
+		} else {
+			capAdd = filterNonDefaultCapAdd(rawCaps)
+		}
 		extraHosts = toStringSlice(hostCfg["ExtraHosts"])
 	}
 	ports := extractDockerPorts(hostCfg)
@@ -336,22 +346,43 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 		}
 		portBindings := make(map[string]any)
 		for _, p := range *ov.ports {
-			cPort := strings.TrimSpace(p.ContainerPort)
-			if cPort == "" {
+			cPortSpec := strings.TrimSpace(p.ContainerPort)
+			if cPortSpec == "" {
 				continue
 			}
 			proto := strings.ToLower(strings.TrimSpace(p.Protocol))
 			if proto == "" {
 				proto = "tcp"
 			}
-			key := cPort + "/" + proto
-			exposed[key] = map[string]any{}
-			curList, _ := portBindings[key].([]map[string]string)
-			curList = append(curList, map[string]string{
-				"HostIp":   strings.TrimSpace(p.HostIP),
-				"HostPort": strings.TrimSpace(p.HostPort),
-			})
-			portBindings[key] = curList
+			cPorts := expandPortRangeSpec(cPortSpec)
+			rawHP := strings.TrimSpace(p.HostPort)
+			if len(cPorts) == 1 {
+				// 单容器端口保留原始 HostPort（支持 Docker 原生 `-p 8000-8002:80` 宿主机范围绑定单容器端口）
+				key := cPorts[0] + "/" + proto
+				exposed[key] = map[string]any{}
+				curList, _ := portBindings[key].([]map[string]string)
+				curList = append(curList, map[string]string{
+					"HostIp":   strings.TrimSpace(p.HostIP),
+					"HostPort": rawHP,
+				})
+				portBindings[key] = curList
+				continue
+			}
+			hPorts := expandPortRangeSpec(rawHP)
+			for i, cp := range cPorts {
+				key := cp + "/" + proto
+				exposed[key] = map[string]any{}
+				hp := ""
+				if len(hPorts) == len(cPorts) {
+					hp = hPorts[i]
+				}
+				curList, _ := portBindings[key].([]map[string]string)
+				curList = append(curList, map[string]string{
+					"HostIp":   strings.TrimSpace(p.HostIP),
+					"HostPort": hp,
+				})
+				portBindings[key] = curList
+			}
 		}
 		hc["PortBindings"] = portBindings
 		if len(exposed) == 0 {
@@ -379,8 +410,9 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 				continue
 			}
 			spec := hp + ":" + cp
-			if strings.EqualFold(strings.TrimSpace(v.Mode), "ro") {
-				spec += ":ro"
+			modeStr := strings.TrimSpace(v.Mode)
+			if modeStr != "" && !strings.EqualFold(modeStr, "rw") {
+				spec += ":" + modeStr
 			}
 			binds = append(binds, spec)
 		}
@@ -443,8 +475,14 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 			nm = "bridge"
 		}
 		hc["NetworkMode"] = nm
-		if nm == "host" || nm == "none" {
+		if nm == "host" || nm == "none" || strings.HasPrefix(nm, "container:") {
 			delete(hc, "PortBindings")
+		}
+		if strings.HasPrefix(nm, "container:") {
+			delete(payload, "ExposedPorts")
+			delete(payload, "Hostname")
+			delete(payload, "Domainname")
+			delete(hc, "ExtraHosts")
 		}
 	}
 
@@ -502,8 +540,10 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 	}
 
 	if ov.hostname != nil {
+		hc, _ := payload["HostConfig"].(map[string]any)
+		nm, _ := hc["NetworkMode"].(string)
 		hn := strings.TrimSpace(*ov.hostname)
-		if hn == "" {
+		if hn == "" || strings.HasPrefix(strings.TrimSpace(nm), "container:") {
 			delete(payload, "Hostname")
 		} else {
 			payload["Hostname"] = hn
@@ -512,16 +552,21 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 
 	if ov.extraHosts != nil {
 		hc := ensureHC()
-		var hosts []string
-		for _, h := range *ov.extraHosts {
-			if s := strings.TrimSpace(h); s != "" {
-				hosts = append(hosts, s)
-			}
-		}
-		if len(hosts) == 0 {
+		nm, _ := hc["NetworkMode"].(string)
+		if strings.HasPrefix(strings.TrimSpace(nm), "container:") {
 			delete(hc, "ExtraHosts")
 		} else {
-			hc["ExtraHosts"] = toAnySlice(hosts)
+			var hosts []string
+			for _, h := range *ov.extraHosts {
+				if s := strings.TrimSpace(h); s != "" {
+					hosts = append(hosts, s)
+				}
+			}
+			if len(hosts) == 0 {
+				delete(hc, "ExtraHosts")
+			} else {
+				hc["ExtraHosts"] = toAnySlice(hosts)
+			}
 		}
 	}
 
@@ -532,6 +577,25 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 			payload["Cmd"] = toAnySlice(*ov.cmd)
 		}
 	}
+}
+
+func expandPortRangeSpec(spec string) []string {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil
+	}
+	if startStr, endStr, ok := strings.Cut(spec, "-"); ok {
+		sNum, err1 := strconv.Atoi(strings.TrimSpace(startStr))
+		eNum, err2 := strconv.Atoi(strings.TrimSpace(endStr))
+		if err1 == nil && err2 == nil && sNum > 0 && eNum >= sNum && eNum <= 65535 && (eNum-sNum) <= 1024 {
+			out := make([]string, 0, eNum-sNum+1)
+			for p := sNum; p <= eNum; p++ {
+				out = append(out, strconv.Itoa(p))
+			}
+			return out
+		}
+	}
+	return []string{spec}
 }
 
 func extractDockerNetworkMode(hostCfg map[string]any, netSettings any) string {
@@ -551,6 +615,24 @@ func extractDockerNetworkMode(hostCfg map[string]any, netSettings any) string {
 			}
 		}
 		return "bridge"
+	}
+	// 若 HostConfig.NetworkMode 存的是 12/64 位十六进制网络 ID，尝试从 NetworkSettings.Networks 反解网络名，避免改配丢失静态 IP
+	if nsMap, ok := netSettings.(map[string]any); ok {
+		if nets, ok := nsMap["Networks"].(map[string]any); ok {
+			if _, directOK := nets[nm]; !directOK {
+				for netName, rawEP := range nets {
+					ep, _ := rawEP.(map[string]any)
+					if ep == nil {
+						continue
+					}
+					nid, _ := ep["NetworkID"].(string)
+					nid = strings.TrimSpace(nid)
+					if nid != "" && (nid == nm || (len(nm) >= 12 && strings.HasPrefix(nid, nm))) {
+						return netName
+					}
+				}
+			}
+		}
 	}
 	return nm
 }
@@ -697,9 +779,29 @@ func extractDockerVolumes(mounts any, hostCfg map[string]any) []platform.VolumeB
 				// tmpfs / npipe 等非卷挂载类型由 HostConfig.Mounts 独立保留，不可混入 Volumes / Binds
 				continue
 			}
-			mode := "rw"
-			if rw, ok := mm["RW"].(bool); ok && !rw {
-				mode = "ro"
+			mode := strings.TrimSpace(func() string {
+				s, _ := mm["Mode"].(string)
+				return s
+			}())
+			if mode == "" {
+				if rw, ok := mm["RW"].(bool); ok && !rw {
+					mode = "ro"
+				} else {
+					mode = "rw"
+				}
+			}
+			// 若 Propagation 为非默认传播方式（shared/rshared/slave/rslave/private/rprivate）且未包含在 Mode 中，一并保留
+			if prop, _ := mm["Propagation"].(string); prop != "" && prop != "rprivate" {
+				hasProp := false
+				for _, seg := range strings.Split(mode, ",") {
+					if strings.EqualFold(strings.TrimSpace(seg), prop) {
+						hasProp = true
+						break
+					}
+				}
+				if !hasProp {
+					mode = mode + "," + prop
+				}
 			}
 			out = append(out, platform.VolumeBinding{
 				HostPath:      src,
@@ -711,7 +813,7 @@ func extractDockerVolumes(mounts any, hostCfg map[string]any) []platform.VolumeB
 	}
 	if hostCfg != nil {
 		for _, b := range toStringSlice(hostCfg["Binds"]) {
-			parts := strings.Split(b, ":")
+			parts := SplitComposeColonFields(b)
 			if len(parts) < 2 {
 				continue
 			}
@@ -719,8 +821,8 @@ func extractDockerVolumes(mounts any, hostCfg map[string]any) []platform.VolumeB
 				continue
 			}
 			mode := "rw"
-			if len(parts) >= 3 && strings.Contains(parts[2], "ro") {
-				mode = "ro"
+			if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+				mode = strings.TrimSpace(parts[2])
 			}
 			out = append(out, platform.VolumeBinding{
 				HostPath:      parts[0],

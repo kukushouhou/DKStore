@@ -20,6 +20,7 @@ type hostCPUSample struct {
 	total uint64
 	idle  uint64
 	cores int
+	pct   float64
 	at    time.Time
 }
 
@@ -77,7 +78,7 @@ func (a *Adapter) CollectHostMetrics(ctx context.Context) (*platform.HostRuntime
 				cores = c1
 			}
 			a.statsMu.Lock()
-			a.prevHostCPU = &hostCPUSample{total: t2, idle: i2, cores: cores, at: time.Now()}
+			a.prevHostCPU = &hostCPUSample{total: t2, idle: i2, cores: cores, pct: cpuPct, at: time.Now()}
 			a.statsMu.Unlock()
 		}
 	} else if len(raw.ProcStat1) > 0 {
@@ -85,10 +86,15 @@ func (a *Adapter) CollectHostMetrics(ctx context.Context) (*platform.HostRuntime
 		if okCur {
 			cores = cCur
 			a.statsMu.Lock()
-			if a.prevHostCPU != nil && now.Sub(a.prevHostCPU.at) <= hostCPUSampleMaxAge && tCur > a.prevHostCPU.total {
-				cpuPct = calcHostCPUPercent(a.prevHostCPU.total, a.prevHostCPU.idle, tCur, iCur)
+			if a.prevHostCPU != nil && now.Sub(a.prevHostCPU.at) <= hostCPUSampleMaxAge {
+				if tCur > a.prevHostCPU.total {
+					cpuPct = calcHostCPUPercent(a.prevHostCPU.total, a.prevHostCPU.idle, tCur, iCur)
+				} else if tCur == a.prevHostCPU.total {
+					// 同一内核时钟滴答内连续采样时复用上次百分比，避免瞬时误跌 0%
+					cpuPct = a.prevHostCPU.pct
+				}
 			}
-			a.prevHostCPU = &hostCPUSample{total: tCur, idle: iCur, cores: cores, at: now}
+			a.prevHostCPU = &hostCPUSample{total: tCur, idle: iCur, cores: cores, pct: cpuPct, at: now}
 			a.statsMu.Unlock()
 		}
 	}

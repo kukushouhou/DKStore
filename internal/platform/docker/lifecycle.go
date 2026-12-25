@@ -185,7 +185,7 @@ func (a *Adapter) findLifecycleContainerID(ctx context.Context, req platform.Lif
 			return cProj != "" && strings.EqualFold(cProj, projName)
 		}
 		if req.Source == platform.SourceStandalone {
-			return cProj == ""
+			return cProj == "" || strings.TrimSpace(cs.Labels["com.docker.compose.service"]) == ""
 		}
 		return true
 	}
@@ -194,7 +194,7 @@ func (a *Adapter) findLifecycleContainerID(ctx context.Context, req platform.Lif
 		if cs.Labels["dkstore.self"] == "true" || isDKStoreBackupContainer(cs.Names, "") {
 			continue
 		}
-		if wantID != "" && (cs.ID == wantID || (len(wantID) >= 6 && strings.HasPrefix(cs.ID, wantID)) || (len(wantID) >= 6 && strings.HasPrefix(wantID, cs.ID))) {
+		if wantID != "" && matchesScope(cs) && (cs.ID == wantID || (len(wantID) >= 6 && strings.HasPrefix(cs.ID, wantID)) || (len(wantID) >= 6 && strings.HasPrefix(wantID, cs.ID))) {
 			return cs.ID, nil
 		}
 		if wantName != "" && matchesScope(cs) {

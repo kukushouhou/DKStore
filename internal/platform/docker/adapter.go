@@ -313,7 +313,12 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 		}
 		var detail containerInspect
 		if err := a.getJSON(ctx, "/containers/"+url.PathEscape(cs.ID)+"/json", &detail); err != nil {
-			continue
+			lowErr := strings.ToLower(err.Error())
+			isNotFound := strings.Contains(lowErr, "http 404") || strings.Contains(lowErr, "no such container") || strings.Contains(lowErr, "not found")
+			if ctx.Err() == nil && isNotFound {
+				continue
+			}
+			return nil, i18n.NewEngineError(i18n.MsgDockerListFailed, i18n.DetailOf(err))
 		}
 		labels := detail.Config.Labels
 		if labels == nil {
@@ -794,9 +799,16 @@ func (a *Adapter) ListRuntimeAppsWithOptions(ctx context.Context, withStats bool
 		}
 
 		projName := strings.TrimSpace(cs.Labels["com.docker.compose.project"])
+		svcName := strings.TrimSpace(cs.Labels["com.docker.compose.service"])
 		projWorkDir := strings.TrimSpace(cs.Labels["com.docker.compose.project.working_dir"])
-		vendorManaged := isVendorManagedContainer(cs.Labels, nil, nil)
-		if projName != "" {
+		var summaryMountSources []string
+		for _, m := range cs.Mounts {
+			if m.Source != "" {
+				summaryMountSources = append(summaryMountSources, m.Source)
+			}
+		}
+		vendorManaged := isVendorManagedContainer(cs.Labels, nil, summaryMountSources)
+		if projName != "" && svcName != "" {
 			appKey := fmt.Sprintf("%s/compose/%s", a.hostID, projName)
 			tree, exists := composeMap[appKey]
 			if !exists {
