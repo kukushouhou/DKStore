@@ -926,9 +926,16 @@ func (s *Service) checkSingleService(ctx context.Context, svc svcRow, bypassCach
 		IgnoredTags:         svc.IgnoredTags,
 	})
 	if s.reg != nil {
+		appendTagUnique := func(dst []string, tag string) []string {
+			for _, existing := range dst {
+				if strings.EqualFold(strings.TrimSpace(existing), tag) {
+					return dst
+				}
+			}
+			return append(dst, tag)
+		}
 		if mf != nil && out.Kind == classify.KindDigestUpdate && out.TargetResolvedTag != "" && !strings.EqualFold(out.TargetResolvedTag, ref.Tag) {
-			remTagsToSave := append([]string(nil), remMatched...)
-			remTagsToSave = append(remTagsToSave, out.TargetResolvedTag)
+			remTagsToSave := appendTagUnique(append([]string(nil), remMatched...), out.TargetResolvedTag)
 			s.reg.RecordImageTags(ctx, ref, []string{mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest}, remTagsToSave)
 			remMatched = s.reg.LookupTagsByDigestOrConfig(ctx, ref, mf.RepoDigest, mf.PlatformDigest, mf.ConfigDigest, svc.Platform, nil)
 			if len(out.TargetTags) == 0 && len(remMatched) > 0 && out.Kind == classify.KindDigestUpdate {
@@ -936,8 +943,7 @@ func (s *Service) checkSingleService(ctx context.Context, svc svcRow, bypassCach
 			}
 		}
 		if out.CurrentResolvedTag != "" && !strings.EqualFold(out.CurrentResolvedTag, ref.Tag) && (svc.RepoDigest != "" || localCfgForLookup != "") {
-			curTagsToSave := append([]string(nil), curMatched...)
-			curTagsToSave = append(curTagsToSave, out.CurrentResolvedTag)
+			curTagsToSave := appendTagUnique(append([]string(nil), curMatched...), out.CurrentResolvedTag)
 			s.reg.RecordImageTags(ctx, ref, []string{svc.RepoDigest, localCfgForLookup}, curTagsToSave)
 			curMatched = curTagsToSave
 		}

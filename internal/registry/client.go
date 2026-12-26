@@ -1570,7 +1570,7 @@ func buildCleanDefaultTags(entries []TagDigestEntry, ref version.ParsedRef, scop
 			if _, isArch := classifyTagVariant(e.Name); isArch {
 				continue
 			}
-			if !includePrerelease && e.Name != curTagName && version.IsPrereleaseChannelTag(e.Name) {
+			if !includePrerelease && e.Name != curTagName && version.IsPrereleaseAny(e.Name) {
 				continue
 			}
 			appendUnique(e)

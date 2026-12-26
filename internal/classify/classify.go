@@ -271,11 +271,13 @@ func Evaluate(in Input) Output {
 	if curDisplay != "" && version.ParseTag(curDisplay).Scheme != version.SchemeUnknown {
 		out.CurrentResolvedTag = curDisplay
 	}
-	if curDisplay == "" {
+	if curDisplay == "" && !(curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3) {
 		disp, resolved := resolveVersionLabelTag(in.LocalVersionLabel, in.CandidateTags)
-		curDisplay = disp
-		if resolved != "" && version.ParseTag(resolved).Scheme != version.SchemeUnknown {
-			out.CurrentResolvedTag = resolved
+		if disp != "" && (curTag.Scheme == version.SchemeUnknown || version.MatchesPrefix(version.ParseTag(disp), curTag.CoreVersion())) {
+			curDisplay = disp
+			if resolved != "" && version.ParseTag(resolved).Scheme != version.SchemeUnknown {
+				out.CurrentResolvedTag = resolved
+			}
 		}
 	}
 	out.CurrentVersion = version.FormatTagVersionDisplay(in.Ref.Tag, curDisplay, "")
@@ -431,11 +433,13 @@ func Evaluate(in Input) Output {
 		if rb != "" && version.ParseTag(rb).Scheme != version.SchemeUnknown {
 			rTag = rb
 		}
-		if rb == "" {
+		if rb == "" && !(curTag.Scheme != version.SchemeUnknown && curTag.Precision >= 3) {
 			disp, aligned := resolveVersionLabelTag(firstNonEmpty(in.RemoteVersionLabel, remoteManifestVer), in.CandidateTags)
-			rb = disp
-			if aligned != "" && version.ParseTag(aligned).Scheme != version.SchemeUnknown {
-				rTag = aligned
+			if disp != "" && (curTag.Scheme == version.SchemeUnknown || version.MatchesPrefix(version.ParseTag(disp), curTag.CoreVersion())) {
+				rb = disp
+				if aligned != "" && version.ParseTag(aligned).Scheme != version.SchemeUnknown {
+					rTag = aligned
+				}
 			}
 		}
 		// 严禁将无具体版本的浮动标签回退成其自身（如 :2 -> 2）；但若两端解析出相同的具体版本号（如 8.4 (8.4.13.1) -> 8.4 (8.4.13.1)），如实保留具体版本号供同版本重推展示

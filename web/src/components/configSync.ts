@@ -1168,7 +1168,11 @@ export function stripYamlInlineComment(rawLine: string): string {
       if (ch === '"') quote = null
       continue
     }
-    if (ch === '"' || ch === "'") {
+    if (
+      braceDepth === 0 &&
+      (ch === '"' || ch === "'") &&
+      (i === 0 || /[\s:\-[{,=]/.test(rawLine[i - 1]))
+    ) {
       quote = ch
       continue
     }
