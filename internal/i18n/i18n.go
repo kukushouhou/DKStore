@@ -521,7 +521,7 @@ func DiagnoseUpdateError(stageCode, rawDetail string, downloadedBytes int64, has
 	lower := strings.ToLower(detail)
 
 	if (stageCode == "pull_failed" && strings.Contains(detail, "ApplyLayer") && strings.Contains(detail, "archive/tar: invalid tar header")) ||
-		(strings.Contains(lower, "zstd") && (strings.Contains(detail, "20.10.10") || strings.Contains(lower, "docker"))) {
+		(strings.Contains(lower, "zstd") && (strings.Contains(detail, "20.10.10") || strings.Contains(lower, "unhandled") || strings.Contains(lower, "unsupported"))) {
 		return "docker_old_zstd"
 	}
 	if strings.Contains(lower, "no space left on device") ||

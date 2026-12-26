@@ -74,6 +74,9 @@ export default function HistoryPage() {
     const seen = new Set<string>()
     const merged: UpdateJobItem[] = raw.map((item) => {
       seen.add(item.id)
+      if (item.status === 'succeeded' || item.status === 'failed') {
+        return item
+      }
       const live = updateQueueJobs[item.id]
       if (!live) return item
       return mergeMonotonicJob(item, live)

@@ -2799,6 +2799,9 @@ func (c *Client) doRegistryRequest(ctx context.Context, reg, repo, method, targe
 				if errors.As(authErr, &re) && re.Kind != ErrAuthRequired {
 					return nil, nil, re
 				}
+				if errors.Is(authErr, context.Canceled) || errors.Is(authErr, context.DeadlineExceeded) {
+					return nil, nil, &RegistryError{Kind: ErrNetwork, Message: i18n.EngineDetail(i18n.MsgRegistryNetwork, reg, authErr.Error())}
+				}
 			}
 			if authErr == nil && newTok != "" {
 				resp, body, err = send(newTok, nil)
@@ -2882,7 +2885,7 @@ func (c *Client) acquireBearerTokenForTarget(ctx context.Context, targetURL, hea
 		ExpiresIn   int    `json:"expires_in"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
-		return "", 0, err
+		return "", 0, &RegistryError{Kind: ErrRegistry, Message: err.Error()}
 	}
 	ttl := 4 * time.Minute
 	if payload.ExpiresIn > 0 {

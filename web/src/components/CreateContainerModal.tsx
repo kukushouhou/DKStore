@@ -432,7 +432,11 @@ function CreateContainerModalBody({
         if (seq !== tagSearchSeqRef.current) return
         const names = (res.items ?? []).map((i) => i.tag).filter(Boolean)
         if (names.length > 0) {
-          setTagPool(Array.from(new Set([selectedTag, ...names].filter(Boolean))))
+          setTagPool(
+            q.trim()
+              ? Array.from(new Set(names))
+              : Array.from(new Set([selectedTag, ...names].filter(Boolean))),
+          )
         }
       } catch {
         // ignore
