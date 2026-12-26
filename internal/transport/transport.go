@@ -583,11 +583,11 @@ func DialSSH(ctx context.Context, cfg SSHConfig) (*SSHTransport, error) {
 	if t.mode == ModeSudoPassStdio && !t.canUseSudoPassword() {
 		t.mode = ""
 	}
+	t.httpClient = newReadOnlyHTTPClient(t.dialDockerConn)
+	t.streamClient = newStreamingHTTPClient(t.dialDockerConn)
 	if err := t.ensureClient(ctx); err != nil {
 		return nil, err
 	}
-	t.httpClient = newReadOnlyHTTPClient(t.dialDockerConn)
-	t.streamClient = newStreamingHTTPClient(t.dialDockerConn)
 	if t.mode != "" {
 		pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		resp, err := t.DoDocker(pCtx, "/_ping")
@@ -605,7 +605,9 @@ func DialSSH(ctx context.Context, cfg SSHConfig) (*SSHTransport, error) {
 			_ = t.Close()
 			return nil, ctx.Err()
 		}
+		t.mu.Lock()
 		t.mode = ""
+		t.mu.Unlock()
 	}
 	if t.mode == "" {
 		if err := t.probeDockerMode(ctx); err != nil {

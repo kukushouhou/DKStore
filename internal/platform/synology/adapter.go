@@ -473,10 +473,15 @@ func (a *Adapter) updateProjectService(
 	if oldImageID == "" {
 		oldImageID = req.ExpectedImageID
 	}
-	var existingEnvPath, existingEnvStr string
+	var (
+		existingEnvPath string
+		existingEnvStr  string
+		envReadErr      error
+	)
 	if strings.TrimSpace(detail.Path) != "" && strings.Contains(beforeYAML, "$") {
-		// NOTE: 辅助读取 .env 失败时降级为空继续更新，避免仅因 YAML 别处含 ${TZ} 且缺 FileStation 权限而阻断普通镜像更新。
-		existingEnvPath, existingEnvStr = a.resolveDSMProjectEnvFileAndContent(ctx, detail.Path)
+		// NOTE: 辅助读取 .env 失败时先暂存 envReadErr，仅在目标服务 image 确实依赖 .env 变量需要写回时才拦截，
+		// 避免既因 YAML 别处含 ${TZ} 阻断普通更新，也防止读取失败降级为空后覆写清空既有 .env 变量。
+		existingEnvPath, existingEnvStr, envReadErr = a.resolveDSMProjectEnvFileAndContentStrict(ctx, detail.Path)
 	}
 	afterBytes, yamlChanged, updatedEnvBytes, envVarName, ok := docker.UpdateServiceImageOrEnv(
 		[]byte(beforeYAML),
@@ -495,6 +500,9 @@ func (a *Adapter) updateProjectService(
 	}
 	var envBackup *dsmEnvBackup
 	if envVarName != "" && strings.TrimSpace(detail.Path) != "" {
+		if envReadErr != nil {
+			return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(envReadErr)}
+		}
 		updatedStr := string(updatedEnvBytes)
 		bk, eErr := a.writeDSMProjectEnvWithBackup(ctx, detail.Path, existingEnvPath, &updatedStr)
 		if eErr != nil {

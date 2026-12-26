@@ -629,7 +629,8 @@ func (s *Service) StartUpdatesWithItems(ctx context.Context, items []UpdateItemR
 	for _, item := range cleaned {
 		j, alreadyRunning, _, err := s.prepareUpgradeJob(ctx, item, lang)
 		if err != nil {
-			// 批量预检中途失败时回滚已登记但尚未启动的新任务，避免接口报错却静默升级前置服务
+			// 批量预检中途失败时回滚已登记但尚未启动的新任务，避免接口报错却静默升级前置服务（使用独立上下文避免请求 ctx 已取消导致删库失败）
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), finalizeTimeout)
 			for _, p := range prepared {
 				if p.alreadyRunning {
 					continue
@@ -640,9 +641,10 @@ func (s *Service) StartUpdatesWithItems(ctx context.Context, items []UpdateItemR
 				}
 				s.mu.Unlock()
 				if s.st != nil && s.st.DB != nil {
-					_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM update_job WHERE id=?`, p.job.ID)
+					_, _ = s.st.DB.ExecContext(cleanCtx, `DELETE FROM update_job WHERE id=?`, p.job.ID)
 				}
 			}
+			cleanCancel()
 			return nil, err
 		}
 		prepared = append(prepared, preparedJob{job: j, alreadyRunning: alreadyRunning})

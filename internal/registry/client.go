@@ -876,7 +876,7 @@ func (c *Client) SearchTagsEx(ctx context.Context, ref version.ParsedRef, opts S
 		}
 	}
 	ociRegSearch, _ := c.ociEndpointForRef(ctx, ref)
-	if err != nil && (!opts.Remote || q == "" || ociRegSearch != "docker.io") {
+	if err != nil && (opts.All || !opts.Remote || q == "" || ociRegSearch != "docker.io") {
 		return nil, err
 	}
 
