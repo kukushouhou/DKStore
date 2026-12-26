@@ -586,9 +586,12 @@ func (a *Adapter) updateProjectService(
 	if curDetail, gErr := a.dsmCli.GetProject(ctx, projectID); gErr == nil && curDetail != nil {
 		for _, dc := range curDetail.Containers {
 			sn := strings.TrimSpace(dc.Config.Labels["com.docker.compose.service"])
-			cName := strings.TrimPrefix(dc.Name, "/")
+			cName := strings.TrimPrefix(strings.TrimSpace(dc.Name), "/")
 			if cName == "" {
 				continue
+			}
+			if sn == "" {
+				sn = cName
 			}
 			isTarget := sn == req.ServiceName || cName == req.ServiceName
 			shouldRun := origSvcRunning[sn]
@@ -736,6 +739,9 @@ func (a *Adapter) enforceDSMProjectRunningServices(ctx context.Context, projectI
 		cName := strings.TrimPrefix(strings.TrimSpace(dc.Name), "/")
 		if cName == "" {
 			continue
+		}
+		if sn == "" {
+			sn = cName
 		}
 		if dsmDetailedIsRunning(dc) && !beforeRunning[sn] {
 			_ = a.dsmCli.StopContainer(rctx, cName)
@@ -2181,23 +2187,29 @@ func findProjectServiceContainer(detail *dsmProjectDetail, service string) *dsmC
 	return nil
 }
 
-// findStandaloneContainer 按容器名（AppName / ServiceName）或命令行 Compose 标签查找非 DSM Project 容器。
+// findStandaloneContainer 按命令行 Compose 标签（优先）或容器名（AppName / ServiceName）查找非 DSM Project 容器。
 func findStandaloneContainer(list []dsmContainerListItem, req platform.UpdateRequest) *dsmContainerListItem {
-	for _, want := range []string{req.AppName, req.ServiceName} {
+	// 多服务 CLI Compose 项目优先按 project+service 标签精确匹配，避免主服务与项目同名时误命中其他服务容器
+	if req.AppName != "" && req.ServiceName != "" && (req.Source == platform.SourceCompose || req.ServiceName != "main") {
+		for i := range list {
+			if strings.EqualFold(list[i].Label("com.docker.compose.project"), req.AppName) &&
+				list[i].Label("com.docker.compose.service") == req.ServiceName {
+				return &list[i]
+			}
+		}
+	}
+	wants := []string{req.AppName, req.ServiceName}
+	if req.Source == platform.SourceCompose && req.ServiceName != "" && req.ServiceName != "main" {
+		// 明确指向 Compose 子服务时，不回退仅按项目名 AppName 匹配，防止命中同名主容器
+		wants = []string{req.ServiceName}
+	}
+	for _, want := range wants {
 		if want == "" {
 			continue
 		}
 		for i := range list {
 			raw := strings.TrimPrefix(strings.TrimSpace(list[i].Name), "/")
 			if raw == want || stripComposeRecreateHashPrefix(raw) == want {
-				return &list[i]
-			}
-		}
-	}
-	if req.AppName != "" && req.ServiceName != "" {
-		for i := range list {
-			if strings.EqualFold(list[i].Label("com.docker.compose.project"), req.AppName) &&
-				list[i].Label("com.docker.compose.service") == req.ServiceName {
 				return &list[i]
 			}
 		}

@@ -219,6 +219,7 @@ func buildForTarget(rootDir, distDir, ver, commit, binDir string, t targetArch) 
 		{path: "usr/lib/lua/luci", isDir: true, mode: 0o755},
 		{path: "usr/lib/lua/luci/i18n", isDir: true, mode: 0o755},
 		{path: "usr/lib/lua/luci/i18n/dkstore.zh-cn.lmo", mode: 0o644, data: lmoZhCN},
+		{path: "usr/lib/lua/luci/i18n/dkstore.zh_Hans.lmo", mode: 0o644, data: lmoZhCN},
 		{path: "usr/libexec", isDir: true, mode: 0o755},
 		{path: "usr/libexec/rpcd", isDir: true, mode: 0o755},
 		{path: "usr/libexec/rpcd/luci.dkstore", mode: 0o755, data: rpcdBytes},

@@ -1322,6 +1322,23 @@ func (a *Adapter) CreateComposeProject(
 	if chk != nil && (chk.ExistKind == "other_running" || (req.CleanResiduals && chk.ExistKind == "other_stopped")) {
 		return nil, i18n.NewEngineError(i18n.MsgComposeTargetInUse, chk.Owner)
 	}
+	// 先验后破：在执行 CleanResiduals 破坏性清理前校验自定义 EnvPath 合法性与群晖共享目录归属
+	var precheckShares []dsmShareEntry
+	if req.EnvContent != nil && strings.TrimSpace(req.EnvPath) != "" {
+		cleanEnv, vErr := transport.ValidateFullWriteFilePath(req.EnvPath)
+		if vErr != nil {
+			return nil, vErr
+		}
+		shares, shErr := a.dsmCli.listSharedFolders(ctx)
+		if shErr != nil {
+			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
+		}
+		precheckShares = shares
+		sp, _, envOk := resolveDSMSharePathWithShares(shares, cleanEnv)
+		if !envOk || sp == "/" || path.Dir(sp) == "/" || path.Dir(sp) == "." {
+			return nil, i18n.NewEngineError(i18n.MsgTransportInvalidPath)
+		}
+	}
 
 	emit := func(p platform.PullProgress) {
 		if onProgress != nil {
@@ -1342,9 +1359,13 @@ func (a *Adapter) CreateComposeProject(
 			Percent:    1,
 			LogChunk:   "Cleaning residual files and orphan volumes before clean install...\r\n",
 		})
-		shares, shErr := a.dsmCli.listSharedFolders(ctx)
-		if shErr != nil {
-			return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
+		shares := precheckShares
+		if len(shares) == 0 {
+			var shErr error
+			shares, shErr = a.dsmCli.listSharedFolders(ctx)
+			if shErr != nil {
+				return nil, &platform.UpdateError{Code: "precheck_failed", Message: biErr(shErr)}
+			}
 		}
 		if len(req.CleanVolumeNames) > 0 {
 			refs, refErr := a.collectDSMExternalMountRefsStrict(ctx, shares, "", "", false, nil)

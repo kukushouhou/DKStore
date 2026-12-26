@@ -966,6 +966,10 @@ type cancelGuardBody struct {
 
 func (b *cancelGuardBody) Read(p []byte) (int, error) {
 	n, err := b.body.Read(p)
+	if errors.Is(err, io.EOF) {
+		// net/http 会在返回 io.EOF 时立即将底层连接归还空闲连接池，必须同步解绑 activeConn 避免后续 ctx 取消误关复用连接
+		b.once.Do(b.done)
+	}
 	if err != nil && b.ctx.Err() != nil {
 		return n, b.ctx.Err()
 	}
