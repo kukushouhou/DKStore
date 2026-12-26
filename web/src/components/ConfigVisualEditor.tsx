@@ -162,10 +162,10 @@ function buildUploadTargetPath(
   if (!cur) {
     return `${base}/${cleanFile}`
   }
-  if (cur.endsWith('/')) {
-    return `${cur.replace(/\/+$/, '')}/${cleanFile}`
-  }
   const resolved = cur.startsWith('/') ? cur : resolveCheckBindPath(cur, base) || base
+  if (cur.endsWith('/')) {
+    return `${resolved.replace(/\/+$/, '')}/${cleanFile}`
+  }
   if (resolved === base) {
     return `${base}/${cleanFile}`
   }
@@ -850,7 +850,7 @@ export default function ConfigVisualEditor({
         return copy
       })
     }
-    if (hasDotEnvSupport && (section === 'envs' || section === 'ports')) {
+    if (hasDotEnvSupport && (section === 'envs' || section === 'ports' || section === 'volumes')) {
       const nextEnvText = restoreDotEnvBoundVars(
         origActiveSvc,
         activeSvc,
@@ -954,8 +954,12 @@ export default function ConfigVisualEditor({
       case 'vol': {
         const ov = targetOrig.volumes.find((x) => x.containerPath.trim() === it.itemKey)
         if (ov) {
+          const volVarsToRestore: string[] = []
           draft.volumes = draft.volumes.map((cv, idx) => {
             if (cv.containerPath.trim() === it.itemKey) {
+              const bound =
+                extractSingleVarBinding(ov.hostPath) ?? extractSingleVarBinding(cv.hostPath)
+              if (bound) volVarsToRestore.push(bound.name)
               setVolKindOverrides((prev) => {
                 const copy = { ...prev }
                 delete copy[`${targetCur.name}:${idx}`]
@@ -965,6 +969,7 @@ export default function ConfigVisualEditor({
             }
             return cv
           })
+          restoreDotEnvKeys(volVarsToRestore)
         }
         break
       }
@@ -3164,8 +3169,20 @@ export default function ConfigVisualEditor({
                       const origModeSuffix = origVol ? formatVolumeModeSuffix(origVol.mode) : ''
                       const curModeSuffix = formatVolumeModeSuffix(v.mode)
                       const isModeChanged = Boolean(origVol && origModeSuffix !== curModeSuffix)
+                      const origResolvedHp = origVol
+                        ? mode === 'yaml'
+                          ? expandComposeValue(origVol.hostPath.trim(), origEnvMap).value.trim()
+                          : origVol.hostPath.trim()
+                        : ''
+                      const curResolvedHp =
+                        mode === 'yaml'
+                          ? expandComposeValue(hpTrim, envMap).value.trim()
+                          : hpTrim
                       const isChanged = Boolean(
-                        origVol && (origVol.hostPath.trim() !== hpTrim || isModeChanged),
+                        origVol &&
+                          (origVol.hostPath.trim() !== hpTrim ||
+                            origResolvedHp !== curResolvedHp ||
+                            isModeChanged),
                       )
                       const origIsBind = origVol ? isBindMountPath(origVol.hostPath) : true
 
@@ -3416,9 +3433,13 @@ export default function ConfigVisualEditor({
                                 ? t.configEditor.oldPathLabel
                                 : t.configEditor.oldVolumeLabel,
                               isModeChanged
-                                ? `${origVol.hostPath.trim()}${origModeSuffix || ':rw'}`
-                                : origVol.hostPath.trim(),
+                                ? `${origResolvedHp || origVol.hostPath.trim()}${origModeSuffix || ':rw'}`
+                                : origResolvedHp || origVol.hostPath.trim(),
                               () => {
+                                const bound =
+                                  extractSingleVarBinding(origVol.hostPath) ??
+                                  extractSingleVarBinding(v.hostPath)
+                                if (bound) restoreDotEnvKeys([bound.name])
                                 setVolKindOverrides((prev) => {
                                   const copy = { ...prev }
                                   delete copy[rowKey]

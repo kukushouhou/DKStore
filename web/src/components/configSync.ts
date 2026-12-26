@@ -1836,6 +1836,11 @@ export function patchComposeServiceInYaml(
         workLines.splice(r.start, r.end - r.start, ...newLines)
       }
     } else if (newLines && newLines.length > 0) {
+      // 若服务头为内联空映射（如 `  app: {}` 或 `  app: &base {}`），插入子属性前剥离行尾 `{}`，避免生成非法 YAML
+      const hdr = workLines[b.headerLine]
+      if (hdr && /(:(?:\s*&[A-Za-z0-9._-]+)?)\s*\{\s*\}(\s*(?:#.*)?)$/.test(hdr)) {
+        workLines[b.headerLine] = hdr.replace(/(:(?:\s*&[A-Za-z0-9._-]+)?)\s*\{\s*\}(\s*(?:#.*)?)$/, '$1$2')
+      }
       let insertAt = b.endLine
       while (insertAt > b.startLine && workLines[insertAt - 1].trim() === '') {
         insertAt--
@@ -2543,13 +2548,17 @@ export function diffServiceConfig(
     const target = cv.containerPath.trim()
     if (!target) continue
     const ov = origSvc.volumes.find((x) => x.containerPath.trim() === target)
+    const curRawHp = cv.hostPath.trim()
+    const curDispHp = resolveVal(curRawHp, curEnvMap)
     if (!ov) {
-      out.volumes.added.push(`${labels.diffVolPrefix}${cv.hostPath}→${target}`)
+      out.volumes.added.push(`${labels.diffVolPrefix}${curDispHp}→${target}`)
     } else {
+      const origRawHp = ov.hostPath.trim()
+      const origDispHp = resolveVal(origRawHp, origEnvMap)
       const ovModeSuffix = formatVolumeModeSuffix(ov.mode)
       const cvModeSuffix = formatVolumeModeSuffix(cv.mode)
       const modeChanged = ovModeSuffix !== cvModeSuffix
-      if (ov.hostPath.trim() !== cv.hostPath.trim() || modeChanged) {
+      if (origRawHp !== curRawHp || origDispHp !== curDispHp || modeChanged) {
         const fmtVolVal = (hp: string, suffix: string) => {
           const cleanHp = hp.trim()
           if (!modeChanged) return cleanHp || labels.emptyVal
@@ -2560,8 +2569,8 @@ export function diffServiceConfig(
           kind: 'vol',
           itemKey: target,
           label: `${labels.diffVolPrefix}${target}`,
-          from: fmtVolVal(cv.hostPath, cvModeSuffix),
-          to: fmtVolVal(ov.hostPath, ovModeSuffix),
+          from: fmtVolVal(curDispHp, cvModeSuffix),
+          to: fmtVolVal(origDispHp, ovModeSuffix),
         })
       }
     }
@@ -2569,7 +2578,8 @@ export function diffServiceConfig(
   for (const ov of origSvc.volumes) {
     const target = ov.containerPath.trim()
     if (target && !curSvc.volumes.some((x) => x.containerPath.trim() === target)) {
-      out.volumes.removed.push(`${labels.diffVolPrefix}${ov.hostPath}→${target}`)
+      const origDispHp = resolveVal(ov.hostPath.trim(), origEnvMap)
+      out.volumes.removed.push(`${labels.diffVolPrefix}${origDispHp}→${target}`)
     }
   }
 
@@ -2771,6 +2781,16 @@ export function restoreDotEnvBoundVars(
       const ipBound =
         extractSingleVarBinding(op.hostIp ?? '') ?? extractSingleVarBinding(cp.hostIp ?? '')
       if (ipBound) varsToRestore.add(ipBound.name)
+    }
+  }
+  if (!section || section === 'volumes') {
+    for (const cv of curSvc.volumes) {
+      const target = cv.containerPath.trim()
+      if (!target) continue
+      const ov = origSvc.volumes.find((x) => x.containerPath.trim() === target)
+      if (!ov) continue
+      const bound = extractSingleVarBinding(ov.hostPath) ?? extractSingleVarBinding(cv.hostPath)
+      if (bound) varsToRestore.add(bound.name)
     }
   }
   if (varsToRestore.size === 0) return curEnvText
