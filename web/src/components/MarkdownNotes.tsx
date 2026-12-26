@@ -355,13 +355,15 @@ function parseMarkdownBlocks(markdown: string): ReactNode[] {
     if (/^<table[\s>]/i.test(trimmed)) {
       const buf: string[] = [line]
       i += 1
-      while (i < lines.length) {
-        buf.push(lines[i])
-        if (/<\/table>/i.test(lines[i])) {
+      if (!/<\/table>/i.test(line)) {
+        while (i < lines.length) {
+          buf.push(lines[i])
+          if (/<\/table>/i.test(lines[i])) {
+            i += 1
+            break
+          }
           i += 1
-          break
         }
-        i += 1
       }
       const tbl = renderHtmlTableBlock(buf.join('\n'), `blk-${bIdx++}`)
       if (tbl) blocks.push(tbl)

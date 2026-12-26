@@ -369,6 +369,10 @@ export default function HostsPage() {
       if (seq !== testSeqRef.current || session !== modalSessionRef.current) return
       setTestResult(res)
       if (res.needOtp) {
+        if (extraOtp?.trim()) {
+          const failMsg = res.steps?.find((s) => s.status === 'error' && s.message)?.message
+          message.error(failMsg || t.hosts.otpModalDesc)
+        }
         setOtpTrigger('test')
         setOtpCode('')
         setOtpModalOpen(true)
@@ -379,6 +383,9 @@ export default function HostsPage() {
       if (seq !== testSeqRef.current || session !== modalSessionRef.current) return
       if (e instanceof ApiError && (e.code === 'need_otp' || e.testResult?.needOtp)) {
         if (e.testResult) setTestResult(e.testResult)
+        if (extraOtp?.trim()) {
+          message.error(e.message)
+        }
         setOtpTrigger('test')
         setOtpCode('')
         setOtpModalOpen(true)
@@ -446,6 +453,9 @@ export default function HostsPage() {
           setTestResult(e.testResult)
         }
         if (e instanceof ApiError && (e.code === 'need_otp' || e.testResult?.needOtp)) {
+          if (extraOtp?.trim()) {
+            message.error(e.message)
+          }
           setOtpTrigger('save')
           setOtpCode('')
           setOtpModalOpen(true)

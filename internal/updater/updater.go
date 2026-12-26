@@ -621,16 +621,40 @@ func (s *Service) StartUpdatesWithItems(ctx context.Context, items []UpdateItemR
 		return nil, i18n.NewEngineError(i18n.MsgUpdateNoService)
 	}
 
-	var jobs []Job
+	type preparedJob struct {
+		job            Job
+		alreadyRunning bool
+	}
+	prepared := make([]preparedJob, 0, len(cleaned))
 	for _, item := range cleaned {
 		j, alreadyRunning, _, err := s.prepareUpgradeJob(ctx, item, lang)
 		if err != nil {
+			// 批量预检中途失败时回滚已登记但尚未启动的新任务，避免接口报错却静默升级前置服务
+			for _, p := range prepared {
+				if p.alreadyRunning {
+					continue
+				}
+				s.mu.Lock()
+				if cur, ok := s.activeJobs[p.job.ServiceKey]; ok && cur.ID == p.job.ID {
+					delete(s.activeJobs, p.job.ServiceKey)
+				}
+				s.mu.Unlock()
+				if s.st != nil && s.st.DB != nil {
+					_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM update_jobs WHERE id=?`, p.job.ID)
+				}
+			}
 			return nil, err
 		}
-		jobs = append(jobs, j)
-		if !alreadyRunning {
-			go s.executeJob(j)
+		prepared = append(prepared, preparedJob{job: j, alreadyRunning: alreadyRunning})
+	}
+
+	jobs := make([]Job, 0, len(prepared))
+	for _, p := range prepared {
+		if !p.alreadyRunning {
+			s.broadcast(p.job)
+			go s.executeJob(p.job)
 		}
+		jobs = append(jobs, p.job.LocalizeFor(lang))
 	}
 	return jobs, nil
 }
@@ -970,7 +994,9 @@ func (s *Service) prepareUpgradeJob(ctx context.Context, item UpdateItemRequest,
 		cleanupPlaceholder()
 		return Job{}, false, "", err
 	}
-	s.broadcast(job)
+	s.mu.Lock()
+	s.activeJobs[job.ServiceKey] = job
+	s.mu.Unlock()
 	return job, false, prevFindingVer, nil
 }
 
@@ -1636,10 +1662,17 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 		}
 	}
 
+	reqTargetTag := targetTag
+	reqCustomImgRef := customImgRef
+	if imageUnchanged {
+		// 纯配置修改时清空目标镜像/标签入参，确保 prepareUpgradeJob 统一走 skipManifestCheck 锁定原镜像分支（兼容裸 sha256 摘要与浮动标签）
+		reqTargetTag = ""
+		reqCustomImgRef = ""
+	}
 	item := UpdateItemRequest{
 		ServiceKey:        svcKey,
-		TargetTag:         targetTag,
-		TargetImageRef:    customImgRef,
+		TargetTag:         reqTargetTag,
+		TargetImageRef:    reqCustomImgRef,
 		PolicyMode:        strings.TrimSpace(req.PolicyMode),
 		PolicyPrefix:      strings.TrimSpace(req.PolicyPrefix),
 		SkipTargetTag:     strings.TrimSpace(req.SkipTargetTag),
@@ -1663,6 +1696,7 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 	})
 	s.saveJobPayload(ctx, j.ID, string(payloadBytes))
 	j.redactSecrets = collectEnvVarSecrets(reqCopy.Env)
+	s.broadcast(j)
 	go s.executeStandaloneConfigJob(j, reqCopy)
 	loc := j.LocalizeFor(lang)
 	return &loc, nil

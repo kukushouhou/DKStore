@@ -1062,6 +1062,7 @@ function VersionPickerModalBody({
           return false
         }
         if (!isSelectedPrerelease && (r.prerelease || isPrereleaseTagStr(r.tag))) return false
+        if (!(isSelectedPrerelease ? r.preVisible : r.stableVisible)) return false
         const clean = r.tag.replace(/^v/i, '')
         const matchesPrefix = clean === lockedPrefix || clean.startsWith(`${lockedPrefix}.`)
         if (!matchesPrefix) return false

@@ -397,6 +397,22 @@ function ProjectUpdateModalBody({
     return idx > 0 ? targetFile.slice(0, idx) : ''
   }, [effectiveYamlTargetFile, yamlComposePath])
 
+  const effectiveEnvPath = useMemo(() => {
+    const isRelocatingNew = needYamlSaveChoice && yamlSaveMode === 'new' && Boolean(yamlPickedNewFile)
+    const origComposeDir = yamlComposePath.includes('/')
+      ? yamlComposePath.slice(0, yamlComposePath.lastIndexOf('/'))
+      : ''
+    const trimmedEnvPath = envPath.trim()
+    if (
+      isRelocatingNew &&
+      composeBaseDir &&
+      (!trimmedEnvPath || (origComposeDir && trimmedEnvPath === `${origComposeDir}/.env`))
+    ) {
+      return `${composeBaseDir}/.env`
+    }
+    return trimmedEnvPath || (composeBaseDir ? `${composeBaseDir}/.env` : '')
+  }, [needYamlSaveChoice, yamlSaveMode, yamlPickedNewFile, yamlComposePath, envPath, composeBaseDir])
+
   const submitComposeWithOptions = async (opts?: {
     confirmRemoveServices?: boolean
     deleteRemovedImages?: boolean
@@ -404,17 +420,7 @@ function ProjectUpdateModalBody({
     startAfter?: boolean
   }) => {
     const shouldSendEnv = envText !== origEnvText || envText.trim() !== ''
-    const isRelocatingNew = needYamlSaveChoice && yamlSaveMode === 'new' && Boolean(yamlPickedNewFile)
-    const origComposeDir = yamlComposePath.includes('/')
-      ? yamlComposePath.slice(0, yamlComposePath.lastIndexOf('/'))
-      : ''
-    const trimmedEnvPath = envPath.trim()
-    const finalEnvPath =
-      isRelocatingNew &&
-      composeBaseDir &&
-      (!trimmedEnvPath || (origComposeDir && trimmedEnvPath === `${origComposeDir}/.env`))
-        ? `${composeBaseDir}/.env`
-        : trimmedEnvPath || (composeBaseDir ? `${composeBaseDir}/.env` : undefined)
+    const finalEnvPath = effectiveEnvPath || undefined
     const res = await api.updateAppCompose({
       appKey: app.key,
       content: yamlText,
@@ -906,7 +912,7 @@ function ProjectUpdateModalBody({
                   )}
                   composeBaseDir={composeBaseDir}
                   defaultUploadDir={composeBaseDir}
-                  envPath={envPath || (composeBaseDir ? `${composeBaseDir}/.env` : '.env')}
+                  envPath={effectiveEnvPath || '.env'}
                   onChangeEnvPath={setEnvPath}
                   envText={envText}
                   origEnvText={origEnvText}
