@@ -453,16 +453,17 @@ func applyStandaloneOverrides(payload map[string]any, origMounts any, ov *standa
 			payload["Volumes"] = anonVols
 		}
 		if prevMounts, ok := hc["Mounts"].([]any); ok && len(prevMounts) > 0 {
-			var keptTmpfs []any
+			var keptSpecial []any
 			for _, m := range prevMounts {
 				if mm, ok := m.(map[string]any); ok {
-					if typ, _ := mm["Type"].(string); strings.EqualFold(strings.TrimSpace(typ), "tmpfs") {
-						keptTmpfs = append(keptTmpfs, m)
+					typ := strings.TrimSpace(anyToString(mm["Type"]))
+					if typ != "" && !strings.EqualFold(typ, "bind") && !strings.EqualFold(typ, "volume") {
+						keptSpecial = append(keptSpecial, m)
 					}
 				}
 			}
-			if len(keptTmpfs) > 0 {
-				hc["Mounts"] = keptTmpfs
+			if len(keptSpecial) > 0 {
+				hc["Mounts"] = keptSpecial
 			} else {
 				delete(hc, "Mounts")
 			}

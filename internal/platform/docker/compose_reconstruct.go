@@ -1255,16 +1255,14 @@ func (a *Adapter) reconstructProjectCompose(ctx context.Context, projName string
 					continue
 				}
 				entry := p.ContainerPort
-				if p.HostPort != "" {
-					if p.HostIP != "" && p.HostIP != "0.0.0.0" && p.HostIP != "::" {
-						hostIP := p.HostIP
-						if strings.Contains(hostIP, ":") && !strings.HasPrefix(hostIP, "[") {
-							hostIP = "[" + hostIP + "]"
-						}
-						entry = hostIP + ":" + p.HostPort + ":" + p.ContainerPort
-					} else {
-						entry = p.HostPort + ":" + p.ContainerPort
+				if p.HostIP != "" && p.HostIP != "0.0.0.0" && p.HostIP != "::" {
+					hostIP := p.HostIP
+					if strings.Contains(hostIP, ":") && !strings.HasPrefix(hostIP, "[") {
+						hostIP = "[" + hostIP + "]"
 					}
+					entry = hostIP + ":" + p.HostPort + ":" + p.ContainerPort
+				} else if p.HostPort != "" {
+					entry = p.HostPort + ":" + p.ContainerPort
 				}
 				proto := strings.ToLower(strings.TrimSpace(p.Protocol))
 				if proto != "" && proto != "tcp" {
@@ -1566,6 +1564,14 @@ func RelocateComposeRelativePaths(rawYAML, oldWorkDir, newWorkDir string) string
 	resolveRelExplicit := func(rel string) (string, bool) {
 		trimmed := strings.TrimSpace(rel)
 		if trimmed == "." || trimmed == ".." || strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, "../") {
+			return joinOldDir(trimmed), true
+		}
+		// Docker 命名卷不允许包含路径分隔符；不含前导 ./ 但包含 / 的写法（如 config/nginx.conf）同样是相对宿主机路径
+		if strings.Contains(trimmed, "/") &&
+			!strings.HasPrefix(trimmed, "/") &&
+			!strings.HasPrefix(trimmed, "~") &&
+			!strings.HasPrefix(trimmed, "$") &&
+			!(len(trimmed) >= 2 && isASCIIAlphaByte(trimmed[0]) && trimmed[1] == ':') {
 			return joinOldDir(trimmed), true
 		}
 		return rel, false

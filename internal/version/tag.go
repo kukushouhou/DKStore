@@ -528,6 +528,9 @@ func SelectBestDisplayTag(currentTag string, matchedTags []string) string {
 		wantVariant = ""
 	} else if isPreChannel {
 		wantVariant = chVariant
+	} else if cur.Scheme == SchemeUnknown && curTrim != "" {
+		// 非数字且非 rolling/prerelease 通道的常见变体标签（如 alpine、slim），优先精确匹配同变体标准版本号（如 1.27.3-alpine）
+		wantVariant = strings.ToLower(curTrim)
 	}
 
 	var best ParsedTag
@@ -558,8 +561,8 @@ func SelectBestDisplayTag(currentTag string, matchedTags []string) string {
 		return best.Raw
 	}
 
-	// 若未命中同变体的标准数字版本，且当前是滚动标签或短系列浮动标签（如 :2 实际指向 2.1.2-alpine），放宽变体限制再尝试一次非预发布数字版本
-	if rules.Default().IsRollingTag(curTrim) || (cur.Scheme != SchemeUnknown && cur.Precision <= 2 && cur.Variant == "") {
+	// 若未命中同变体的标准数字版本，且当前是滚动标签、非预发布未知别名标签（如 lts/bookworm/alpine）或短系列浮动标签（如 :2 实际指向 2.1.2-alpine），放宽变体限制再尝试一次非预发布数字版本
+	if rules.Default().IsRollingTag(curTrim) || (cur.Scheme == SchemeUnknown && !isPreChannel) || (cur.Scheme != SchemeUnknown && cur.Precision <= 2 && cur.Variant == "") {
 		needPrefix := ""
 		if cur.Scheme != SchemeUnknown {
 			needPrefix = cur.CoreVersion()

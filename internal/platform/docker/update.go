@@ -1279,6 +1279,9 @@ func isHostMountSourceSyntax(src string) bool {
 	if strings.HasPrefix(src, "/") || strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../") || strings.HasPrefix(src, "~/") || strings.HasPrefix(src, "~\\") {
 		return true
 	}
+	if strings.ContainsAny(src, "/\\") {
+		return true
+	}
 	return len(src) >= 2 && src[1] == ':'
 }
 
