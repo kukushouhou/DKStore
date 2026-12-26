@@ -661,17 +661,22 @@ func (a *Adapter) inspectDSMDeletePlan(
 				if prof, det, dErr := a.dsmCli.GetContainerDetails(ctx, n); dErr == nil {
 					for _, m := range det.Mounts {
 						rw := m.RW == nil || *m.RW
-						if strings.EqualFold(strings.TrimSpace(m.Type), "volume") && strings.TrimSpace(m.Name) != "" {
-							putFile(platform.DeleteFileItem{
-								ID:            "volume:" + strings.TrimSpace(m.Name),
-								Kind:          platform.DeleteFileVolume,
-								Path:          strings.TrimSpace(m.Name),
-								Target:        strings.TrimSpace(m.Destination),
-								DefaultSelect: true,
-								Protected:     false,
-							})
-						} else if strings.TrimSpace(m.Source) != "" {
-							rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw, fromEngine: true})
+						switch strings.ToLower(strings.TrimSpace(m.Type)) {
+						case "volume":
+							if vn := strings.TrimSpace(m.Name); vn != "" {
+								putFile(platform.DeleteFileItem{
+									ID:            "volume:" + vn,
+									Kind:          platform.DeleteFileVolume,
+									Path:          vn,
+									Target:        strings.TrimSpace(m.Destination),
+									DefaultSelect: true,
+									Protected:     false,
+								})
+							}
+						case "bind", "":
+							if strings.TrimSpace(m.Source) != "" {
+								rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw, fromEngine: true})
+							}
 						}
 					}
 					for _, vb := range extractDSMVolumes(prof) {
@@ -764,17 +769,22 @@ func (a *Adapter) inspectDSMDeletePlan(
 					}
 					for _, m := range det.Mounts {
 						rw := m.RW == nil || *m.RW
-						if strings.EqualFold(strings.TrimSpace(m.Type), "volume") && strings.TrimSpace(m.Name) != "" {
-							putFile(platform.DeleteFileItem{
-								ID:            "volume:" + strings.TrimSpace(m.Name),
-								Kind:          platform.DeleteFileVolume,
-								Path:          strings.TrimSpace(m.Name),
-								Target:        strings.TrimSpace(m.Destination),
-								DefaultSelect: true,
-								Protected:     false,
-							})
-						} else if strings.TrimSpace(m.Source) != "" {
-							rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw, fromEngine: true})
+						switch strings.ToLower(strings.TrimSpace(m.Type)) {
+						case "volume":
+							if vn := strings.TrimSpace(m.Name); vn != "" {
+								putFile(platform.DeleteFileItem{
+									ID:            "volume:" + vn,
+									Kind:          platform.DeleteFileVolume,
+									Path:          vn,
+									Target:        strings.TrimSpace(m.Destination),
+									DefaultSelect: true,
+									Protected:     false,
+								})
+							}
+						case "bind", "":
+							if strings.TrimSpace(m.Source) != "" {
+								rawBinds = append(rawBinds, rawBindItem{src: m.Source, dst: m.Destination, rw: rw, fromEngine: true})
+							}
 						}
 					}
 					for _, vb := range extractDSMVolumes(prof) {
@@ -824,7 +834,34 @@ func (a *Adapter) inspectDSMDeletePlan(
 					DefaultSelect: true,
 					Protected:     false,
 				})
-			} else if spWork == "" {
+			} else if spWork != "" && spWork != "/" {
+				for _, fn := range []string{"compose.yaml", "docker-compose.yml", "docker-compose.yaml", "compose.yml"} {
+					if ex, isDir, sErr := a.dsmCli.statDSMPath(ctx, path.Join(spWork, fn)); sErr == nil && ex && !isDir {
+						fp := normWorkDir + "/" + fn
+						resolvedCfgFiles = append(resolvedCfgFiles, fp)
+						putFile(platform.DeleteFileItem{
+							ID:            "project_file:" + fp,
+							Kind:          platform.DeleteFileProjectDir,
+							Path:          fp,
+							Target:        fn,
+							DefaultSelect: true,
+							Protected:     false,
+						})
+					}
+				}
+				if ex, isDir, sErr := a.dsmCli.statDSMPath(ctx, path.Join(spWork, ".env")); sErr == nil && ex && !isDir {
+					fp := normWorkDir + "/.env"
+					resolvedCfgFiles = append(resolvedCfgFiles, fp)
+					putFile(platform.DeleteFileItem{
+						ID:            "project_file:" + fp,
+						Kind:          platform.DeleteFileProjectDir,
+						Path:          fp,
+						Target:        ".env",
+						DefaultSelect: true,
+						Protected:     false,
+					})
+				}
+			} else {
 				putFile(platform.DeleteFileItem{
 					ID:            "project_dir:" + normWorkDir,
 					Kind:          platform.DeleteFileProjectDir,
@@ -1171,34 +1208,44 @@ func (a *Adapter) PreviewComposeServiceRemoval(
 		if len(c.Mounts) > 0 {
 			for _, m := range c.Mounts {
 				rw := m.RW == nil || *m.RW
-				if strings.EqualFold(strings.TrimSpace(m.Type), "volume") && strings.TrimSpace(m.Name) != "" {
-					putFile(platform.DeleteFileItem{
-						ID:            "volume:" + strings.TrimSpace(m.Name),
-						Kind:          platform.DeleteFileVolume,
-						Path:          strings.TrimSpace(m.Name),
-						Target:        strings.TrimSpace(m.Destination),
-						DefaultSelect: true,
-						Protected:     false,
-					})
-				} else if strings.TrimSpace(m.Source) != "" {
-					putBind(m.Source, m.Destination, rw, true)
+				switch strings.ToLower(strings.TrimSpace(m.Type)) {
+				case "volume":
+					if vn := strings.TrimSpace(m.Name); vn != "" {
+						putFile(platform.DeleteFileItem{
+							ID:            "volume:" + vn,
+							Kind:          platform.DeleteFileVolume,
+							Path:          vn,
+							Target:        strings.TrimSpace(m.Destination),
+							DefaultSelect: true,
+							Protected:     false,
+						})
+					}
+				case "bind", "":
+					if strings.TrimSpace(m.Source) != "" {
+						putBind(m.Source, m.Destination, rw, true)
+					}
 				}
 			}
 		} else if cName != "" {
 			if prof, det, pErr := a.dsmCli.GetContainerDetails(ctx, cName); pErr == nil {
 				for _, m := range det.Mounts {
 					rw := m.RW == nil || *m.RW
-					if strings.EqualFold(strings.TrimSpace(m.Type), "volume") && strings.TrimSpace(m.Name) != "" {
-						putFile(platform.DeleteFileItem{
-							ID:            "volume:" + strings.TrimSpace(m.Name),
-							Kind:          platform.DeleteFileVolume,
-							Path:          strings.TrimSpace(m.Name),
-							Target:        strings.TrimSpace(m.Destination),
-							DefaultSelect: true,
-							Protected:     false,
-						})
-					} else if strings.TrimSpace(m.Source) != "" {
-						putBind(m.Source, m.Destination, rw, true)
+					switch strings.ToLower(strings.TrimSpace(m.Type)) {
+					case "volume":
+						if vn := strings.TrimSpace(m.Name); vn != "" {
+							putFile(platform.DeleteFileItem{
+								ID:            "volume:" + vn,
+								Kind:          platform.DeleteFileVolume,
+								Path:          vn,
+								Target:        strings.TrimSpace(m.Destination),
+								DefaultSelect: true,
+								Protected:     false,
+							})
+						}
+					case "bind", "":
+						if strings.TrimSpace(m.Source) != "" {
+							putBind(m.Source, m.Destination, rw, true)
+						}
 					}
 				}
 				for _, v := range extractDSMVolumes(prof) {

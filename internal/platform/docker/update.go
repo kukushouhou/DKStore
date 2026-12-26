@@ -913,7 +913,7 @@ func (a *Adapter) pullImageStreamOnce(
 		return "", "", io.ErrUnexpectedEOF
 	}
 	if !sawTerminalStatus {
-		if len(attemptLayers) == 0 && !sawCompletionSignal {
+		if !sawCompletionSignal {
 			return "", "", io.ErrUnexpectedEOF
 		}
 		for id := range attemptLayers {
@@ -1838,7 +1838,7 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			envFiles = nil
 		}
 	}
-	if targetEnvPath != defaultEnvPath && (wroteEnvFile || envExistedBefore) {
+	if (targetEnvPath != defaultEnvPath || len(envFiles) > 0) && (wroteEnvFile || envExistedBefore) {
 		hasTargetEnv := false
 		for _, ef := range envFiles {
 			if resolvePath(effectiveWorkDir, ef) == targetEnvPath {
@@ -1847,7 +1847,11 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			}
 		}
 		if !hasTargetEnv {
-			envFiles = append([]string{targetEnvPath}, envFiles...)
+			if wroteEnvFile {
+				envFiles = append(envFiles, targetEnvPath)
+			} else {
+				envFiles = append([]string{targetEnvPath}, envFiles...)
+			}
 		}
 	}
 

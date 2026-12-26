@@ -941,6 +941,8 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 				probeSharePaths = append(probeSharePaths,
 					path.Join(subShare, "compose.yaml"),
 					path.Join(subShare, "docker-compose.yml"),
+					path.Join(subShare, "docker-compose.yaml"),
+					path.Join(subShare, "compose.yml"),
 					path.Join(subShare, ".env"),
 				)
 			}
