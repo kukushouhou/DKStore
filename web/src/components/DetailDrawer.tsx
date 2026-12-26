@@ -97,17 +97,23 @@ export default function DetailDrawer({
       ? `${app.hostName} · ${t.home.projectSubPrefix}${projectName}`
       : app.hostName
 
+  const allowAppFallback = servicePool.length <= 1
+
   const renderRuleContent = (targetSvc: ServiceItem) => {
-    const igMode = targetSvc.ignoreMode || app.ignoreMode
-    const isIg = targetSvc.ignored || app.ignored || Boolean(igMode)
-    const pfx = targetSvc.ignorePrefix || app.ignorePrefix || ''
+    const igMode = allowAppFallback ? targetSvc.ignoreMode || app.ignoreMode : targetSvc.ignoreMode
+    const isIg = allowAppFallback
+      ? targetSvc.ignored || app.ignored || Boolean(igMode)
+      : Boolean(targetSvc.ignored) || Boolean(igMode)
+    const pfx = allowAppFallback
+      ? targetSvc.ignorePrefix || app.ignorePrefix || ''
+      : targetSvc.ignorePrefix || ''
     const policyMode =
       targetSvc.policyMode ??
-      app.policyMode ??
+      (allowAppFallback ? app.policyMode : undefined) ??
       (igMode === 'forever' ? 'forever' : pfx ? 'prefix' : 'all')
     const ignoredCount =
       targetSvc.ignoredCount ??
-      app.ignoredCount ??
+      (allowAppFallback ? app.ignoredCount : undefined) ??
       (igMode === 'this_version' && isIg ? 1 : 0)
 
     if (policyMode === 'forever') {
@@ -134,7 +140,7 @@ export default function DetailDrawer({
 
     const autoScope = detectAutoScopeTag(
       targetSvc.imageRef,
-      targetSvc.currentVersion || app.summaryCurrent,
+      allowAppFallback ? targetSvc.currentVersion || app.summaryCurrent : targetSvc.currentVersion,
     )
     if (autoScope) {
       return (
@@ -160,9 +166,11 @@ export default function DetailDrawer({
   const hasUpdate = svc
     ? (svc.kind === 'digest_update' || svc.kind === 'version_update') && !svc.ignored
     : false
-  const curVer = svc?.currentVersion || app.summaryCurrent || t.home.unknownCurrent
+  const curVer =
+    svc?.currentVersion || (allowAppFallback ? app.summaryCurrent : '') || t.home.unknownCurrent
   const curTime = formatDateTime(svc?.currentUpdatedAt)
-  const tgtVer = svc?.targetVersion || app.summaryTarget || t.home.newImageDetected
+  const tgtVer =
+    svc?.targetVersion || (allowAppFallback ? app.summaryTarget : '') || t.home.newImageDetected
   const tgtTime = formatDateTime(svc?.targetUpdatedAt)
   const isCaution = app.group === 'caution' || svc?.category === 'caution'
   const showPrimaryUpdateBtn = Boolean(svc && onUpdateNow && (hasUpdate || updatingNow))
@@ -351,11 +359,13 @@ export default function DetailDrawer({
             if (svc.kind === 'uncomparable') {
               return <Typography.Text type="secondary">{t.detail.uncomparable}</Typography.Text>
             }
-            const igMode = svc.ignoreMode || app.ignoreMode
-            const pfx = svc.ignorePrefix || app.ignorePrefix || ''
+            const igMode = allowAppFallback ? svc.ignoreMode || app.ignoreMode : svc.ignoreMode
+            const pfx = allowAppFallback
+              ? svc.ignorePrefix || app.ignorePrefix || ''
+              : svc.ignorePrefix || ''
             const svcPolicyMode =
               svc.policyMode ??
-              app.policyMode ??
+              (allowAppFallback ? app.policyMode : undefined) ??
               (igMode === 'forever' ? 'forever' : pfx ? 'prefix' : 'all')
             if (svcPolicyMode === 'forever') {
               return (
@@ -373,8 +383,11 @@ export default function DetailDrawer({
             }
             const svcIgnoredCount =
               svc.ignoredCount ??
-              app.ignoredCount ??
-              (igMode === 'this_version' && (svc.ignored || app.ignored) ? 1 : 0)
+              (allowAppFallback ? app.ignoredCount : undefined) ??
+              (igMode === 'this_version' &&
+              (allowAppFallback ? svc.ignored || app.ignored : Boolean(svc.ignored))
+                ? 1
+                : 0)
             if (svc.ignored || svcIgnoredCount > 0) {
               return (
                 <Tag color="default" variant="filled" style={{ margin: 0 }}>

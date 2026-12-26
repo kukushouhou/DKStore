@@ -598,6 +598,11 @@ function VersionPickerModalBody({
     resetListViewport()
   }
 
+  const serviceRef = useRef(service)
+  useEffect(() => {
+    serviceRef.current = service
+  }, [service])
+
   const tagsLoadedForKeyRef = useRef<string>('')
   useEffect(() => {
     if (tab !== 'version') {
@@ -610,7 +615,7 @@ function VersionPickerModalBody({
     }
 
     let cancelled = false
-    const initTag = cleanInitialTag(service, initialSelectedTag)
+    const initTag = cleanInitialTag(serviceRef.current, initialSelectedTag)
     setLoading(true)
 
     ;(async () => {
@@ -652,6 +657,7 @@ function VersionPickerModalBody({
         }
       } catch (e) {
         if (!cancelled) {
+          tagsLoadedForKeyRef.current = fetchKey
           setAllTags([])
           setCandidates(undefined)
           showApiError(e)
@@ -665,7 +671,7 @@ function VersionPickerModalBody({
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [service, initialSelectedTag, tab])
+  }, [service.key, initialSelectedTag, tab])
 
   // 加载单容器 YAML 配置（Case A，排除由独立单容器临时切换过来的内存迁移态）
   useEffect(() => {
