@@ -365,6 +365,7 @@ function CreateContainerModalBody({
     if (lastResolvedRepoRef.current === resolveKey) return
 
     let cancelled = false
+    userEditedTagRef.current = false
     setResolvingTag(true)
     setSelectedTag('')
     setResolvedHint('')

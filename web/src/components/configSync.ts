@@ -2330,7 +2330,11 @@ export function buildComposeYamlFromConfig(
         const boolVal = fVal ? fVal.toLowerCase() !== 'false' : true
         if (boolVal) lines.push(`    ${boolMap[fName]}: true`)
       } else if (scalarMap[fName] && fVal) {
-        lines.push(`    ${scalarMap[fName]}: ${formatYamlScalar(fVal)}`)
+        const composeKey = scalarMap[fName]
+        const isBareNum =
+          (composeKey === 'pids_limit' && /^-?\d+$/.test(fVal)) ||
+          (composeKey === 'cpus' && /^\d+(?:\.\d+)?$/.test(fVal))
+        lines.push(`    ${composeKey}: ${isBareNum ? fVal : formatYamlScalar(fVal)}`)
       } else if (listMap[fName] && fVal) {
         const composeKey = listMap[fName]
         const arr = collectedLists.get(composeKey) ?? []

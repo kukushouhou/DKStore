@@ -1021,10 +1021,14 @@ func (s *Service) ReevaluateLocalServices(ctx context.Context, serviceKeys []str
 
 		if mf == nil {
 			for i := range cachedEntries {
-				if cachedEntries[i].Name == ref.Tag && (cachedEntries[i].RepoDigest != "" || cachedEntries[i].ConfigDigest != "") {
-					mf = &registry.ManifestResult{
-						RepoDigest:   cachedEntries[i].RepoDigest,
-						ConfigDigest: cachedEntries[i].ConfigDigest,
+				if cachedEntries[i].Name == ref.Tag {
+					platDigest := registry.LookupPlatformDigest(cachedEntries[i].PlatformDigests, svcPlat)
+					if cachedEntries[i].RepoDigest != "" || cachedEntries[i].ConfigDigest != "" || platDigest != "" {
+						mf = &registry.ManifestResult{
+							RepoDigest:     cachedEntries[i].RepoDigest,
+							PlatformDigest: platDigest,
+							ConfigDigest:   cachedEntries[i].ConfigDigest,
+						}
 					}
 					break
 				}

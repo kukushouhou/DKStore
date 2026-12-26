@@ -577,6 +577,10 @@ func (c *Client) probeWithExplicitCred(
 	}
 	tok, _, tokErr := c.acquireBearerTokenForTarget(ctx, targetURL, www, cred)
 	if tokErr != nil || tok == "" {
+		var re *RegistryError
+		if errors.As(tokErr, &re) && re.Kind != ErrAuthRequired {
+			return 0, re
+		}
 		return http.StatusUnauthorized, classifyHTTPStatus(regHost, http.StatusUnauthorized)
 	}
 	// 若仅为命名空间探针（无具体 repo），成功通过 Basic Auth 换取 Bearer Token 即证明账号与令牌本身有效

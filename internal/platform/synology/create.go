@@ -297,24 +297,32 @@ func (a *Adapter) CheckHostPorts(ctx context.Context, candidatePorts []platform.
 			if proto == "" {
 				proto = "tcp"
 			}
-			if isExempt {
-				if isRunning {
-					if proto == "udp" {
-						runningExemptUDP[hp] = true
-					} else {
-						runningExemptTCP[hp] = true
-					}
-					k := fmt.Sprintf("%d/%s", hp, proto)
-					if !seenSelfExempt[k] {
-						seenSelfExempt[k] = true
-						selfExemptList = append(selfExemptList, k)
-					}
-				}
+			var protos []string
+			if proto == "tcp_udp" || proto == "tcp/udp" {
+				protos = []string{"tcp", "udp"}
 			} else {
-				if proto == "udp" {
-					otherUDPUsed[hp] = true
+				protos = []string{proto}
+			}
+			for _, pr := range protos {
+				if isExempt {
+					if isRunning {
+						if pr == "udp" {
+							runningExemptUDP[hp] = true
+						} else {
+							runningExemptTCP[hp] = true
+						}
+						k := fmt.Sprintf("%d/%s", hp, pr)
+						if !seenSelfExempt[k] {
+							seenSelfExempt[k] = true
+							selfExemptList = append(selfExemptList, k)
+						}
+					}
 				} else {
-					otherTCPUsed[hp] = true
+					if pr == "udp" {
+						otherUDPUsed[hp] = true
+					} else {
+						otherTCPUsed[hp] = true
+					}
 				}
 			}
 		}
@@ -862,7 +870,8 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 		}, nil
 	}
 
-	// 若路径是存储空间根（如 /volume1），列出落在该存储空间上的全部共享文件夹
+	// 若路径是存储空间根（如 /volume1），列出落在该存储空间上的全部共享文件夹；
+	// 仅当确实命中了属于该存储空间的共享文件夹（len(dirs) > 0）时提前返回，避免将名为 /volumes 的共享文件夹误判为存储空间根。
 	if strings.Count(strings.Trim(clean, "/"), "/") == 0 && strings.HasPrefix(clean, "/volume") {
 		var dirs []string
 		for _, sh := range shares {
@@ -871,12 +880,14 @@ func (a *Adapter) listDSMHostDirsViaFileStation(ctx context.Context, dirPath str
 				dirs = append(dirs, path.Base(rp))
 			}
 		}
-		sort.Strings(dirs)
-		return &platform.ComposeHostDirList{
-			Path:     clean,
-			Dirs:     dirs,
-			Writable: false,
-		}, nil
+		if len(dirs) > 0 {
+			sort.Strings(dirs)
+			return &platform.ComposeHostDirList{
+				Path:     clean,
+				Dirs:     dirs,
+				Writable: false,
+			}, nil
+		}
 	}
 
 	sp, rp, ok := resolveDSMSharePathWithShares(shares, clean)

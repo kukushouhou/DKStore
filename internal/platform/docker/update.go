@@ -655,6 +655,7 @@ func (a *Adapter) pullImageStreamOnce(
 	prevWasOverwrite := false
 	eventCount := 0
 	sawTerminalStatus := false
+	sawCompletionSignal := false
 	attemptLayers := make(map[string]bool)
 	dec := json.NewDecoder(resp.Body)
 	for {
@@ -681,6 +682,12 @@ func (a *Adapter) pullImageStreamOnce(
 		stLower := strings.ToLower(ev.Status)
 		if strings.HasPrefix(stLower, "status:") {
 			sawTerminalStatus = true
+			sawCompletionSignal = true
+		} else if strings.HasPrefix(stLower, "digest:") ||
+			strings.Contains(stLower, "pull complete") ||
+			strings.Contains(stLower, "downloaded newer image") ||
+			strings.Contains(stLower, "image is up to date") {
+			sawCompletionSignal = true
 		}
 		isLayerEv := ev.ID != "" && len(ev.ID) <= 16 && !strings.Contains(ev.ID, ":") &&
 			(strings.Contains(stLower, "waiting") ||
@@ -906,6 +913,9 @@ func (a *Adapter) pullImageStreamOnce(
 		return "", "", io.ErrUnexpectedEOF
 	}
 	if !sawTerminalStatus {
+		if len(attemptLayers) == 0 && !sawCompletionSignal {
+			return "", "", io.ErrUnexpectedEOF
+		}
 		for id := range attemptLayers {
 			if ls := layers[id]; ls != nil && !ls.done {
 				return "", "", io.ErrUnexpectedEOF
@@ -1815,8 +1825,8 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 			var validEnv []string
 			for _, ef := range envFiles {
 				fullEnv := resolvePath(project.WorkingDir, ef)
-				if oldDefaultEnv != "" && normalizeComposePosixPath(fullEnv) == oldDefaultEnv {
-					// 已另存至新目录：跳过旧目录默认 .env，避免显式 --env-file 覆盖新目录重定位后的 .env
+				if (wroteEnvFile || envExistedBefore) && oldDefaultEnv != "" && normalizeComposePosixPath(fullEnv) == oldDefaultEnv {
+					// 新目录已有或刚写入目标 .env 时跳过旧目录默认 .env，避免显式 --env-file 覆盖新目录重定位后的 .env
 					continue
 				}
 				if _, eErr := a.tr.ReadFile(ctx, fullEnv); eErr == nil {

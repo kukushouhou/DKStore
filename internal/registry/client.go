@@ -3698,6 +3698,11 @@ func selectPlatformIndex(host string, cands []string) int {
 	return -1
 }
 
+// LookupPlatformDigest 从 PlatformDigests 映射中按宿主机平台（如 linux/amd64）匹配对应的单架构摘要。
+func LookupPlatformDigest(m map[string]string, host string) string {
+	return lookupPlatformDigest(m, host)
+}
+
 func lookupPlatformDigest(m map[string]string, host string) string {
 	if len(m) == 0 {
 		return ""
