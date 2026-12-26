@@ -1653,11 +1653,24 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 		targetTag = ""
 	}
 	// 判断是否仅为配置修改（未更换镜像与标签）：不强制直连上游 CheckManifest（支持本地/离线镜像）且保留已解析版本
+	// 注意：OCI 镜像标签与摘要严格区分大小写，仅仓库名部分允许忽略大小写比较。
 	imageUnchanged := false
 	if customImgRef == "" && targetTag == "" {
 		imageUnchanged = true
-	} else if customImgRef != "" && strings.EqualFold(strings.TrimSpace(curImageRef), customImgRef) {
-		imageUnchanged = true
+	} else if customImgRef != "" {
+		curTrim := strings.TrimSpace(curImageRef)
+		if curTrim == customImgRef {
+			imageUnchanged = true
+		} else {
+			curBase, curDigest, curHasAt := strings.Cut(curTrim, "@")
+			newBase, newDigest, newHasAt := strings.Cut(customImgRef, "@")
+			curRepo, curTag := splitRefAndTag(curBase)
+			newRepo, newTag := splitRefAndTag(newBase)
+			if curHasAt == newHasAt && curDigest == newDigest &&
+				curRepo != "" && strings.EqualFold(curRepo, newRepo) && curTag == newTag {
+				imageUnchanged = true
+			}
+		}
 	} else if targetTag != "" && curImageRef != "" {
 		if _, curTag := splitRefAndTag(curImageRef); curTag != "" && curTag == targetTag {
 			imageUnchanged = true
@@ -2761,15 +2774,17 @@ func (s *Service) finalizeSucceededServiceJob(j *Job, tracker *jobProgressTracke
 		res.ContainerState, res.ContainerState,
 		string(targetTagsJSON), finished, j.ServiceKey,
 	)
-	_, _ = s.st.DB.ExecContext(fCtx, `
-		UPDATE finding
-		SET kind='none', category='', reason='',
-		    current_version=?, current_resolved_tag=?,
-		    target_version='', target_resolved_tag='', target_ref='', target_digest='',
-		    target_tags_json=NULL, hint='', error_kind='', error_msg='', checked_at=?
-		WHERE service_key=?`,
-		newDisplayVer, newResolvedTag, finished, j.ServiceKey,
-	)
+	if !(j.localImageOnly && imageChanged == 0) {
+		_, _ = s.st.DB.ExecContext(fCtx, `
+			UPDATE finding
+			SET kind='none', category='', reason='',
+			    current_version=?, current_resolved_tag=?,
+			    target_version='', target_resolved_tag='', target_ref='', target_digest='',
+			    target_tags_json=NULL, hint='', error_kind='', error_msg='', checked_at=?
+			WHERE service_key=?`,
+			newDisplayVer, newResolvedTag, finished, j.ServiceKey,
+		)
+	}
 	if s.hosts != nil {
 		s.hosts.RefreshRuntimeAsync(j.HostID)
 	}

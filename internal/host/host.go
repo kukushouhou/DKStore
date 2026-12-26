@@ -241,10 +241,12 @@ func (r *Registry) RefreshRuntimeAsync(hostID string) {
 	go func() {
 		defer r.bgWg.Done()
 		for {
-			cCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, _ = r.ListRuntimeContainers(cCtx, key, true)
-			_, _ = r.ListHostMetrics(cCtx, key)
-			cancel()
+			rtCtx, rtCancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = r.ListRuntimeContainers(rtCtx, key, true)
+			rtCancel()
+			mCtx, mCancel := context.WithTimeout(ctx, 15*time.Second)
+			_, _ = r.ListHostMetrics(mCtx, key)
+			mCancel()
 
 			r.rtMu.Lock()
 			if r.bgRefreshPending[key] && r.bgEnabled && r.bgCtx != nil && r.bgCtx.Err() == nil {
@@ -953,7 +955,7 @@ func (r *Registry) ListRuntimeContainers(ctx context.Context, hostIDFilter strin
 				if len(apps) > 0 {
 					perHost[idx] = apps
 				}
-			} else if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, errRuntimeAdapterEvicted) {
+			} else if ctx.Err() == nil && !errors.Is(err, errRuntimeAdapterEvicted) {
 				wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				r.MarkOffline(wCtx, item.ID, err)
 				wCancel()
@@ -1451,7 +1453,7 @@ func (r *Registry) ListHostMetrics(ctx context.Context, hostIDFilter string) ([]
 			defer cancel()
 			st, qErr := r.querySingleHostMetrics(hCtx, item)
 			if qErr != nil {
-				if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(qErr, errRuntimeAdapterEvicted) {
+				if ctx.Err() == nil && !errors.Is(qErr, errRuntimeAdapterEvicted) {
 					wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 					r.MarkOffline(wCtx, item.ID, qErr)
 					wCancel()
@@ -1543,7 +1545,7 @@ func (r *Registry) RefreshHostsInfo(ctx context.Context) ([]Host, error) {
 
 			ad, wasWarm, release, err := r.acquireRuntimeAdapter(hCtx, item.ID)
 			if err != nil {
-				if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, errRuntimeAdapterEvicted) {
+				if ctx.Err() == nil && !errors.Is(err, errRuntimeAdapterEvicted) {
 					wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 					r.MarkOffline(wCtx, item.ID, err)
 					wCancel()
@@ -1563,7 +1565,7 @@ func (r *Registry) RefreshHostsInfo(ctx context.Context) ([]Host, error) {
 					}
 				}
 				if pErr != nil {
-					if !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(pErr, errRuntimeAdapterEvicted) {
+					if ctx.Err() == nil && !errors.Is(pErr, errRuntimeAdapterEvicted) {
 						wCtx, wCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 						r.MarkOffline(wCtx, item.ID, pErr)
 						wCancel()

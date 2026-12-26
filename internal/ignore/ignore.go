@@ -327,10 +327,9 @@ func (s *Service) AddIgnoredVersion(ctx context.Context, serviceKeys []string, t
 			FROM finding WHERE service_key=?`, sk).Scan(&fKind, &fDigest, &fCurVer, &fCurResolved, &fVer, &fResolved)
 
 		// 同版本号重新发布（digest_update 且目标版本与当前运行版本相同）：仅按本次 targetDigest 忽略这一版构建，不将当前运行版本号写入 IgnoredTags
-		isSameVerRebuild := fKind == "digest_update" && (
-			(tTag != "" && ((fCurVer != "" && SameVersionTag(tTag, fCurVer)) || (fCurResolved != "" && SameVersionTag(tTag, fCurResolved)))) ||
-				(fVer != "" && fCurVer != "" && SameVersionTag(fVer, fCurVer)) ||
-				(fResolved != "" && fCurResolved != "" && SameVersionTag(fResolved, fCurResolved)))
+		// 若调用方显式指定了与当前运行版本不同的 tTag，不得因 finding 恰好是同版本 digest_update 而丢弃 tTag。
+		isSameVerRebuild := fKind == "digest_update" && ((tTag != "" && ((fCurVer != "" && SameVersionTag(tTag, fCurVer)) || (fCurResolved != "" && SameVersionTag(tTag, fCurResolved)))) ||
+			(tTag == "" && ((fVer != "" && fCurVer != "" && SameVersionTag(fVer, fCurVer)) || (fResolved != "" && fCurResolved != "" && SameVersionTag(fResolved, fCurResolved)))))
 		if isSameVerRebuild {
 			tTag = ""
 			if tDigest == "" {

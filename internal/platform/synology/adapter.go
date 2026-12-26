@@ -395,6 +395,9 @@ func (a *Adapter) UpdateService(
 	}
 
 	if req.LocalImageOnly {
+		if isCLICompose {
+			return nil, dsmCLIComposeUnsupportedErr()
+		}
 		if _, lErr := a.verifyLocalRollbackImage(ctx, repo, tag, req.LocalImageID); lErr != nil {
 			return nil, lErr
 		}
@@ -983,7 +986,8 @@ func (a *Adapter) recreateStandalone(
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: "empty container profile for " + cName}
 	}
 	wasRunning := origDet.State.Running
-	if strings.TrimSpace(profileLabelValue(origProfile, "com.docker.compose.project")) != "" {
+	if strings.TrimSpace(profileLabelValue(origProfile, "com.docker.compose.project")) != "" ||
+		strings.TrimSpace(origDet.Config.Labels["com.docker.compose.project"]) != "" {
 		return nil, dsmCLIComposeUnsupportedErr()
 	}
 	hasExtraMounts := hasDSMExtraEngineBindMount(origProfile, origDet)
@@ -1276,7 +1280,8 @@ func (a *Adapter) GetStandaloneConfig(ctx context.Context, appName, serviceName 
 	if prof == nil {
 		return nil, fmt.Errorf("empty container profile for %s", cName)
 	}
-	if strings.TrimSpace(profileLabelValue(prof, "com.docker.compose.project")) != "" {
+	if strings.TrimSpace(profileLabelValue(prof, "com.docker.compose.project")) != "" ||
+		strings.TrimSpace(det.Config.Labels["com.docker.compose.project"]) != "" {
 		return &platform.StandaloneConfig{
 			Editable: false,
 			Reason:   dsmCLIComposeUnsupportedErr().Message,
