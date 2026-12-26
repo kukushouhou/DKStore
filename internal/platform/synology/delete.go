@@ -2082,11 +2082,13 @@ func (c *dsmClient) cleanOrphanVolumes(ctx context.Context, preferredSharePath s
 	return firstErr
 }
 
+var errDSMImageDeleteSkipped = errors.New("dsm image delete skipped")
+
 // DeleteImage 通过 SYNO.Docker.Image 删除本地未被其他容器占用的镜像标签。
 func (c *dsmClient) DeleteImage(ctx context.Context, imageRef string) error {
 	raw := strings.TrimSpace(imageRef)
 	if raw == "" || strings.Contains(raw, "$") || strings.HasSuffix(raw, ":") || strings.HasSuffix(raw, "@") {
-		return nil
+		return errDSMImageDeleteSkipped
 	}
 	// 无显式标签的纯摘要引用（如 nginx@sha256:...）禁止默认补 latest 误删无关镜像
 	if at := strings.Index(raw, "@"); at >= 0 {
@@ -2094,13 +2096,13 @@ func (c *dsmClient) DeleteImage(ctx context.Context, imageRef string) error {
 		lastSlash := strings.LastIndex(beforeAt, "/")
 		colon := strings.LastIndex(beforeAt, ":")
 		if colon <= lastSlash {
-			return nil
+			return errDSMImageDeleteSkipped
 		}
 		raw = beforeAt
 	}
 	repo, tag := splitDSMRepoTag(raw)
 	if strings.TrimSpace(repo) == "" || strings.TrimSpace(tag) == "" {
-		return nil
+		return errDSMImageDeleteSkipped
 	}
 	regURL, strippedRepo := splitDSMRegistryAndRepo(repo)
 	if strippedRepo == "" {

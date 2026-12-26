@@ -1397,14 +1397,14 @@ func computeServiceScopePrefix(ref version.ParsedRef) string {
 	if curTag.Scheme == version.SchemeUnknown {
 		return ""
 	}
-	if curTag.Precision == 1 || curTag.Precision == 2 {
-		return curTag.CoreVersion()
-	}
 	if dbRule, _ := rules.Default().MatchDatabase(ref.Registry, ref.Repository); dbRule != nil {
 		if dbRule.Series == "minor" && curTag.Precision >= 2 {
 			return fmt.Sprintf("%d.%d", curTag.Major, curTag.Minor)
 		}
 		return strconv.Itoa(curTag.Major)
+	}
+	if curTag.Precision == 1 || curTag.Precision == 2 {
+		return curTag.CoreVersion()
 	}
 	return ""
 }

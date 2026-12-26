@@ -1553,7 +1553,11 @@ func (a *Adapter) MigrateStandaloneToCompose(
 	onProgress func(platform.PullProgress),
 ) (*platform.UpdateResult, error) {
 	if a.dock != nil {
-		return a.dock.MigrateStandaloneToCompose(ctx, containerName, req, onProgress)
+		res, err := a.dock.MigrateStandaloneToCompose(ctx, containerName, req, onProgress)
+		if err == nil {
+			a.invalidateProjectCache()
+		}
+		return res, err
 	}
 	if a.dsmCli == nil {
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(i18n.NewHostError("dsm.not_configured", nil))}
@@ -1724,6 +1728,8 @@ func (a *Adapter) MigrateStandaloneToCompose(
 		return nil, &platform.UpdateError{Code: "recreate_failed", Message: biErr(err)}
 	}
 
+	// 上方已完成本地镜像命中检查与缺失镜像预拉取，清空 RegistryAuths 防止 CreateComposeProject 在停删原容器后强行二次联网拉取
+	req.RegistryAuths = nil
 	res, createErr := a.CreateComposeProject(ctx, req, onProgress)
 	if createErr != nil {
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dsmDefaultTimeout)

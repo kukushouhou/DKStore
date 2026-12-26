@@ -668,9 +668,10 @@ func (r *Registry) saveHostRuntimeSnapshot(ctx context.Context, hostID string, w
 		return
 	}
 	now := time.Now().Unix()
+	snapUpdatedAt := now
 	toSave := apps
 
-	// 若本次是仅拉取列表（wantStats=false），且库中有 60 秒内的近期资源统计，保留原有的 CPU/内存采样数据避免冲掉快照中的数值
+	// 若本次是仅拉取列表（wantStats=false），且库中有 60 秒内的近期资源统计，保留原有的 CPU/内存采样数据并沿用原采样时间戳，避免旧统计被无限续命
 	if !wantStats && len(apps) > 0 {
 		var prevJSON string
 		var prevAt int64
@@ -678,6 +679,7 @@ func (r *Registry) saveHostRuntimeSnapshot(ctx context.Context, hostID string, w
 			var prevTrees []platform.AppRuntimeTree
 			if json.Unmarshal([]byte(prevJSON), &prevTrees) == nil && len(prevTrees) > 0 {
 				toSave = mergeRuntimeStats(apps, prevTrees)
+				snapUpdatedAt = prevAt
 			}
 		}
 	}
@@ -697,7 +699,7 @@ func (r *Registry) saveHostRuntimeSnapshot(ctx context.Context, hostID string, w
 		ON CONFLICT(host_id) DO UPDATE SET
 			trees_json=excluded.trees_json,
 			updated_at=excluded.updated_at`,
-		hostID, string(b), now,
+		hostID, string(b), snapUpdatedAt,
 	)
 	_, _ = r.st.DB.ExecContext(wCtx, `UPDATE host SET status='online', last_error='', last_seen_at=? WHERE id=?`, now, hostID)
 
@@ -749,24 +751,29 @@ func mergeRuntimeStats(fresh []platform.AppRuntimeTree, prev []platform.AppRunti
 		cpContainers := make([]platform.ContainerRuntimeStat, len(f.Containers))
 		var cpuSum float64
 		var memSum int64
+		allRunningMatched := true
 		for j, fc := range f.Containers {
 			k := fc.ID
 			if k == "" {
 				k = fc.Name
 			}
-			if pc, exists := cByID[k]; exists && fc.State == "running" {
-				fc.CPUPercent = pc.CPUPercent
-				fc.MemUsage = pc.MemUsage
-				fc.MemLimit = pc.MemLimit
-				cpuSum += pc.CPUPercent
-				memSum += pc.MemUsage
+			if fc.State == "running" {
+				if pc, exists := cByID[k]; exists {
+					fc.CPUPercent = pc.CPUPercent
+					fc.MemUsage = pc.MemUsage
+					fc.MemLimit = pc.MemLimit
+					cpuSum += pc.CPUPercent
+					memSum += pc.MemUsage
+				} else {
+					allRunningMatched = false
+				}
 			}
 			cpContainers[j] = fc
 		}
 		cpApp.Containers = cpContainers
 		cpApp.CPUPercent = math.Round(cpuSum*100) / 100
 		cpApp.MemUsage = memSum
-		cpApp.StatsReady = true
+		cpApp.StatsReady = allRunningMatched
 		out[i] = cpApp
 	}
 	return out
