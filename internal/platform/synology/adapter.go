@@ -1069,11 +1069,24 @@ func (a *Adapter) recreateStandalone(
 
 	expectedID := ""
 	if req.LocalImageOnly {
-		matchedID, lErr := a.verifyLocalRollbackImage(ctx, repo, tag, req.LocalImageID)
-		if lErr != nil {
-			return nil, lErr
+		if fullReq != nil {
+			// 纯配置修改优先解析宿主机本地 repo:tag 实际指向的镜像 ID（兼容同标签已被拉新的场景），未命中（如裸 sha256 摘要）时再回退 oldImageID
+			if imgs, lErr := a.dsmCli.ListImages(ctx); lErr == nil {
+				expectedID = findImageID(imgs, repo, tag)
+			}
+			if expectedID == "" {
+				expectedID = oldImageID
+			}
+			if expectedID == "" {
+				expectedID = req.LocalImageID
+			}
+		} else {
+			matchedID, lErr := a.verifyLocalRollbackImage(ctx, repo, tag, req.LocalImageID)
+			if lErr != nil {
+				return nil, lErr
+			}
+			expectedID = matchedID
 		}
-		expectedID = matchedID
 	} else {
 		if err := a.dsmCli.PullImage(ctx, repo, tag, authUser, authPass, onProgress); err != nil {
 			return nil, &platform.UpdateError{
@@ -1719,6 +1732,8 @@ func (a *Adapter) UpdateStandaloneConfig(
 		ExpectedImageID: req.ExpectedImageID,
 		OldImageRef:     req.OldImageRef,
 		TargetImageRef:  req.TargetImageRef,
+		LocalImageOnly:  req.LocalImageOnly,
+		LocalImageID:    req.LocalImageID,
 		RegistryAuthB64: req.RegistryAuthB64,
 		StartAfter:      req.StartAfter,
 	}

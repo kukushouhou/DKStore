@@ -262,6 +262,8 @@ type StandaloneUpdateRequest struct {
 	ExpectedImageID string
 	OldImageRef     string
 	TargetImageRef  string
+	LocalImageOnly  bool
+	LocalImageID    string
 	RegistryAuthB64 string
 	MirrorAuths     map[string]string
 	LayerSizes      map[string]int64

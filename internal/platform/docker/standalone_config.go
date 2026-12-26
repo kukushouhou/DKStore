@@ -221,17 +221,50 @@ func (a *Adapter) UpdateStandaloneConfig(
 	}
 	addLog("precheck ok: container=%s image=%s wasRunning=%v wantRunning=%v", shortID(targetContainerID), shortID(curImageID), wasRunning, wantRunning)
 
-	emit(platform.PullProgress{
-		Phase:      "pulling",
-		StatusText: "Pulling image " + req.TargetImageRef,
-		Percent:    0,
-		LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", req.TargetImageRef),
-	})
-	newImageID, newRepoDigest, err := a.pullImageWithMirrorPairsAndAuth(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.MirrorAuths, req.LayerSizes, req.MirrorPairs, emit)
-	if err != nil {
-		return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
+	var (
+		newImageID    string
+		newRepoDigest string
+	)
+	if req.LocalImageOnly {
+		// 先解析 TargetImageRef 在宿主机本地实际指向的镜像 ID 与摘要，避免同标签已被其他任务拉新时与 curImageID 不一致导致 verify_failed 误回滚
+		if strings.TrimSpace(req.TargetImageRef) != "" {
+			var ii imageInspect
+			if iErr := a.getJSON(ctx, "/images/"+url.PathEscape(req.TargetImageRef)+"/json", &ii); iErr == nil && ii.ID != "" {
+				newImageID = ii.ID
+				for _, rd := range ii.RepoDigests {
+					if idx := strings.Index(rd, "@"); idx >= 0 {
+						newRepoDigest = rd[idx+1:]
+						break
+					}
+				}
+			}
+		}
+		if newImageID == "" {
+			newImageID = curImageID
+		}
+		if newImageID == "" {
+			newImageID = req.LocalImageID
+		}
+		emit(platform.PullProgress{
+			Phase:      "recreating",
+			StatusText: "Reusing existing local image",
+			Percent:    85,
+			LogChunk:   fmt.Sprintf("Image unchanged, reusing existing local image %s ...\r\n", shortID(newImageID)),
+		})
+		addLog("image unchanged, skipping remote pull: id=%s", shortID(newImageID))
+	} else {
+		emit(platform.PullProgress{
+			Phase:      "pulling",
+			StatusText: "Pulling image " + req.TargetImageRef,
+			Percent:    0,
+			LogChunk:   fmt.Sprintf("Pulling image %s ...\r\n", req.TargetImageRef),
+		})
+		newImageID, newRepoDigest, err = a.pullImageWithMirrorPairsAndAuth(ctx, execTr, req.TargetImageRef, req.RegistryAuthB64, req.MirrorAuths, req.LayerSizes, req.MirrorPairs, emit)
+		if err != nil {
+			return nil, &platform.UpdateError{Code: "pull_failed", Message: i18n.DetailOf(err)}
+		}
+		addLog("image pulled: id=%s digest=%s", shortID(newImageID), newRepoDigest)
 	}
-	addLog("image pulled: id=%s digest=%s", shortID(newImageID), newRepoDigest)
 
 	emit(platform.PullProgress{
 		Phase:      "recreating",

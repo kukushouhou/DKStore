@@ -1017,6 +1017,12 @@ export function parseDockerRunCommand(
       i++
       continue
     }
+    // 拆解常见组合短参数（如 -dp 8080:80、-dv /a:/b、-de K=V、-du 1000:1000、-dh host）
+    const comboShort = t.match(/^-([dit]+)([pveuh])(.*)$/)
+    if (comboShort) {
+      toks[i] = `-${comboShort[2]}${comboShort[3]}`
+      continue
+    }
     if (t === '--privileged') {
       out.privileged = true
       i++

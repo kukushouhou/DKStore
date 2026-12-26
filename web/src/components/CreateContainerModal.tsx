@@ -853,14 +853,27 @@ function CreateContainerModalBody({
             containerPort: p.containerPort,
             protocol: (p.protocol || 'tcp').toLowerCase(),
           }))
+          const usedLeaves = new Set<string>()
           defVols = (defs.volumes ?? []).map((volPath) => {
             const cPath = volPath || '/data'
-            const subLeaf =
-              cPath
-                .split('/')
-                .filter(Boolean)
-                .pop()
-                ?.replace(/[^a-zA-Z0-9_.-]+/g, '-') || 'data'
+            const segs = cPath
+              .split('/')
+              .filter(Boolean)
+              .map((s) => s.replace(/[^a-zA-Z0-9_.-]+/g, '-'))
+              .filter(Boolean)
+            const baseLeaf = segs[segs.length - 1] || 'data'
+            let subLeaf = baseLeaf
+            if (usedLeaves.has(subLeaf.toLowerCase())) {
+              const parentLeaf = segs.length >= 2 ? `${segs[segs.length - 2]}-${baseLeaf}` : ''
+              if (parentLeaf && !usedLeaves.has(parentLeaf.toLowerCase())) {
+                subLeaf = parentLeaf
+              } else {
+                let seq = 2
+                while (usedLeaves.has(`${baseLeaf}-${seq}`.toLowerCase())) seq += 1
+                subLeaf = `${baseLeaf}-${seq}`
+              }
+            }
+            usedLeaves.add(subLeaf.toLowerCase())
             const defaultHostPath =
               effectiveMode === 'compose' && cleanDir ? `${cleanDir}/${subLeaf}` : ''
             return {

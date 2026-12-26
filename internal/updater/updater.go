@@ -640,7 +640,7 @@ func (s *Service) StartUpdatesWithItems(ctx context.Context, items []UpdateItemR
 				}
 				s.mu.Unlock()
 				if s.st != nil && s.st.DB != nil {
-					_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM update_jobs WHERE id=?`, p.job.ID)
+					_, _ = s.st.DB.ExecContext(ctx, `DELETE FROM update_job WHERE id=?`, p.job.ID)
 				}
 			}
 			return nil, err
@@ -1696,6 +1696,10 @@ func (s *Service) StartStandaloneConfigUpdate(ctx context.Context, req Standalon
 	})
 	s.saveJobPayload(ctx, j.ID, string(payloadBytes))
 	j.redactSecrets = collectEnvVarSecrets(reqCopy.Env)
+	if imageUnchanged {
+		j.localImageOnly = true
+		j.localImageID = j.OldImageID
+	}
 	s.broadcast(j)
 	go s.executeStandaloneConfigJob(j, reqCopy)
 	loc := j.LocalizeFor(lang)
@@ -2624,14 +2628,21 @@ func (s *Service) executeStandaloneConfigJob(j Job, cfgReq StandaloneConfigUpdat
 		return
 	}
 
-	var regAuth string
-	if s.reg != nil {
-		regAuth = s.reg.DockerAuthHeaderForImageRef(ctx, j.TargetImageRef)
+	var (
+		regAuth     string
+		mirrorPairs []platform.MirrorPair
+		mirrorAuths map[string]string
+		layerSizes  map[string]int64
+	)
+	if !j.localImageOnly {
+		if s.reg != nil {
+			regAuth = s.reg.DockerAuthHeaderForImageRef(ctx, j.TargetImageRef)
+		}
+		mirrorPairs = s.resolveHostMirrorPairs(ctx, j.HostID, ad)
+		mirrorAuths = s.resolveMirrorAuths(ctx, mirrorPairs)
+		j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, j.TargetImageRef)
+		layerSizes = s.prefetchLayerSizes(ctx, j.ServiceKey, h, j.TargetImageRef)
 	}
-	mirrorPairs := s.resolveHostMirrorPairs(ctx, j.HostID, ad)
-	mirrorAuths := s.resolveMirrorAuths(ctx, mirrorPairs)
-	j.configuredMirrors = matchingMirrorURLsForRef(mirrorPairs, j.TargetImageRef)
-	layerSizes := s.prefetchLayerSizes(ctx, j.ServiceKey, h, j.TargetImageRef)
 
 	res, err := scAd.UpdateStandaloneConfig(ctx, platform.StandaloneUpdateRequest{
 		AppName:         j.AppName,
@@ -2639,6 +2650,8 @@ func (s *Service) executeStandaloneConfigJob(j Job, cfgReq StandaloneConfigUpdat
 		ExpectedImageID: j.OldImageID,
 		OldImageRef:     j.OldImageRef,
 		TargetImageRef:  j.TargetImageRef,
+		LocalImageOnly:  j.localImageOnly,
+		LocalImageID:    j.localImageID,
 		RegistryAuthB64: regAuth,
 		MirrorAuths:     mirrorAuths,
 		LayerSizes:      layerSizes,
