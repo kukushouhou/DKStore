@@ -1475,41 +1475,93 @@ func TestReconcileBackupContainers_RestoresByPriorStateAndCleansDuplicates(t *te
 }
 
 func TestRecreateContainerViaEngineDeferred_ReportsRollbackError(t *testing.T) {
-	tr := &fakeExecTransport{
-		reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
-			switch {
-			case method == http.MethodPost && strings.Contains(path, "/containers/old-1/stop"):
-				return jsonHTTPResp(204, nil), nil
-			case method == http.MethodPost && strings.Contains(path, "/containers/old-1/rename?name=app-dkstore-bak-r-"):
-				return jsonHTTPResp(204, nil), nil
-			case method == http.MethodPost && strings.HasPrefix(path, "/containers/create?name=app"):
-				return jsonHTTPResp(201, map[string]any{"Id": "new-2"}), nil
-			case method == http.MethodPost && path == "/containers/new-2/start":
-				return jsonHTTPResp(204, nil), nil
-			case method == http.MethodDelete && strings.HasPrefix(path, "/containers/new-2"):
-				return jsonHTTPResp(500, map[string]string{"message": "daemon busy"}), nil
-			case method == http.MethodPost && path == "/containers/old-1/rename?name=app":
-				return jsonHTTPResp(409, map[string]string{"message": "name in use"}), nil
-			default:
-				return jsonHTTPResp(204, nil), nil
-			}
-		},
-	}
+	t.Run("remove new fails skips rename and start of old backup", func(t *testing.T) {
+		var oldRestored bool
+		tr := &fakeExecTransport{
+			reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+				switch {
+				case method == http.MethodPost && strings.Contains(path, "/containers/old-1/stop"):
+					return jsonHTTPResp(204, nil), nil
+				case method == http.MethodPost && strings.Contains(path, "/containers/old-1/rename?name=app-dkstore-bak-r-"):
+					return jsonHTTPResp(204, nil), nil
+				case method == http.MethodPost && strings.HasPrefix(path, "/containers/create?name=app"):
+					return jsonHTTPResp(201, map[string]any{"Id": "new-2"}), nil
+				case method == http.MethodPost && path == "/containers/new-2/start":
+					return jsonHTTPResp(204, nil), nil
+				case method == http.MethodDelete && strings.HasPrefix(path, "/containers/new-2"):
+					return jsonHTTPResp(500, map[string]string{"message": "daemon busy"}), nil
+				case method == http.MethodPost && (path == "/containers/old-1/rename?name=app" || path == "/containers/old-1/start"):
+					oldRestored = true
+					return jsonHTTPResp(409, map[string]string{"message": "name in use"}), nil
+				default:
+					return jsonHTTPResp(204, nil), nil
+				}
+			},
+		}
 
-	ad := New("h1", tr)
-	_, _, rollback, err := ad.recreateContainerViaEngineDeferred(context.Background(), tr, "old-1", map[string]any{
-		"Id":         "old-1",
-		"Name":       "/app",
-		"Config":     map[string]any{"Image": "nginx:1.26"},
-		"HostConfig": map[string]any{},
-	}, "nginx:1.27", true, true, nil)
-	if err != nil {
-		t.Fatalf("unexpected recreate error: %v", err)
-	}
-	rbErr := rollback()
-	if rbErr == nil || !strings.Contains(rbErr.Error(), "remove new container") || !strings.Contains(rbErr.Error(), "rename backup") {
-		t.Fatalf("expected rollback to report both remove and rename errors, got: %v", rbErr)
-	}
+		ad := New("h1", tr)
+		_, _, rollback, err := ad.recreateContainerViaEngineDeferred(context.Background(), tr, "old-1", map[string]any{
+			"Id":         "old-1",
+			"Name":       "/app",
+			"Config":     map[string]any{"Image": "nginx:1.26"},
+			"HostConfig": map[string]any{},
+		}, "nginx:1.27", true, true, nil)
+		if err != nil {
+			t.Fatalf("unexpected recreate error: %v", err)
+		}
+		rbErr := rollback()
+		if rbErr == nil || !strings.Contains(rbErr.Error(), "remove new container") {
+			t.Fatalf("expected rollback to report remove new container error, got: %v", rbErr)
+		}
+		if oldRestored {
+			t.Fatalf("expected rollback not to rename or start old backup when removeNew failed")
+		}
+	})
+
+	t.Run("rename backup fails skips start of old backup", func(t *testing.T) {
+		var oldStarted bool
+		tr := &fakeExecTransport{
+			reqHandler: func(method, path string, _ []byte) (*http.Response, error) {
+				switch {
+				case method == http.MethodPost && strings.Contains(path, "/containers/old-1/stop"):
+					return jsonHTTPResp(204, nil), nil
+				case method == http.MethodPost && strings.Contains(path, "/containers/old-1/rename?name=app-dkstore-bak-r-"):
+					return jsonHTTPResp(204, nil), nil
+				case method == http.MethodPost && strings.HasPrefix(path, "/containers/create?name=app"):
+					return jsonHTTPResp(201, map[string]any{"Id": "new-2"}), nil
+				case method == http.MethodPost && path == "/containers/new-2/start":
+					return jsonHTTPResp(204, nil), nil
+				case method == http.MethodDelete && strings.HasPrefix(path, "/containers/new-2"):
+					return jsonHTTPResp(204, nil), nil
+				case method == http.MethodPost && path == "/containers/old-1/rename?name=app":
+					return jsonHTTPResp(409, map[string]string{"message": "name in use"}), nil
+				case method == http.MethodPost && path == "/containers/old-1/start":
+					oldStarted = true
+					return jsonHTTPResp(204, nil), nil
+				default:
+					return jsonHTTPResp(204, nil), nil
+				}
+			},
+		}
+
+		ad := New("h1", tr)
+		_, _, rollback, err := ad.recreateContainerViaEngineDeferred(context.Background(), tr, "old-1", map[string]any{
+			"Id":         "old-1",
+			"Name":       "/app",
+			"Config":     map[string]any{"Image": "nginx:1.26"},
+			"HostConfig": map[string]any{},
+		}, "nginx:1.27", true, true, nil)
+		if err != nil {
+			t.Fatalf("unexpected recreate error: %v", err)
+		}
+		rbErr := rollback()
+		if rbErr == nil || !strings.Contains(rbErr.Error(), "rename backup") {
+			t.Fatalf("expected rollback to report rename backup error, got: %v", rbErr)
+		}
+		if oldStarted {
+			t.Fatalf("expected rollback not to start old backup when rename failed")
+		}
+	})
 }
 
 type fakeMigrateDirTransport struct {

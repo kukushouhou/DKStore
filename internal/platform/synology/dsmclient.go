@@ -1600,16 +1600,22 @@ func (c *dsmClient) StopContainer(ctx context.Context, name string) error {
 }
 
 // DeleteContainer 删除指定名称的独立容器（不保留旧 profile，以便随后同名重建）。
+// 破坏性删除绝不沿用 callContainerByName 的十六进制前缀剥离重试，防止清理 4db1da2f4cf4_myapp 残留容器返回 1301/1200 时误删正在运行的同名容器 myapp。
 func (c *dsmClient) DeleteContainer(ctx context.Context, name string) error {
-	return c.callContainerByName(ctx, "delete", name, map[string]string{
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	return c.call(ctx, "SYNO.Docker.Container", "1", "delete", map[string]string{
+		"name":             jsonParam(clean),
 		"force":            "false",
 		"preserve_profile": "false",
 	}, nil)
 }
 
-// DeleteContainerForce 强制删除指定名称的容器（用于清理带非法匿名卷的阻塞旧容器）。
+// DeleteContainerForce 强制删除指定名称的容器（用于清理带非法匿名卷或重建残留的旧容器）。
+// 同 DeleteContainer，严禁在删除失败时剥离十六进制前缀重试。
 func (c *dsmClient) DeleteContainerForce(ctx context.Context, name string) error {
-	return c.callContainerByName(ctx, "delete", name, map[string]string{
+	clean := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	return c.call(ctx, "SYNO.Docker.Container", "1", "delete", map[string]string{
+		"name":             jsonParam(clean),
 		"force":            "true",
 		"preserve_profile": "false",
 	}, nil)

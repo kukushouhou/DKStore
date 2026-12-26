@@ -425,16 +425,41 @@ func TestP0_5_UnrelatedDirDoesNotPullCurrentProjectOrphanVolumes(t *testing.T) {
 }
 
 func TestP0_6_InspectProjectComposeEditFailClosedOnProbeOrReadError(t *testing.T) {
-	// 1) ProbeFileAccess 返回 I/O 错误时报错，绝不降级反推
+	// 1) ProbeFileAccess 返回 I/O 错误时报错，绝不降级反推（即使 Docker API 仍可列出运行中容器）
 	tr1 := &batch1FullTransport{
+		fakeCleanupTransport: fakeCleanupTransport{
+			fakeExecTransport: fakeExecTransport{
+				doHandler: func(path string) (*http.Response, error) {
+					switch path {
+					case "/containers/json?all=1":
+						return jsonResp(http.StatusOK, []map[string]any{
+							{
+								"Id":     "cid1",
+								"Names":  []string{"/myapp-web-1"},
+								"State":  "running",
+								"Labels": map[string]string{"com.docker.compose.project": "myapp", "com.docker.compose.service": "web"},
+							},
+						}), nil
+					case "/containers/cid1/json":
+						return jsonResp(http.StatusOK, map[string]any{
+							"Id":     "cid1",
+							"Name":   "/myapp-web-1",
+							"Config": map[string]any{"Image": "nginx:1.27", "Labels": map[string]string{"com.docker.compose.project": "myapp", "com.docker.compose.service": "web"}},
+							"State":  map[string]any{"Status": "running", "Running": true},
+						}), nil
+					}
+					return jsonResp(http.StatusNotFound, map[string]any{}), nil
+				},
+			},
+		},
 		probeFn: func(string) (transport.FileAccessState, error) {
 			return transport.FileAccessState{}, errors.New("ssh channel broken")
 		},
 	}
 	ad1 := New("h1", tr1)
 	proj := &platform.ProjectInfo{Name: "myapp", WorkingDir: "/opt/myapp", ConfigFiles: []string{"/opt/myapp/compose.yaml"}}
-	if _, err := ad1.InspectProjectComposeEdit(context.Background(), "myapp", proj); err == nil {
-		t.Fatalf("expected error when ProbeFileAccess fails")
+	if _, err := ad1.InspectProjectComposeEdit(context.Background(), "myapp", proj); err == nil || !strings.Contains(err.Error(), "ssh channel broken") {
+		t.Fatalf("expected ssh channel broken error when ProbeFileAccess fails, got %v", err)
 	}
 
 	// 2) 文件存在且可读但 ReadFile 报错时报错，绝不返回 PathMissing=false 的反推 YAML

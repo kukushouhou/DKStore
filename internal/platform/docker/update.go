@@ -1759,18 +1759,24 @@ func (a *Adapter) UpdateProjectComposeWithOptions(
 		envExistedBefore bool
 		prevEnvBytes     []byte
 		curEnvBytes      []byte
+		envReadErr       error
 	)
 	if oldEnv, rErr := a.tr.ReadFile(ctx, targetEnvPath); rErr == nil {
 		envExistedBefore = true
 		prevEnvBytes = oldEnv
 		curEnvBytes = oldEnv
 	} else if !transport.IsNotExistError(rErr) {
-		return &platform.UpdateError{
-			Code:    "recreate_failed",
-			Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, targetEnvPath, rErr.Error()),
-		}
+		// NOTE: 未修改 .env 时（opts.EnvContent == nil）允许延迟忽略 .env 读权限错误（如 root:root 0600），
+		// 仅在确实需要改写 .env 时才拦截，避免阻断仅改 compose.yaml 的更新流程。
+		envReadErr = rErr
 	}
 	if opts.EnvContent != nil {
+		if envReadErr != nil {
+			return &platform.UpdateError{
+				Code:    "recreate_failed",
+				Message: i18n.EngineDetail(i18n.MsgDockerComposeWrite, targetEnvPath, envReadErr.Error()),
+			}
+		}
 		curEnvBytes = []byte(*opts.EnvContent)
 		if envExistedBefore || strings.TrimSpace(*opts.EnvContent) != "" || targetEnvPath != defaultEnvPath {
 			if err := a.WriteHostFile(ctx, targetEnvPath, curEnvBytes, 0o600); err != nil {

@@ -3,9 +3,11 @@ package docker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -140,12 +142,19 @@ func (a *Adapter) InspectProjectComposeEdit(ctx context.Context, appName string,
 	var access transport.FileAccessState
 	if composePath != "" {
 		if fsTr, ok := a.tr.(transport.HostFSTransport); ok {
-			if st, err := fsTr.ProbeFileAccess(ctx, composePath); err == nil {
-				access = st
+			st, err := fsTr.ProbeFileAccess(ctx, composePath)
+			if err != nil {
+				return nil, err
 			}
+			access = st
 		} else {
-			if _, err := a.tr.ReadFile(ctx, composePath); err == nil {
+			_, err := a.tr.ReadFile(ctx, composePath)
+			if err == nil {
 				access = transport.FileAccessState{Exists: true, Readable: true, Writable: true}
+			} else if errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+				access = transport.FileAccessState{Exists: true, Readable: false, Writable: false}
+			} else if !transport.IsNotExistError(err) {
+				return nil, err
 			}
 		}
 	}

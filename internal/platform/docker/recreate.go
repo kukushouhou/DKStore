@@ -869,29 +869,29 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 	restoreOld := func() error {
 		rctx, cancel := cleanupCtx()
 		defer cancel()
-		var errs []string
 		if r, e := execTr.RequestDocker(rctx, http.MethodPost,
 			"/containers/"+url.PathEscape(oldID)+"/rename?name="+url.QueryEscape(origName), nil, nil); e != nil {
-			errs = append(errs, "rename backup: "+e.Error())
+			return errors.New("rename backup: " + e.Error())
 		} else {
 			if r.StatusCode >= 300 {
-				errs = append(errs, "rename backup: "+dockerHTTPErr(r.StatusCode, readBodyString(r.Body)))
+				msg := readBodyString(r.Body)
+				_ = r.Body.Close()
+				return errors.New("rename backup: " + dockerHTTPErr(r.StatusCode, msg))
 			}
 			_ = r.Body.Close()
 		}
 		if wasRunning {
 			if r, e := execTr.RequestDocker(rctx, http.MethodPost,
 				"/containers/"+url.PathEscape(oldID)+"/start", nil, nil); e != nil {
-				errs = append(errs, "start backup: "+e.Error())
+				return errors.New("start backup: " + e.Error())
 			} else {
 				if r.StatusCode >= 300 && r.StatusCode != http.StatusNotModified {
-					errs = append(errs, "start backup: "+dockerHTTPErr(r.StatusCode, readBodyString(r.Body)))
+					msg := readBodyString(r.Body)
+					_ = r.Body.Close()
+					return errors.New("start backup: " + dockerHTTPErr(r.StatusCode, msg))
 				}
 				_ = r.Body.Close()
 			}
-		}
-		if len(errs) > 0 {
-			return errors.New(strings.Join(errs, "; "))
 		}
 		return nil
 	}
@@ -911,6 +911,12 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 			return fmt.Errorf("remove new container: %s", dockerHTTPErr(r.StatusCode, readBodyString(r.Body)))
 		}
 		return nil
+	}
+	rollbackNewAndOld := func(id string) error {
+		if rmErr := removeNew(id); rmErr != nil {
+			return rmErr
+		}
+		return restoreOld()
 	}
 	withRollbackErr := func(base string, rbErr error) string {
 		if rbErr == nil {
@@ -954,16 +960,14 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 			map[string]string{"Content-Type": "application/json"},
 		)
 		if e != nil {
-			rmErr := removeNew(newID)
-			rbErr := restoreOld()
-			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr("network connect "+en.name+": "+e.Error(), errors.Join(rmErr, rbErr)))
+			rbErr := rollbackNewAndOld(newID)
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr("network connect "+en.name+": "+e.Error(), rbErr))
 		}
 		if r.StatusCode >= 300 {
 			msg := readBodyString(r.Body)
 			_ = r.Body.Close()
-			rmErr := removeNew(newID)
-			rbErr := restoreOld()
-			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr("network connect "+en.name+": "+dockerHTTPErr(r.StatusCode, msg), errors.Join(rmErr, rbErr)))
+			rbErr := rollbackNewAndOld(newID)
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerCreateFailed, withRollbackErr("network connect "+en.name+": "+dockerHTTPErr(r.StatusCode, msg), rbErr))
 		}
 		_ = r.Body.Close()
 	}
@@ -972,18 +976,14 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 	if wantRunning {
 		stResp, err := execTr.RequestDocker(ctx, http.MethodPost, "/containers/"+url.PathEscape(newID)+"/start", nil, nil)
 		if err != nil {
-			rmErr := removeNew(newID)
-			rbErr := restoreOld()
-			combined := errors.Join(rmErr, rbErr)
-			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, withRollbackErr(err.Error(), combined))
+			rbErr := rollbackNewAndOld(newID)
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, withRollbackErr(err.Error(), rbErr))
 		}
 		if stResp.StatusCode >= 300 && stResp.StatusCode != http.StatusNotModified {
 			msg := readBodyString(stResp.Body)
 			_ = stResp.Body.Close()
-			rmErr := removeNew(newID)
-			rbErr := restoreOld()
-			combined := errors.Join(rmErr, rbErr)
-			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, withRollbackErr(dockerHTTPErr(stResp.StatusCode, msg), combined))
+			rbErr := rollbackNewAndOld(newID)
+			return "", nil, nil, i18n.NewEngineError(i18n.MsgDockerStartFailed, withRollbackErr(dockerHTTPErr(stResp.StatusCode, msg), rbErr))
 		}
 		_ = stResp.Body.Close()
 	}
@@ -998,9 +998,7 @@ func (a *Adapter) recreateContainerViaEngineDeferred(
 		dcancel()
 	}
 	rollbackToOld = func() error {
-		rmErr := removeNew(createdID)
-		rbErr := restoreOld()
-		return errors.Join(rmErr, rbErr)
+		return rollbackNewAndOld(createdID)
 	}
 	return createdID, commitCleanup, rollbackToOld, nil
 }

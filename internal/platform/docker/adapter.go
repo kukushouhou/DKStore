@@ -406,6 +406,12 @@ func (a *Adapter) ListApps(ctx context.Context) ([]platform.App, error) {
 			} else {
 				svc.ContainerIDs = append(svc.ContainerIDs, detail.ID[:minLen(len(detail.ID), 12)])
 				if detail.State.Status == "running" {
+					if svc.State != "running" {
+						svc.ImageRef = detail.Config.Image
+						svc.ImageID = detail.Image
+						svc.RepoDigests = repoDigests
+						svc.Labels = filterLabels(labels)
+					}
 					svc.State = "running"
 				}
 				if len(svcPorts) > 0 {
@@ -508,7 +514,10 @@ func computeStats(st dockerContainerStats) (cpuPct float64, memUsage int64, memL
 		pct := (float64(cpuDelta) / float64(sysDelta)) * float64(onlineCPUs) * 100.0
 		cpuPct = math.Round(pct*100) / 100
 	}
-	inactive := st.MemoryStats.Stats["inactive_file"]
+	inactive, ok := st.MemoryStats.Stats["total_inactive_file"]
+	if !ok {
+		inactive = st.MemoryStats.Stats["inactive_file"]
+	}
 	if st.MemoryStats.Usage > inactive {
 		memUsage = int64(st.MemoryStats.Usage - inactive)
 	}
