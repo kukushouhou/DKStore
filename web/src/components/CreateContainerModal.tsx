@@ -563,7 +563,8 @@ function CreateContainerModalBody({
     const { repo, explicitTag, explicitDigest } = parsedImageInput
     if (!repo) return ''
     if (explicitDigest) {
-      return explicitTag ? `${repo}:${explicitTag}@${explicitDigest}` : `${repo}@${explicitDigest}`
+      const tg = (explicitTag || selectedTag).trim()
+      return tg ? `${repo}:${tg}@${explicitDigest}` : `${repo}@${explicitDigest}`
     }
     const tg = (explicitTag || selectedTag || 'latest').trim()
     return `${repo}:${tg}`
@@ -1135,11 +1136,15 @@ function CreateContainerModalBody({
           const completed = item.num < step || (item.num <= maxReachedStep && item.num !== step)
           const clickable =
             !loadingStep4 &&
+            !submittingInstall &&
             item.num !== step &&
             (item.num < step || (item.num === step + 1 && item.num <= maxReachedStep))
           const handleStepClick = () => {
             if (!clickable) return
             if (item.num < step) {
+              if (step === 4) {
+                setSwitchedFromStandaloneStep4(false)
+              }
               setStep(item.num)
             } else if (step === 1 && item.num === 2) {
               advanceFromStep1()
@@ -1742,10 +1747,15 @@ function CreateContainerModalBody({
                     onChange={(e) => {
                       userEditedTagRef.current = true
                       const val = e.target.value
-                      if (parsedImageInput.explicitTag) {
+                      if (parsedImageInput.explicitTag || parsedImageInput.explicitDigest) {
                         const digestSuffix = parsedImageInput.explicitDigest
                           ? `@${parsedImageInput.explicitDigest}`
                           : ''
+                        if (!val) {
+                          // 在版本面板手动清空显式标签时锁定当前仓库的自动探测键，避免 380ms 后被自动覆写回 latest
+                          lastResolvedRepoRef.current = `${selectedHostId}::${parsedImageInput.repo}`
+                          setSelectedTag('')
+                        }
                         setRawSource(
                           val ? `${parsedImageInput.repo}:${val}${digestSuffix}` : `${parsedImageInput.repo}${digestSuffix}`,
                         )
@@ -1772,7 +1782,7 @@ function CreateContainerModalBody({
                             type={isPicked ? 'primary' : 'default'}
                             onClick={() => {
                               userEditedTagRef.current = true
-                              if (parsedImageInput.explicitTag) {
+                              if (parsedImageInput.explicitTag || parsedImageInput.explicitDigest) {
                                 const digestSuffix = parsedImageInput.explicitDigest
                                   ? `@${parsedImageInput.explicitDigest}`
                                   : ''

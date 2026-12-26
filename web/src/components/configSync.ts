@@ -125,8 +125,9 @@ export function isDsmStandaloneUnsupportedBindPath(
   rawHostPath: string,
   suggestedRoots?: string[],
 ): boolean {
-  const clean = rawHostPath.trim().replace(/\\/g, '/').replace(/\/+$/, '')
-  if (!clean || !clean.startsWith('/')) return false
+  const normalized = rawHostPath.trim().replace(/\\/g, '/')
+  if (!normalized || !normalized.startsWith('/')) return false
+  const clean = normalized.replace(/\/+$/, '') || '/'
   if (clean === '/') return true
   if (/^\/volume\d+\/[^/@][^/]*(?:\/.*)?$/.test(clean)) return false
   if (/^\/(?:usbshare|satashare|esatashare)\d*(?:\/.*)?$/i.test(clean)) return false
@@ -848,7 +849,10 @@ function parseDockerMountFlag(
     if (k === 'type') mountType = v.toLowerCase()
     else if (k === 'source' || k === 'src') src = v
     else if (k === 'target' || k === 'destination' || k === 'dst') dst = v
-    else if (k === 'readonly' || k === 'ro') ro = v === '' || v.toLowerCase() !== 'false'
+    else if (k === 'readonly' || k === 'ro') {
+      const low = v.toLowerCase()
+      ro = low === '' || (low !== 'false' && low !== '0')
+    }
     else if (k === 'bind-propagation') propagation = v.toLowerCase()
   }
   if ((mountType !== 'bind' && mountType !== 'volume') || !dst) {
